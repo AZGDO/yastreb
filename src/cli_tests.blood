@@ -1,0 +1,245 @@
+/// End-to-end CLI test suite covering all 8 Yastreb commands (`connect`, `sync`, `load`,
+/// `anchor`, `rebase`, `convert`, `calc`, `verify`) against ARM64e iOS & x86_64 Linux mocks,
+/// blackbox mode, disk-bytes verification, and temporary session files.
+namespace yastreb.cli_tests
+
+test "CLI global flags --version, --help, --compact, and --session before or after subcommand" {
+    provide { std.sys.Host } {
+        let ver = yastreb.cli.execute(["--version"])
+        assert ver.exit_code == 0u8 && ver.stdout.contains("yastreb 0.1.0")
+
+        let help = yastreb.cli.execute(["--help"])
+        assert help.exit_code == 0u8
+            && help.stdout.contains("connect")
+            && help.stdout.contains("verify")
+
+        let sub_help = yastreb.cli.execute(["rebase", "--help"])
+        assert sub_help.exit_code == 0u8 && sub_help.stdout.contains("--force-align")
+
+        let bad_cmd = yastreb.cli.execute(["nonexistent", "--compact"])
+        assert bad_cmd.exit_code == 2u8
+        let err_dom = yastreb.parse_json(bad_cmd.stdout)?
+        assert yastreb.json_req_bool(err_dom, "ok")? == false
+    }
+}
+
+test "full ARM64e iOS CLI pipeline: connect -> anchor -> calc -> convert -> verify -> sync snapshots -> rebase" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("yastreb-cli-ios")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sess = std.path.join(dir.path(), "nested/session.json")
+
+        // 1. connect (--session passed AFTER subcommand + --compact)
+        let c = yastreb.cli.execute(["connect", "--provider", "mock", "--uri", "mock:ios", "--session", sess.clone(), "--compact"])
+        assert c.exit_code == 0u8
+        let c_resp: yastreb.cli.ConnectResponse = yastreb.decode_json(c.stdout)?
+        assert c_resp.ok && c_resp.epoch == 1u64 && c_resp.arch == .Arm64e && c_resp.page_size == 0x4000u64
+        assert c_resp.registered_anchors.contains(r"$pc")
+
+        // 2. anchor define (with PAC-tagged ARM64e raw pointer!) + list + show + invariants + clusters
+        let a_def = yastreb.cli.execute([
+            "--session", sess.clone(),
+            "anchor", "define", "@dyld_target_fn", "0x8042000104204000",
+            "--space", "runtime_va", "--module", "SpringBoard", "--confidence", "verified_live", "--tag", "entry",
+        ])
+        assert a_def.exit_code == 0u8
+        let a_resp: yastreb.cli.AnchorActionResponse = yastreb.decode_json(a_def.stdout)?
+        assert a_resp.ok && a_resp.anchor is .Some(anc)
+            && anc.canonical_value == 0x0000_0001_0420_4000u64
+            && anc.pointer_flags.has(.Arm64ePacStripped)
+        assert a_resp.nudges.len() == 1u64
+
+        let a_list = yastreb.cli.execute(["--session", sess.clone(), "anchor", "list", "--current-epoch"])
+        assert a_list.exit_code == 0u8
+        let list_resp: yastreb.cli.AnchorActionResponse = yastreb.decode_json(a_list.stdout)?
+        assert list_resp.anchors.len() >= 2u64
+
+        let a_inv = yastreb.cli.execute(["--session", sess.clone(), "anchor", "invariants"])
+        assert a_inv.exit_code == 0u8
+        let inv_resp: yastreb.cli.AnchorInvariantsResponse = yastreb.decode_json(a_inv.stdout)?
+        assert !inv_resp.invariants.is_empty()
+
+        let a_cls = yastreb.cli.execute(["--session", sess.clone(), "anchor", "clusters", "--window", "0x10000"])
+        assert a_cls.exit_code == 0u8
+        let cls_resp: yastreb.cli.AnchorClustersResponse = yastreb.decode_json(a_cls.stdout)?
+        assert !cls_resp.clusters.is_empty()
+
+        // 3. calc eval + --save + --mode normalize
+        let calc_save = yastreb.cli.execute([
+            "--session", sess.clone(),
+            "calc", "@dyld_target_fn + 4", "--save", "@next_insn",
+        ])
+        assert calc_save.exit_code == 0u8
+        let cs_resp: yastreb.cli.CalcCommandResponse = yastreb.decode_json(calc_save.stdout)?
+        assert cs_resp.ok && cs_resp.value_u64 == 0x0000_0001_0420_4004u64 && cs_resp.saved_handle == .Some("@next_insn")
+
+        let calc_norm = yastreb.cli.execute([
+            "--session", sess.clone(),
+            "calc", "0x804200018a2144b0", "--mode", "normalize",
+        ])
+        assert calc_norm.exit_code == 0u8
+        let cn_resp: yastreb.cli.CalcCommandResponse = yastreb.decode_json(calc_norm.stdout)?
+        assert cn_resp.value_u64 == 0x0000_0001_8a21_44b0u64 && cn_resp.pointer_flags.has(.Arm64ePacStripped)
+        assert cn_resp.nudges.len() == 1u64
+
+        // 4. convert raw PAC-tagged runtime_va -> static_va with live bytes peek
+        let conv = yastreb.cli.execute([
+            "--session", sess.clone(),
+            "convert", "0x8042000104204000", "--from", "runtime_va", "--to", "static_va", "--len", "4",
+        ])
+        assert conv.exit_code == 0u8
+        let conv_resp: yastreb.cli.ConvertResponse = yastreb.decode_json(conv.stdout)?
+        assert conv_resp.ok
+            && conv_resp.canonical_value == "0x104204000"
+            && conv_resp.output_value == "0x100004000"
+            && conv_resp.context.live_bytes == .Some("fd7bbfa9")
+            && conv_resp.nudges.len() == 1u64
+
+        // 5. verify @dyld_target_fn produces exact spec JSON schema
+        let ver = yastreb.cli.execute(["--session", sess.clone(), "verify", "@dyld_target_fn", "--live", "--len", "4"])
+        assert ver.exit_code == 0u8
+        let v_rep: yastreb.VerifyReport = yastreb.decode_json(ver.stdout)?
+        assert v_rep.ok
+            && v_rep.epoch == 1u64
+            && v_rep.handle == .Some("@dyld_target_fn")
+            && v_rep.canonical_value == "0x104204000"
+            && v_rep.space == .RuntimeVa
+            && v_rep.confidence == .VerifiedLive
+            && v_rep.module == "SpringBoard"
+            && v_rep.build_uuid == "11223344-5566-7788-99aa-bbccddeeff00"
+            && v_rep.slide == .Some(0x0420_0000i64)
+            && v_rep.context.segment == .Some("__TEXT")
+            && v_rep.context.perms == "r-x"
+            && v_rep.context.symbol == .Some("_dyld_target_fn")
+            && v_rep.context.live_bytes == .Some("fd7bbfa9")
+
+        // 6. sync --snapshot-save -> rebase (misaligned fails ALIGNMENT_ERROR, aligned succeeds) -> snapshot-load restores epoch 1
+        let snap_sv = yastreb.cli.execute(["--session", sess.clone(), "sync", "--snapshot-save", "pre_rebase"])
+        assert snap_sv.exit_code == 0u8
+
+        let bad_rb = yastreb.cli.execute(["--session", sess.clone(), "rebase", "--module", "SpringBoard", "--slide", "0x1000"])
+        assert bad_rb.exit_code == 4u8
+        let bad_rb_resp: yastreb.ErrorResponse = yastreb.decode_json(bad_rb.stdout)?
+        assert !bad_rb_resp.ok && bad_rb_resp.error.code == .AlignmentError
+
+        let ok_rb = yastreb.cli.execute([
+            "--session", sess.clone(),
+            "rebase", "--module", "SpringBoard", "--slide", "0x05004000",
+            "--build-uuid", "11223344-5566-7788-99aa-bbccddeeff00",
+        ])
+        assert ok_rb.exit_code == 0u8
+        let rb_resp: yastreb.cli.RebaseResponse = yastreb.decode_json(ok_rb.stdout)?
+        assert rb_resp.ok && rb_resp.epoch == 2u64 && rb_resp.alignment_checked == 0x4000u64
+
+        let snap_ld = yastreb.cli.execute(["--session", sess.clone(), "sync", "--snapshot-load", "pre_rebase"])
+        assert snap_ld.exit_code == 0u8
+        let sl_resp: yastreb.cli.SyncResponse = yastreb.decode_json(snap_ld.stdout)?
+        assert sl_resp.ok && sl_resp.epoch == 1u64
+
+        // 7. anchor delete removes @next_insn cleanly
+        let del = yastreb.cli.execute(["--session", sess.clone(), "anchor", "delete", "@next_insn"])
+        assert del.exit_code == 0u8
+    }
+}
+
+test "CLI blackbox mode blocks ungrounded hex literals unless --hypothesis and supports observe alias" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("yastreb-cli-bb")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sess = std.path.join(dir.path(), "bb.json")
+
+        let c = yastreb.cli.execute(["--session", sess.clone(), "connect", "--provider", "blackbox", "--target", "blackbox:case1"])
+        assert c.exit_code == 0u8
+        let c_resp: yastreb.cli.ConnectResponse = yastreb.decode_json(c.stdout)?
+        assert c_resp.blackbox_mode && c_resp.epoch == 1u64
+
+        // Observe via top-level alias `observe`
+        let obs = yastreb.cli.execute(["--session", sess.clone(), "observe", "@crash_pc", "0x104001000", "--tag", "fault", "--run", "run-1"])
+        assert obs.exit_code == 0u8
+
+        // Raw hex literal > 0x1000 rejected with UNGROUNDED_BLACKBOX_LITERAL
+        let blocked = yastreb.cli.execute(["--session", sess.clone(), "calc", "@crash_pc + 0x2000"])
+        assert blocked.exit_code == 4u8
+        let b_err: yastreb.ErrorResponse = yastreb.decode_json(blocked.stdout)?
+        assert b_err.error.code == .UngroundedBlackboxLiteral
+
+        // Allowed with --hypothesis -> confidence downgraded to hypothesis + [WARN] nudge
+        let hyp = yastreb.cli.execute(["--session", sess.clone(), "calc", "@crash_pc + 0x2000", "--hypothesis"])
+        assert hyp.exit_code == 0u8
+        let h_resp: yastreb.cli.CalcCommandResponse = yastreb.decode_json(hyp.stdout)?
+        assert h_resp.confidence == .Hypothesis && h_resp.nudges.len() == 1u64
+    }
+}
+
+test "CLI load JSON module and verify live RAM vs static disk bytes mismatch detection (JIT/hook)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("yastreb-cli-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sess = std.path.join(dir.path(), "linux.json")
+        let bin_path = std.path.join(dir.path(), "target_bin.bin")
+        let mod_json_path = std.path.join(dir.path(), "target_bin.json")
+
+        // Create a synthetic static binary file on disk whose bytes at offset 0x1000 DIFFER from live mock RAM!
+        // Mock Linux target_bin has live bytes [0xf3, 0x0f, 0x1e, 0xfa] at runtime 0x555555555000 (file off 0x1000).
+        let disk_img: Vec<u8> = Vec.filled<u8>(0x1010u64, 0x90u8) // NOP sled on disk -> differs from live endbr64!
+        std.sys.Fs.write(bin_path, disk_img)?
+
+        // Connect to x86_64 Linux mock.
+        let c = yastreb.cli.execute(["--session", sess.clone(), "connect", "--provider", "mock", "--uri", "mock:linux"])
+        assert c.exit_code == 0u8
+
+        // Load a matching-UUID JSON module descriptor pointing to our disk image.
+        let static_mod = yastreb.ModuleInfo {
+            name: "target_bin",
+            path: bin_path.clone(),
+            build_uuid: "deadbeefcafebabe00112233445566778899aabb",
+            format: "elf",
+            arch: .X8664,
+            static_base: 0x0000_0000_0040_0000u64,
+            size: 0x0002_0000u64,
+            segments: [
+                yastreb.SegmentInfo {
+                    name: "PT_LOAD[0]",
+                    static_va: 0x0000_0000_0040_0000u64,
+                    mem_size: 0x0001_0000u64,
+                    file_offset: 0u64,
+                    file_size: 0x0001_0000u64,
+                    perms: "r-x",
+                },
+            ],
+            confidence: .VerifiedStatic,
+        }
+        std.sys.write_text(mod_json_path, yastreb.encode_pretty(static_mod))?
+
+        let ld = yastreb.cli.execute(["--session", sess.clone(), "load", mod_json_path.clone(), "--format", "json"])
+        assert ld.exit_code == 0u8
+        let ld_resp: yastreb.cli.LoadResponse = yastreb.decode_json(ld.stdout)?
+        assert ld_resp.ok && ld_resp.module == "target_bin"
+
+        // Verify live $rip -> detects live RAM (f30f1efa) != disk bytes (90909090) -> disk_bytes_match: false + [WARN] nudge!
+        let ver = yastreb.cli.execute(["--session", sess.clone(), "verify", r"$rip", "--live", "--len", "4"])
+        assert ver.exit_code == 0u8
+        let v_rep: yastreb.VerifyReport = yastreb.decode_json(ver.stdout)?
+        assert !v_rep.ok // disk_bytes_match failed!
+        let saw_disk_mismatch = false
+        for chk in v_rep.checks {
+            if chk.name == "disk_bytes_match" && !chk.passed {
+                saw_disk_mismatch = true
+            }
+        }
+        assert saw_disk_mismatch
+        assert !v_rep.nudges.is_empty()
+
+        // Also test mismatched build UUID on load -> BINARY_MISMATCH_ERROR!
+        let bad_mod = yastreb.ModuleInfo {
+            build_uuid: "0000000000000000000000000000000000000000",
+            ..static_mod
+        }
+        let bad_mod_path = std.path.join(dir.path(), "bad_mod.json")
+        std.sys.write_text(bad_mod_path, yastreb.encode_pretty(bad_mod))?
+        let ld_bad = yastreb.cli.execute(["--session", sess.clone(), "load", bad_mod_path, "--format", "json"])
+        assert ld_bad.exit_code == 3u8
+        let ld_err: yastreb.ErrorResponse = yastreb.decode_json(ld_bad.stdout)?
+        assert ld_err.error.code == .BinaryMismatchError
+    }
+}

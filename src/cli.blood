@@ -1,34 +1,2000 @@
-/// Yastreb CLI router for the 8 core commands:
-/// `connect`, `sync`, `load`, `anchor`, `rebase`, `convert`, `calc`, `verify`.
-/// Wave 2 owner implements full subcommand parsing, ledger persistence, and formatted JSON output.
+/// Yastreb CLI router and command implementations for all 8 core commands:
+/// `connect`, `sync`, `load`, `anchor` (plus `observe` alias), `rebase`, `convert`, `calc`, `verify`.
+///
+/// Global flags (accepted before or after the subcommand):
+/// - `--session <path>` (or `YASTREB_SESSION` env var; default `.yastreb/session.json`)
+/// - `--compact` (single-line compact JSON instead of 2-space pretty JSON)
+/// - `--help` / `-h`
+/// - `--version` / `-V`
 namespace yastreb.cli
 
-priv fn write_stdout_line(text: str) -> u8 needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out(text)?
-        0u8
+pub const DEFAULT_SESSION_PATH: str = ".yastreb/session.json"
+
+/// Structured result of a CLI invocation (returned by [[execute]] for direct testing and [[run]]).
+@derive(Eq, Show)
+pub struct CliOutcome {
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+// ---------------------------------------------------------------------------
+// Command Response Payloads (Deterministic JSON)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct ConnectResponse {
+    pub ok: bool = true,
+    pub epoch: u64,
+    pub target: str,
+    pub provider: str,
+    pub arch: yastreb.ArchKind,
+    pub page_size: u64,
+    pub session: str,
+    pub blackbox_mode: bool,
+    pub region_count: u64,
+    pub module_count: u64,
+    pub registered_anchors: Vec<str> = [],
+    pub nudges: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncResponse {
+    pub ok: bool = true,
+    pub action: str,
+    pub epoch: u64,
+    pub bumped: bool = false,
+    pub reason: str = "",
+    pub target: str,
+    @std.Json(omit_empty: true) pub snapshot: Option<str> = .None,
+    pub region_count: u64 = 0u64,
+    pub module_count: u64 = 0u64,
+    pub anchor_count: u64 = 0u64,
+    pub registered_anchors: Vec<str> = [],
+    pub snapshots: Vec<str> = [],
+    pub nudges: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LoadResponse {
+    pub ok: bool = true,
+    pub epoch: u64,
+    pub path: str,
+    pub format: str,
+    pub module: str,
+    pub build_uuid: str,
+    pub static_base: str,
+    @std.Json(omit_empty: true) pub runtime_base: Option<str> = .None,
+    @std.Json(omit_empty: true) pub slide: Option<i64> = .None,
+    pub segment_count: u64 = 0u64,
+    pub section_count: u64 = 0u64,
+    pub symbol_count: u64 = 0u64,
+    pub region_count: u64 = 0u64,
+    pub nudges: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AnchorActionResponse {
+    pub ok: bool = true,
+    pub action: str,
+    pub epoch: u64,
+    @std.Json(omit_empty: true) pub anchor: Option<yastreb.Anchor> = .None,
+    pub anchors: Vec<yastreb.Anchor> = [],
+    pub nudges: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AnchorInvariantItem {
+    pub handle: str,
+    pub space: yastreb.AddressSpace,
+    pub page_offset: str,
+    pub canonical_value: str,
+    pub module: str,
+    @std.Json(omit_empty: true) pub run: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AnchorInvariantsResponse {
+    pub ok: bool = true,
+    pub action: str = "invariants",
+    pub epoch: u64,
+    pub invariants: Vec<AnchorInvariantItem> = [],
+    pub nudges: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AnchorClusterItem {
+    pub cluster_id: u64,
+    pub space: yastreb.AddressSpace,
+    pub min_addr: str,
+    pub max_addr: str,
+    pub span: str,
+    pub handles: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AnchorClustersResponse {
+    pub ok: bool = true,
+    pub action: str = "clusters",
+    pub epoch: u64,
+    pub window: str,
+    pub clusters: Vec<AnchorClusterItem> = [],
+    pub nudges: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RebaseResponse {
+    pub ok: bool = true,
+    pub epoch: u64,
+    pub module: str,
+    pub static_base: str,
+    pub runtime_base: str,
+    pub slide: i64,
+    pub slide_hex: str,
+    pub alignment_checked: u64,
+    pub rebased_handles: Vec<str> = [],
+    @std.Json(omit_empty: true) pub anchor: Option<yastreb.Anchor> = .None,
+    pub nudges: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConvertResponse {
+    pub ok: bool = true,
+    pub epoch: u64,
+    @std.Json(omit_empty: true) pub handle: Option<str> = .None,
+    pub raw_input: str,
+    pub canonical_value: str,
+    pub from_space: yastreb.AddressSpace,
+    pub to_space: yastreb.AddressSpace,
+    pub output_value: str,
+    pub space: yastreb.AddressSpace,
+    pub confidence: yastreb.Confidence,
+    pub module: str,
+    pub build_uuid: str,
+    @std.Json(omit_empty: true) pub slide: Option<i64> = .None,
+    pub context: yastreb.VerifyContext,
+    pub checks: Vec<yastreb.VerifyCheck> = [],
+    pub nudges: Vec<str> = [],
+    @std.Json(omit_empty: true) pub pointer_flags: Vec<yastreb.PointerFlag> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CalcCommandResponse {
+    pub ok: bool = true,
+    pub mode: yastreb.calc.CalcMode,
+    pub kind: yastreb.calc.ValueKind,
+    pub expression: str,
+    pub epoch: u64,
+    pub value_u64: u64,
+    pub value_i64: i64,
+    pub hex_value: str,
+    @std.Json(omit_empty: true) pub raw_value: Option<str> = .None,
+    @std.Json(omit_empty: true) pub space: Option<yastreb.AddressSpace> = .None,
+    @std.Json(omit_empty: true) pub module: Option<str> = .None,
+    @std.Json(omit_empty: true) pub run: Option<str> = .None,
+    pub confidence: yastreb.Confidence,
+    @std.Json(omit_empty: true) pub saved_handle: Option<str> = .None,
+    pub pointer_flags: yastreb.PointerFlags = yastreb.PointerFlags.none(),
+    pub nudges: Vec<str> = [],
+}
+
+// ---------------------------------------------------------------------------
+// Global Flag Parsing & Formatting Helpers
+// ---------------------------------------------------------------------------
+
+priv struct GlobalOpts {
+    pub session_path: str,
+    pub compact: bool,
+    pub help: bool,
+    pub version: bool,
+    pub rest: Vec<str>,
+}
+
+priv fn parse_global_opts(args: Vec<str>) -> GlobalOpts needs { std.sys.Env } fails { yastreb.YastrebError } {
+    let session_path: str = match std.sys.Env.var("YASTREB_SESSION") {
+        .Some(v) => if !v.is_empty() { v } else { DEFAULT_SESSION_PATH },
+        .None => DEFAULT_SESSION_PATH,
+    }
+    let compact = false
+    let help = false
+    let version = false
+    let rest: Vec<str> = []
+
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--session" {
+            if i + 1u64 >= n {
+                fail yastreb.YastrebError.invalid_argument("--session requires a file path")
+            }
+            session_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--session=") {
+            let tail: view str = a[10u64..a.len()]
+            session_path = tail.to_owned()
+            i += 1u64
+        } else if a == "--compact" {
+            compact = true
+            i += 1u64
+        } else if a == "--help" || a == "-h" {
+            help = true
+            i += 1u64
+        } else if a == "--version" || a == "-V" {
+            version = true
+            i += 1u64
+        } else {
+            rest.push(a.clone())
+            i += 1u64
+        }
+    }
+    GlobalOpts { session_path, compact, help, version, rest }
+}
+
+priv fn encode_out<T: std.Json>(val: T, compact: bool) -> str {
+    let body = if compact {
+        yastreb.encode_compact<T>(val)
+    } else {
+        yastreb.encode_pretty<T>(val)
+    }
+    "$body\n"
+}
+
+priv fn save_session(ledger: yastreb.ledger.Ledger, path: str) -> () needs { std.sys.Fs } fails { yastreb.YastrebError } {
+    let parent_res = try std.path.parent(path)
+    match parent_res {
+        .Ok(parent) => {
+            if !parent.is_empty() && parent != "." {
+                try {
+                    std.sys.Fs.make_dir_all(parent)?
+                } catch {
+                    std.sys.IoError { kind, path: p } => fail yastreb.YastrebError.io("failed to create session directory '$p': $kind"),
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    ledger.save_to_file(path)?
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn load_session(path: str) -> yastreb.ledger.Ledger needs { std.sys.Fs } fails { yastreb.YastrebError } {
+    if !file_exists(path) {
+        fail yastreb.YastrebError.not_found("session file '$path' does not exist")
+            .with_hint("initialize a session first with `yastreb connect --provider ...`")
+    }
+    yastreb.ledger.Ledger.load_from_file(path)?
+}
+
+priv fn load_or_empty_session(path: str) -> yastreb.ledger.Ledger needs { std.sys.Fs } fails { yastreb.YastrebError } {
+    if file_exists(path) {
+        yastreb.ledger.Ledger.load_from_file(path)?
+    } else {
+        yastreb.ledger.Ledger.new("offline")
+    }
+}
+
+priv fn split_host_port_cli(spec: str) -> (str, u16) fails { yastreb.YastrebError } {
+    let clean = if spec.starts_with("gdb://") {
+        let v: view str = spec[6u64..spec.len()]
+        v.to_owned()
+    } else if spec.starts_with("tcp://") {
+        let v: view str = spec[6u64..spec.len()]
+        v.to_owned()
+    } else if spec.starts_with("lldb://") {
+        let v: view str = spec[7u64..spec.len()]
+        v.to_owned()
+    } else {
+        spec.clone()
+    }
+    let pair = try { std.text.split_once(clean, ":")? } catch {
+        NotFound { .. } => fail yastreb.YastrebError.parse("expected host:port in '$spec'"),
+    }
+    let port_u64 = yastreb.parse_u64_auto(pair.after)?
+    if port_u64 > 65535u64 {
+        fail yastreb.YastrebError.parse("TCP port out of range in '$spec'")
+    }
+    (pair.before.clone(), port_u64.to_u16())
+}
+
+priv fn usage_text(subcmd: Option<str>) -> str {
+    let header = yastreb.version_string()
+    match subcmd {
+        .Some(cmd) => {
+            if cmd == "connect" {
+                "$header\nusage: yastreb connect [--provider linux-gdb|linux-proc|ios-lldb|ios-ips|qemu|blackbox|mock] [--uri URI] [--gdb URI] [--qmp URI] [--udid ID] [--pid N] [--arch ARCH] [--page-size N] [--pac-mask HEX] [--dump PATH] [--target NAME] [--no-sync]\n"
+            } else if cmd == "sync" {
+                "$header\nusage: yastreb sync [--snapshot-save NAME [--note TEXT] | --snapshot-load NAME | --snapshot-list]\n"
+            } else if cmd == "load" {
+                "$header\nusage: yastreb load <path> [--format auto|elf|macho|pe|ips|maps|vmmap|kallsyms|symbols|json] [--name MOD] [--slide HEX] [--base HEX]\n"
+            } else if cmd == "anchor" {
+                "$header\nusage: yastreb anchor <define|observe|list|show|delete|invariants|clusters> ...\n"
+            } else if cmd == "rebase" {
+                "$header\nusage: yastreb rebase (--module NAME (--slide HEX | --base HEX) | <@handle> [--slide HEX]) [--build-uuid UUID] [--page-size N] [--force-align]\n"
+            } else if cmd == "convert" {
+                "$header\nusage: yastreb convert <@handle|hex> [--from SPACE] --to SPACE [--module NAME] [--live] [--len N]\n"
+            } else if cmd == "calc" {
+                "$header\nusage: yastreb calc <expr> [--mode eval|normalize] [--space SPACE] [--hypothesis] [--save @handle]\n"
+            } else if cmd == "verify" {
+                "$header\nusage: yastreb verify <@handle|hex> [--space SPACE] [--live] [--len N] [--allow-stale]\n"
+            } else {
+                "$header\nusage: yastreb [--session PATH] [--compact] <connect|sync|load|anchor|rebase|convert|calc|verify> [options]\n"
+            }
+        }
+        .None => "$header\nusage: yastreb [--session PATH] [--compact] <connect|sync|load|anchor|rebase|convert|calc|verify> [options]\n\nCommands:\n  connect   Attach or configure a runtime/blackbox target session\n  sync      Refresh live maps, modules, registers, or save/load named snapshots\n  load      Load binary image (ELF/Mach-O/PE/JSON) or offline dump/symbols\n  anchor    Manage grounded address anchors (define, observe, list, show, delete, invariants, clusters)\n  rebase    Apply aligned ASLR slide or runtime base with UUID verification\n  convert   Translate coordinates across file/rva/static_va/runtime_va/gva/gpa/hva\n  calc      Evaluate dimensional coordinate expressions or normalize PAC/TBI pointers\n  verify    Verify address epoch, UUID, alignment, mapping, live bytes, and disassembly\n",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command 1: `connect`
+// ---------------------------------------------------------------------------
+
+priv fn cmd_connect(args: Vec<str>, session_path: str, compact: bool) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    let provider_str: Option<str> = .None
+    let uri_str: Option<str> = .None
+    let gdb_uri: Option<str> = .None
+    let qmp_uri: Option<str> = .None
+    let udid: Option<str> = .None
+    let pid: Option<u64> = .None
+    let arch_opt: Option<yastreb.ArchKind> = .None
+    let page_size_opt: Option<u64> = .None
+    let pac_mask_opt: Option<u64> = .None
+    let dump_path: Option<str> = .None
+    let target_name: Option<str> = .None
+    let bundle_id: Option<str> = .None
+    let no_sync = false
+
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--provider" && i + 1u64 < n {
+            provider_str = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--uri" && i + 1u64 < n {
+            uri_str = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--gdb" && i + 1u64 < n {
+            gdb_uri = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--qmp" && i + 1u64 < n {
+            qmp_uri = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--udid" && i + 1u64 < n {
+            udid = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--pid" && i + 1u64 < n {
+            pid = .Some(yastreb.parse_u64_auto(args[i + 1u64])?)
+            i += 2u64
+        } else if a == "--arch" && i + 1u64 < n {
+            match yastreb.ArchKind.from_str(args[i + 1u64]) {
+                .Some(ak) => { arch_opt = .Some(ak) },
+                .None => fail yastreb.YastrebError.parse("unknown --arch '${args[i + 1u64]}'"),
+            }
+            i += 2u64
+        } else if a == "--page-size" && i + 1u64 < n {
+            page_size_opt = .Some(yastreb.parse_u64_auto(args[i + 1u64])?)
+            i += 2u64
+        } else if a == "--pac-mask" && i + 1u64 < n {
+            pac_mask_opt = .Some(yastreb.parse_hex_u64(args[i + 1u64])?)
+            i += 2u64
+        } else if a == "--dump" && i + 1u64 < n {
+            dump_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--target" && i + 1u64 < n {
+            target_name = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--bundle" && i + 1u64 < n {
+            bundle_id = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--no-sync" {
+            no_sync = true
+            i += 1u64
+        } else if !a.starts_with("-") && uri_str is .None {
+            uri_str = .Some(a.clone())
+            i += 1u64
+        } else {
+            fail yastreb.YastrebError.invalid_argument("unknown or incomplete `connect` flag '$a'")
+        }
+    }
+
+    let cfg: yastreb.ProviderConfig = match uri_str {
+        .Some(u) => {
+            if u.contains(":") {
+                yastreb.parse_target_uri(u)?
+            } else {
+                let p_name = match provider_str {
+                    .Some(ps) => ps.clone(),
+                    .None => fail yastreb.YastrebError.invalid_argument("specify --provider or a '<provider>:<target>' URI"),
+                }
+                yastreb.parse_target_uri("$p_name:$u")?
+            }
+        }
+        .None => match provider_str {
+            .Some(ps) => {
+                let kind = yastreb.ProviderKind.parse(ps)?
+                let t_label = match target_name {
+                    .Some(t) => t.clone(),
+                    .None => "$ps:default",
+                }
+                yastreb.ProviderConfig {
+                    kind,
+                    target: t_label,
+                    provider_alias: .Some(ps.clone()),
+                }
+            }
+            .None => fail yastreb.YastrebError.invalid_argument("`connect` requires --provider or --uri"),
+        },
+    }
+
+    // Apply explicit CLI flag overrides onto parsed ProviderConfig.
+    if provider_str is .Some(ps) {
+        cfg.kind = yastreb.ProviderKind.parse(ps)?
+        cfg.provider_alias = .Some(ps)
+    }
+    if target_name is .Some(t) { cfg.target = t }
+    if pid is .Some(p) { cfg.pid = .Some(p) }
+    if udid is .Some(u) { cfg.udid = .Some(u) }
+    if bundle_id is .Some(b) { cfg.bundle_id = .Some(b) }
+    if arch_opt is .Some(a) { cfg.arch_override = .Some(a) }
+    if page_size_opt is .Some(ps) { cfg.page_size_override = .Some(ps) }
+    if pac_mask_opt is .Some(pm) { cfg.pac_mask_override = .Some(pm) }
+    if dump_path is .Some(dp) {
+        cfg.dump_path = .Some(dp.clone())
+        if cfg.evidence_dir is .None && cfg.kind == .Blackbox {
+            cfg.evidence_dir = .Some(dp)
+        }
+    }
+    if gdb_uri is .Some(g) {
+        if g.starts_with("unix://") {
+            let v: view str = g[7u64..g.len()]
+            cfg.socket_path = .Some(v.to_owned())
+        } else if g.starts_with("/") {
+            cfg.socket_path = .Some(g)
+        } else {
+            let (h, pt) = split_host_port_cli(g)?
+            cfg.host = .Some(h)
+            cfg.port = .Some(pt)
+        }
+    }
+    if qmp_uri is .Some(q) {
+        if q.starts_with("unix://") {
+            let v: view str = q[7u64..q.len()]
+            cfg.qmp_socket = .Some(v.to_owned())
+        } else if q.starts_with("/") {
+            cfg.qmp_socket = .Some(q)
+        } else {
+            let (h, pt) = split_host_port_cli(q)?
+            cfg.qmp_host = .Some(h)
+            cfg.qmp_port = .Some(pt)
+        }
+    }
+
+    let ledger = yastreb.ledger.Ledger.for_provider(cfg.clone())
+    let registered_anchors: Vec<str> = []
+    let nudges: Vec<str> = []
+
+    if ledger.blackbox_mode {
+        ledger.epoch = 1u64
+        ledger.active_run = .Some("run-1")
+        nudges.push("[INFO] Connected in blackbox evidence mode (epoch 1, run-1); ungrounded hex literals > 0x1000 are blocked.")
+    } else if !no_sync {
+        let prov = yastreb.open_provider(cfg.clone())?
+        let sync_res = try ledger.sync_provider(mut prov)
+        match sync_res {
+            .Ok(outcome) => {
+                registered_anchors = outcome.registered_anchors
+                for ndg in outcome.nudges { nudges.push(ndg.clone()) }
+            }
+            .Err(err) => {
+                // Allow configuring providers whose live target is deferred when explicitly offline/unsupported,
+                // while surfacing connection/I/O failures cleanly.
+                if err.code == .UnsupportedOperationError {
+                    ledger.epoch = 1u64
+                    nudges.push("[INFO] Provider configured; run `yastreb sync` once the live target is attached.")
+                } else {
+                    fail err
+                }
+            }
+        }
+    } else {
+        ledger.epoch = 1u64
+        nudges.push("[INFO] Session initialized with --no-sync; run `yastreb sync` to capture live maps and registers.")
+    }
+
+    save_session(ledger, session_path)?
+    let provider_label = match cfg.provider_alias {
+        .Some(al) => al,
+        .None => cfg.kind.as_str(),
+    }
+    let resp = ConnectResponse {
+        ok: true,
+        epoch: ledger.epoch,
+        target: ledger.target.clone(),
+        provider: provider_label,
+        arch: ledger.arch.arch,
+        page_size: yastreb.normalize.platform_page_size(ledger.arch, cfg.page_size_override),
+        session: session_path.clone(),
+        blackbox_mode: ledger.blackbox_mode,
+        region_count: ledger.regions.len(),
+        module_count: ledger.modules.len(),
+        registered_anchors,
+        nudges,
+    }
+    encode_out(resp, compact)
+}
+
+// ---------------------------------------------------------------------------
+// Command 2: `sync`
+// ---------------------------------------------------------------------------
+
+priv fn cmd_sync(args: Vec<str>, session_path: str, compact: bool) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    let snap_save: Option<str> = .None
+    let snap_load: Option<str> = .None
+    let snap_list = false
+    let note: Option<str> = .None
+
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--snapshot-save" && i + 1u64 < n {
+            snap_save = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--snapshot-load" && i + 1u64 < n {
+            snap_load = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--snapshot-list" {
+            snap_list = true
+            i += 1u64
+        } else if a == "--note" && i + 1u64 < n {
+            note = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            fail yastreb.YastrebError.invalid_argument("unknown or incomplete `sync` flag '$a'")
+        }
+    }
+
+    let ledger = load_session(session_path)?
+
+    if snap_list {
+        let names = ledger.list_named_snapshots()
+        let resp = SyncResponse {
+            ok: true,
+            action: "snapshot_list",
+            epoch: ledger.epoch,
+            target: ledger.target.clone(),
+            anchor_count: ledger.anchors.len(),
+            snapshots: names,
+        }
+        return encode_out(resp, compact)
+    }
+
+    if snap_save is .Some(name) {
+        let saved = ledger.save_named_snapshot(name, note)?
+        save_session(ledger, session_path)?
+        let resp = SyncResponse {
+            ok: true,
+            action: "snapshot_save",
+            epoch: saved.epoch,
+            reason: "saved named snapshot '${saved.name}' bound to epoch ${saved.epoch}",
+            target: ledger.target.clone(),
+            snapshot: .Some(saved.name.clone()),
+            region_count: ledger.regions.len(),
+            module_count: ledger.modules.len(),
+            anchor_count: ledger.anchors.len(),
+            nudges: ["[INFO] Snapshot bound to epoch ${saved.epoch}; restore later with `yastreb sync --snapshot-load ${saved.name}`."],
+        }
+        return encode_out(resp, compact)
+    }
+
+    if snap_load is .Some(name) {
+        let loaded = ledger.load_named_snapshot(name)?
+        save_session(ledger, session_path)?
+        let resp = SyncResponse {
+            ok: true,
+            action: "snapshot_load",
+            epoch: loaded.epoch,
+            reason: "restored named snapshot '${loaded.name}' at epoch ${loaded.epoch}",
+            target: ledger.target.clone(),
+            snapshot: .Some(loaded.name.clone()),
+            region_count: ledger.regions.len(),
+            module_count: ledger.modules.len(),
+            anchor_count: ledger.anchors.len(),
+            nudges: ["[INFO] Restored epoch ${loaded.epoch} and ${ledger.anchors.len()} anchor(s) from snapshot '${loaded.name}'."],
+        }
+        return encode_out(resp, compact)
+    }
+
+    let cfg = match ledger.provider {
+        .Some(c) => c.clone(),
+        .None => fail yastreb.YastrebError.provider("session has no configured provider; run `yastreb connect` first"),
+    }
+    let prov = yastreb.open_provider(cfg)?
+    let outcome = ledger.sync_provider(mut prov)?
+    save_session(ledger, session_path)?
+    let resp = SyncResponse {
+        ok: true,
+        action: "sync",
+        epoch: outcome.epoch,
+        bumped: outcome.bumped,
+        reason: outcome.reason,
+        target: ledger.target.clone(),
+        region_count: outcome.region_count,
+        module_count: outcome.module_count,
+        anchor_count: ledger.anchors.len(),
+        registered_anchors: outcome.registered_anchors,
+        nudges: outcome.nudges,
+    }
+    encode_out(resp, compact)
+}
+
+// ---------------------------------------------------------------------------
+// Command 3: `load`
+// ---------------------------------------------------------------------------
+
+priv fn detect_format(path: str, bytes: [u8]) -> str {
+    if bytes.len() >= 4u64 && bytes[0] == 0x7fu8 && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F' {
+        return "elf"
+    }
+    if bytes.len() >= 4u64 {
+        let m_le = std.bytes.load_u32_le(bytes, 0u64)
+        let m_be = std.bytes.load_u32_be(bytes, 0u64)
+        if m_le == 0xfeedfacfu32 || m_le == 0xfeedfaceu32 || m_be == 0xfeedfacfu32
+            || m_be == 0xcafebabeu32 || m_be == 0xcafebabfu32
+        {
+            return "macho"
+        }
+    }
+    if bytes.len() >= 2u64 && bytes[0] == 'M' && bytes[1] == 'Z' {
+        return "pe"
+    }
+    if path.ends_with(".ips") { return "ips" }
+    if path.ends_with(".maps") || path.ends_with("/maps") { return "maps" }
+    if path.ends_with(".vmmap") { return "vmmap" }
+    if path.ends_with("kallsyms") || path.ends_with(".sym") || path.ends_with(".syms") { return "kallsyms" }
+    if path.ends_with(".json") { return "json" }
+    "unknown"
+}
+
+priv fn basename_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { return path.clone() }
+    let last = parts[parts.len() - 1u64]
+    if last.is_empty() { path.clone() } else { last.clone() }
+}
+
+priv fn cmd_load(args: Vec<str>, session_path: str, compact: bool) -> str
+    needs { std.sys.Fs }
+    fails { yastreb.YastrebError }
+{
+    let path_opt: Option<str> = .None
+    let fmt_opt: str = "auto"
+    let mod_name_opt: Option<str> = .None
+    let slide_opt: Option<i64> = .None
+    let base_opt: Option<u64> = .None
+    let run_opt: Option<str> = .None
+
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--format" && i + 1u64 < n {
+            fmt_opt = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--name" && i + 1u64 < n {
+            mod_name_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--slide" && i + 1u64 < n {
+            slide_opt = .Some(yastreb.parse_signed_offset(args[i + 1u64])?)
+            i += 2u64
+        } else if a == "--base" && i + 1u64 < n {
+            base_opt = .Some(yastreb.parse_u64_auto(args[i + 1u64])?)
+            i += 2u64
+        } else if a == "--run" && i + 1u64 < n {
+            run_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if !a.starts_with("-") && path_opt is .None {
+            path_opt = .Some(a.clone())
+            i += 1u64
+        } else {
+            fail yastreb.YastrebError.invalid_argument("unknown or incomplete `load` flag '$a'")
+        }
+    }
+
+    let path = match path_opt {
+        .Some(p) => p,
+        .None => fail yastreb.YastrebError.invalid_argument("`load` requires a file path"),
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
     } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("yastreb: failed to write to stdout")
-            5u8
+        std.sys.IoError { kind, path: p } => fail yastreb.YastrebError.io("failed to read '$p': $kind"),
+    }
+    let resolved_fmt = if fmt_opt == "auto" { detect_format(path, bytes) } else { fmt_opt }
+    let mod_name = match mod_name_opt {
+        .Some(nm) => nm.clone(),
+        .None => basename_of(path),
+    }
+
+    let ledger = load_or_empty_session(session_path)?
+    if run_opt is .Some(r) { ledger.active_run = .Some(r) }
+    let nudges: Vec<str> = []
+
+    if resolved_fmt == "maps" {
+        let text = try { std.text.from_utf8_slice(bytes)? } catch {
+            std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in maps file '$path' at byte $at"),
+        }
+        let regs = yastreb.format.dumps.parse_proc_maps(text)?
+        for mr in regs { ledger.regions.push(mr.clone()) }
+        save_session(ledger, session_path)?
+        let resp = LoadResponse {
+            ok: true,
+            epoch: ledger.epoch,
+            path,
+            format: "maps",
+            module: mod_name,
+            build_uuid: "",
+            static_base: "0x0",
+            region_count: regs.len(),
+            nudges,
+        }
+        return encode_out(resp, compact)
+    }
+
+    let parsed_mod: yastreb.ModuleInfo = if resolved_fmt == "elf" {
+        yastreb.format.elf.parse_elf(bytes, mod_name, path)?
+    } else if resolved_fmt == "macho" {
+        yastreb.format.macho.parse_macho(bytes, mod_name, path)?
+    } else if resolved_fmt == "pe" {
+        yastreb.format.pe.parse_pe(bytes, mod_name, path)?
+    } else if resolved_fmt == "json" {
+        let text = try { std.text.from_utf8_slice(bytes)? } catch {
+            std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in JSON module '$path' at byte $at"),
+        }
+        let m: yastreb.ModuleInfo = yastreb.decode_json(text)?
+        if mod_name_opt is .Some(override_name) {
+            yastreb.ModuleInfo { name: override_name, path: path.clone(), ..m }
+        } else {
+            m
+        }
+    } else if resolved_fmt == "ips" || resolved_fmt == "vmmap" || resolved_fmt == "kallsyms" || resolved_fmt == "symbols" {
+        fail yastreb.YastrebError.unsupported("format '$resolved_fmt' parser hook ready for binary-parsers merge")
+    } else {
+        fail yastreb.YastrebError.parse("unrecognized format '$resolved_fmt' for '$path' (pass --format elf|macho|pe|ips|maps|vmmap|kallsyms|symbols|json)")
+    }
+
+    let loaded = ledger.load_module(parsed_mod)?
+    let final_mod = if slide_opt is .Some(_) || base_opt is .Some(_) {
+        let rb = ledger.rebase_module(yastreb.ledger.RebaseRequest {
+            module_name: loaded.name.clone(),
+            slide: slide_opt,
+            runtime_base: base_opt,
+            bump_epoch: false,
+            rebase_anchors: false,
+        })?
+        for ndg in rb.nudges { nudges.push(ndg.clone()) }
+        yastreb.ModuleInfo {
+            runtime_base: .Some(rb.runtime_base),
+            slide: .Some(rb.slide),
+            ..loaded
+        }
+    } else {
+        loaded
+    }
+
+    save_session(ledger, session_path)?
+    let rb_hex: Option<str> = match final_mod.runtime_base {
+        .Some(rb) => .Some(yastreb.format_hex_u64(rb)),
+        .None => .None,
+    }
+    let resp = LoadResponse {
+        ok: true,
+        epoch: ledger.epoch,
+        path,
+        format: resolved_fmt,
+        module: final_mod.name,
+        build_uuid: final_mod.build_uuid,
+        static_base: yastreb.format_hex_u64(final_mod.static_base),
+        runtime_base: rb_hex,
+        slide: final_mod.effective_slide(),
+        segment_count: final_mod.segments.len(),
+        section_count: final_mod.sections.len(),
+        symbol_count: final_mod.symbols.len(),
+        region_count: ledger.regions.len(),
+        nudges,
+    }
+    encode_out(resp, compact)
+}
+
+// ---------------------------------------------------------------------------
+// Command 4: `anchor` (plus `observe` alias)
+// ---------------------------------------------------------------------------
+
+priv fn cmd_anchor(args: Vec<str>, session_path: str, compact: bool) -> str
+    needs { std.sys.Fs }
+    fails { yastreb.YastrebError }
+{
+    if args.is_empty() {
+        fail yastreb.YastrebError.invalid_argument("`anchor` requires a subcommand: define, observe, list, show, delete, invariants, clusters")
+    }
+    let first = args[0]
+    let sub: str = if first.starts_with("@") || first.starts_with("$") {
+        "define"
+    } else {
+        first.clone()
+    }
+    let sub_args: Vec<str> = if first.starts_with("@") || first.starts_with("$") {
+        args.clone()
+    } else {
+        let tail: Vec<str> = []
+        for i in 1u64..args.len() { tail.push(args[i].clone()) }
+        move tail
+    }
+
+    let ledger = load_session(session_path)?
+
+    if sub == "define" || sub == "observe" {
+        let is_observe = sub == "observe"
+        let handle_opt: Option<str> = .None
+        let addr_opt: Option<u64> = .None
+        let space: yastreb.AddressSpace = .RuntimeVa
+        let module_hint: str = ""
+        let confidence: yastreb.Confidence = if is_observe { .ObservedRaw } else { .VerifiedLive }
+        let perms_override: Option<str> = .None
+        let provenance: str = if is_observe { "cli:observe" } else { "cli:anchor" }
+        let tag_opt: Option<str> = .None
+        let sym_opt: Option<str> = .None
+        let run_opt: Option<str> = .None
+
+        let i: u64 = 0u64
+        let n = sub_args.len()
+        while i < n {
+            let a = sub_args[i]
+            if a == "--space" && i + 1u64 < n {
+                space = yastreb.AddressSpace.parse(sub_args[i + 1u64])?
+                i += 2u64
+            } else if a == "--module" && i + 1u64 < n {
+                module_hint = sub_args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--confidence" && i + 1u64 < n {
+                confidence = yastreb.Confidence.parse(sub_args[i + 1u64])?
+                i += 2u64
+            } else if a == "--perms" && i + 1u64 < n {
+                perms_override = .Some(sub_args[i + 1u64].clone())
+                i += 2u64
+            } else if a == "--provenance" && i + 1u64 < n {
+                provenance = sub_args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--tag" && i + 1u64 < n {
+                tag_opt = .Some(sub_args[i + 1u64].clone())
+                i += 2u64
+            } else if a == "--symbol" && i + 1u64 < n {
+                sym_opt = .Some(sub_args[i + 1u64].clone())
+                i += 2u64
+            } else if a == "--run" && i + 1u64 < n {
+                run_opt = .Some(sub_args[i + 1u64].clone())
+                i += 2u64
+            } else if !a.starts_with("-") && handle_opt is .None {
+                handle_opt = .Some(a.clone())
+                i += 1u64
+            } else if !a.starts_with("-") && addr_opt is .None {
+                addr_opt = .Some(yastreb.parse_u64_auto(a)?)
+                i += 1u64
+            } else {
+                fail yastreb.YastrebError.invalid_argument("unknown or incomplete `anchor $sub` flag '$a'")
+            }
+        }
+        let handle = match handle_opt {
+            .Some(h) => h,
+            .None => fail yastreb.YastrebError.invalid_argument("`anchor $sub` requires <@handle> <hex>"),
+        }
+        let raw_val = match addr_opt {
+            .Some(v) => v,
+            .None => fail yastreb.YastrebError.invalid_argument("`anchor $sub` requires a hex/numeric address"),
+        }
+
+        let prev_run = ledger.active_run.clone()
+        if run_opt is .Some(r) { ledger.active_run = .Some(r) }
+        let created = ledger.create_anchor(handle, space, raw_val, confidence, provenance, module_hint, tag_opt, sym_opt)?
+        let final_anchor = if perms_override is .Some(pm) {
+            let patched = yastreb.Anchor { perms: pm, ..created }
+            ledger.add_anchor(patched)?
+        } else {
+            created
+        }
+        if !is_observe {
+            ledger.active_run = prev_run
+        }
+
+        let nudges: Vec<str> = []
+        if final_anchor.raw_value != final_anchor.canonical_value {
+            let norm = yastreb.normalize.normalize_pointer_with(final_anchor.raw_value, ledger.arch, ledger.normalize_options(.Code))
+            for ndg in norm.nudges { nudges.push(ndg.clone()) }
+        }
+
+        save_session(ledger, session_path)?
+        let resp = AnchorActionResponse {
+            ok: true,
+            action: sub,
+            epoch: ledger.epoch,
+            anchor: .Some(final_anchor),
+            nudges,
+        }
+        return encode_out(resp, compact)
+    }
+
+    if sub == "list" {
+        let current_only = false
+        let filter_space: Option<yastreb.AddressSpace> = .None
+        let filter_run: Option<str> = .None
+        let i: u64 = 0u64
+        let n = sub_args.len()
+        while i < n {
+            let a = sub_args[i]
+            if a == "--current-epoch" {
+                current_only = true
+                i += 1u64
+            } else if a == "--space" && i + 1u64 < n {
+                filter_space = .Some(yastreb.AddressSpace.parse(sub_args[i + 1u64])?)
+                i += 2u64
+            } else if a == "--run" && i + 1u64 < n {
+                filter_run = .Some(sub_args[i + 1u64].clone())
+                i += 2u64
+            } else {
+                fail yastreb.YastrebError.invalid_argument("unknown `anchor list` flag '$a'")
+            }
+        }
+        let base_list = ledger.list_anchors(current_only)
+        let filtered: Vec<yastreb.Anchor> = []
+        for anc in base_list {
+            let sp_ok = match filter_space {
+                .Some(sp) => anc.space == sp,
+                .None => true,
+            }
+            let run_ok = match filter_run {
+                .Some(fr) => anc.run == .Some(fr.clone()),
+                .None => true,
+            }
+            if sp_ok && run_ok {
+                filtered.push(anc.clone())
+            }
+        }
+        let resp = AnchorActionResponse {
+            ok: true,
+            action: "list",
+            epoch: ledger.epoch,
+            anchors: filtered,
+        }
+        return encode_out(resp, compact)
+    }
+
+    if sub == "show" {
+        let handle_opt: Option<str> = .None
+        let allow_stale = false
+        for a in sub_args {
+            if a == "--allow-stale" { allow_stale = true }
+            else if handle_opt is .None { handle_opt = .Some(a.clone()) }
+            else { fail yastreb.YastrebError.invalid_argument("unexpected `anchor show` arg '$a'") }
+        }
+        let handle = match handle_opt {
+            .Some(h) => h,
+            .None => fail yastreb.YastrebError.invalid_argument("`anchor show` requires <@handle>"),
+        }
+        let anc = ledger.resolve_anchor(handle, !allow_stale)?
+        let resp = AnchorActionResponse {
+            ok: true,
+            action: "show",
+            epoch: ledger.epoch,
+            anchor: .Some(anc),
+        }
+        return encode_out(resp, compact)
+    }
+
+    if sub == "delete" || sub == "remove" {
+        if sub_args.is_empty() {
+            fail yastreb.YastrebError.invalid_argument("`anchor delete` requires <@handle>")
+        }
+        let handle = sub_args[0].clone()
+        let removed = match ledger.remove_anchor(handle) {
+            .Some(a) => a,
+            .None => fail yastreb.YastrebError.not_found("anchor '$handle' not found in ledger"),
+        }
+        save_session(ledger, session_path)?
+        let resp = AnchorActionResponse {
+            ok: true,
+            action: "delete",
+            epoch: ledger.epoch,
+            anchor: .Some(removed),
+        }
+        return encode_out(resp, compact)
+    }
+
+    if sub == "invariants" {
+        let page_sz = yastreb.normalize.platform_page_size(ledger.arch, .None)
+        let page_mask = if page_sz > 0u64 { page_sz - 1u64 } else { 0xfffu64 }
+        let items: Vec<AnchorInvariantItem> = []
+        for anc in ledger.anchors {
+            items.push(AnchorInvariantItem {
+                handle: anc.handle.clone(),
+                space: anc.space,
+                page_offset: yastreb.format_hex_u64(anc.canonical_value & page_mask),
+                canonical_value: yastreb.format_hex_u64(anc.canonical_value),
+                module: anc.module.clone(),
+                run: anc.run.clone(),
+            })
+        }
+        let resp = AnchorInvariantsResponse {
+            ok: true,
+            epoch: ledger.epoch,
+            invariants: items,
+        }
+        return encode_out(resp, compact)
+    }
+
+    if sub == "clusters" {
+        let window: u64 = 0x10_0000u64
+        let i: u64 = 0u64
+        while i < sub_args.len() {
+            if sub_args[i] == "--window" && i + 1u64 < sub_args.len() {
+                window = yastreb.parse_u64_auto(sub_args[i + 1u64])?
+                i += 2u64
+            } else {
+                fail yastreb.YastrebError.invalid_argument("unknown `anchor clusters` arg '${sub_args[i]}'")
+            }
+        }
+        let sorted = ledger.anchors.clone()
+        sorted.sort_by { (a: yastreb.Anchor, b: yastreb.Anchor) -> Ordering =>
+            a.canonical_value.cmp(b.canonical_value)
+        }
+        let clusters: Vec<AnchorClusterItem> = []
+        let cid: u64 = 0u64
+        let idx: u64 = 0u64
+        while idx < sorted.len() {
+            let start_a = sorted[idx]
+            let min_v = start_a.canonical_value
+            let max_v = start_a.canonical_value
+            let sp = start_a.space
+            let handles: Vec<str> = [start_a.handle.clone()]
+            let j = idx + 1u64
+            while j < sorted.len() {
+                let next_a = sorted[j]
+                if next_a.space == sp && (next_a.canonical_value - max_v) <= window {
+                    max_v = next_a.canonical_value
+                    handles.push(next_a.handle.clone())
+                    j += 1u64
+                } else {
+                    break
+                }
+            }
+            cid += 1u64
+            clusters.push(AnchorClusterItem {
+                cluster_id: cid,
+                space: sp,
+                min_addr: yastreb.format_hex_u64(min_v),
+                max_addr: yastreb.format_hex_u64(max_v),
+                span: yastreb.format_hex_u64(max_v - min_v),
+                handles,
+            })
+            idx = j
+        }
+        let resp = AnchorClustersResponse {
+            ok: true,
+            epoch: ledger.epoch,
+            window: yastreb.format_hex_u64(window),
+            clusters,
+        }
+        return encode_out(resp, compact)
+    }
+
+    fail yastreb.YastrebError.invalid_argument("unknown `anchor` subcommand '$sub'")
+}
+
+// ---------------------------------------------------------------------------
+// Command 5: `rebase`
+// ---------------------------------------------------------------------------
+
+priv fn cmd_rebase(args: Vec<str>, session_path: str, compact: bool) -> str
+    needs { std.sys.Fs }
+    fails { yastreb.YastrebError }
+{
+    let module_opt: Option<str> = .None
+    let handle_opt: Option<str> = .None
+    let slide_opt: Option<i64> = .None
+    let base_opt: Option<u64> = .None
+    let static_base_opt: Option<u64> = .None
+    let build_uuid_opt: Option<str> = .None
+    let page_size_opt: Option<u64> = .None
+    let force_align = false
+    let bump_epoch = true
+
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--module" && i + 1u64 < n {
+            module_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--slide" && i + 1u64 < n {
+            slide_opt = .Some(yastreb.parse_signed_offset(args[i + 1u64])?)
+            i += 2u64
+        } else if a == "--base" && i + 1u64 < n {
+            base_opt = .Some(yastreb.parse_u64_auto(args[i + 1u64])?)
+            i += 2u64
+        } else if a == "--static-base" && i + 1u64 < n {
+            static_base_opt = .Some(yastreb.parse_u64_auto(args[i + 1u64])?)
+            i += 2u64
+        } else if a == "--build-uuid" && i + 1u64 < n {
+            build_uuid_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--page-size" && i + 1u64 < n {
+            page_size_opt = .Some(yastreb.parse_u64_auto(args[i + 1u64])?)
+            i += 2u64
+        } else if a == "--force-align" {
+            force_align = true
+            i += 1u64
+        } else if a == "--no-bump" {
+            bump_epoch = false
+            i += 1u64
+        } else if (a.starts_with("@") || a.starts_with("$")) && handle_opt is .None {
+            handle_opt = .Some(a.clone())
+            i += 1u64
+        } else {
+            fail yastreb.YastrebError.invalid_argument("unknown or incomplete `rebase` flag '$a'")
+        }
+    }
+
+    let ledger = load_session(session_path)?
+    let effective_page_size: Option<u64> = if force_align { .Some(1u64) } else { page_size_opt }
+
+    if module_opt is .Some(mod_name) {
+        let outcome = ledger.rebase_module(yastreb.ledger.RebaseRequest {
+            module_name: mod_name,
+            slide: slide_opt,
+            runtime_base: base_opt,
+            static_base: static_base_opt,
+            expected_build_uuid: build_uuid_opt,
+            page_size_override: effective_page_size,
+            bump_epoch,
+            rebase_anchors: true,
+        })?
+        let nudges = outcome.nudges
+        if force_align {
+            nudges.push("[WARN] Platform page-alignment guard bypassed via --force-align.")
+        }
+        save_session(ledger, session_path)?
+        let resp = RebaseResponse {
+            ok: true,
+            epoch: outcome.epoch,
+            module: outcome.module,
+            static_base: yastreb.format_hex_u64(outcome.static_base),
+            runtime_base: yastreb.format_hex_u64(outcome.runtime_base),
+            slide: outcome.slide,
+            slide_hex: yastreb.format_signed_hex(outcome.slide),
+            alignment_checked: outcome.alignment_checked,
+            rebased_handles: outcome.rebased_handles,
+            nudges,
+        }
+        return encode_out(resp, compact)
+    }
+
+    if handle_opt is .Some(handle) {
+        let rebased = ledger.rebase_anchor(handle, slide_opt, effective_page_size)?
+        let sl = rebased.slide ?? 0i64
+        let nudges: Vec<str> = []
+        if force_align {
+            nudges.push("[WARN] Platform page-alignment guard bypassed via --force-align.")
+        }
+        save_session(ledger, session_path)?
+        let resp = RebaseResponse {
+            ok: true,
+            epoch: ledger.epoch,
+            module: rebased.module.clone(),
+            static_base: "0x0",
+            runtime_base: yastreb.format_hex_u64(rebased.canonical_value),
+            slide: sl,
+            slide_hex: yastreb.format_signed_hex(sl),
+            alignment_checked: yastreb.normalize.platform_page_size(ledger.arch, effective_page_size),
+            rebased_handles: [rebased.handle.clone()],
+            anchor: .Some(rebased),
+            nudges,
+        }
+        return encode_out(resp, compact)
+    }
+
+    fail yastreb.YastrebError.invalid_argument("`rebase` requires either --module <name> or <@handle>")
+}
+
+// ---------------------------------------------------------------------------
+// Shared Live/Static Memory Peek & Disk Comparison Helpers
+// ---------------------------------------------------------------------------
+
+priv fn try_read_live_bytes(
+    ledger: yastreb.ledger.Ledger,
+    space: yastreb.AddressSpace,
+    addr: u64,
+    len: u64,
+) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+{
+    match ledger.provider {
+        .Some(cfg) => {
+            let opened = try yastreb.open_provider(cfg)
+            match move opened {
+                .Ok(prov) => {
+                    let read_res = try prov.read_bytes(space, addr, len)
+                    match move read_res {
+                        .Ok(bs) => .Some(move bs),
+                        .Err(_) => .None,
+                    }
+                }
+                .Err(_) => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn try_read_static_disk_bytes(
+    ledger: yastreb.ledger.Ledger,
+    module_name: str,
+    space: yastreb.AddressSpace,
+    canonical_addr: u64,
+    len: u64,
+) -> Option<Vec<u8>>
+    needs { std.sys.Fs }
+{
+    let mod_path: Option<str> = .None
+    for m in ledger.modules {
+        if m.name == module_name && !m.path.is_empty() {
+            mod_path = .Some(m.path.clone())
+            break
+        }
+    }
+    let path = match mod_path {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if !file_exists(path) { return .None }
+    let file_off_res = try ledger.convert_address(canonical_addr, space, .File)
+    let file_off = match file_off_res {
+        .Ok(tr) => tr.output_value,
+        .Err(_) => return .None,
+    }
+    let opened = try std.sys.Fs.open(path, std.sys.OpenHow.Read)
+    match move opened {
+        .Ok(fd) => {
+            defer std.sys.Fs.close_quiet(move fd)
+            let buf = std.bytes.Bytes.with_capacity(len)
+            let read_res = try std.sys.Fs.read_at(fd, file_off, len, mut buf)
+            match read_res {
+                .Ok(got) => if got > 0u64 { .Some(std.bytes.Bytes.into_vec(move buf)) } else { .None },
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn bytes_prefix_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    let n = std.num.min<u64>(a.len(), b.len())
+    if n == 0u64 { return false }
+    for i in 0u64..n {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Command 6: `convert`
+// ---------------------------------------------------------------------------
+
+priv fn cmd_convert(args: Vec<str>, session_path: str, compact: bool) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    let input_opt: Option<str> = .None
+    let from_opt: Option<yastreb.AddressSpace> = .None
+    let to_opt: Option<yastreb.AddressSpace> = .None
+    let module_opt: Option<str> = .None
+    let want_live = false
+    let peek_len: u64 = 16u64
+
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--from" && i + 1u64 < n {
+            from_opt = .Some(yastreb.AddressSpace.parse(args[i + 1u64])?)
+            i += 2u64
+        } else if a == "--to" && i + 1u64 < n {
+            to_opt = .Some(yastreb.AddressSpace.parse(args[i + 1u64])?)
+            i += 2u64
+        } else if a == "--module" && i + 1u64 < n {
+            module_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--live" {
+            want_live = true
+            i += 1u64
+        } else if a == "--len" && i + 1u64 < n {
+            peek_len = yastreb.parse_u64_auto(args[i + 1u64])?
+            i += 2u64
+        } else if !a.starts_with("-") && input_opt is .None {
+            input_opt = .Some(a.clone())
+            i += 1u64
+        } else {
+            fail yastreb.YastrebError.invalid_argument("unknown or incomplete `convert` flag '$a'")
+        }
+    }
+
+    let raw_input = match input_opt {
+        .Some(s) => s,
+        .None => fail yastreb.YastrebError.invalid_argument("`convert` requires <@handle|hex>"),
+    }
+    let to_space = match to_opt {
+        .Some(sp) => sp,
+        .None => fail yastreb.YastrebError.invalid_argument("`convert` requires --to <space>"),
+    }
+
+    let ledger = load_session(session_path)?
+    let nudges: Vec<str> = []
+    let checks: Vec<yastreb.VerifyCheck> = []
+
+    let handle_opt: Option<str> = .None
+    let from_space: yastreb.AddressSpace = .RuntimeVa
+    let raw_val: u64 = 0u64
+    let canonical_val: u64 = 0u64
+    let ptr_flags = yastreb.PointerFlags.none()
+    let base_conf = yastreb.Confidence.ObservedRaw
+
+    if raw_input.starts_with("@") || raw_input.starts_with("$") {
+        let anc = ledger.resolve_anchor(raw_input, true)?
+        handle_opt = .Some(anc.handle.clone())
+        from_space = match from_opt {
+            .Some(sp) => {
+                if sp != anc.space {
+                    fail yastreb.YastrebError.space_mismatch(anc.space.as_str(), sp.as_str(), "convert --from disagrees with anchor space")
+                }
+                sp
+            }
+            .None => anc.space,
+        }
+        raw_val = anc.raw_value
+        canonical_val = anc.canonical_value
+        ptr_flags = anc.pointer_flags
+        base_conf = anc.confidence
+        checks.push(yastreb.VerifyCheck { name: "epoch_current", passed: true, detail: "epoch ${ledger.epoch}" })
+    } else {
+        from_space = match from_opt {
+            .Some(sp) => sp,
+            .None => fail yastreb.YastrebError.invalid_argument("`convert` with a raw address requires --from <space>"),
+        }
+        raw_val = yastreb.parse_u64_auto(raw_input)?
+        if from_space.is_virtual() {
+            let norm = yastreb.normalize.normalize_pointer_with(raw_val, ledger.arch, ledger.normalize_options(.Code))
+            canonical_val = norm.canonical_value
+            ptr_flags = norm.flags
+            for ndg in norm.nudges { nudges.push(ndg.clone()) }
+            if norm.changed {
+                checks.push(yastreb.VerifyCheck { name: "pac_canonical", passed: true, detail: "normalized ${norm.raw_hex} -> ${norm.canonical_hex}" })
+            }
+        } else {
+            canonical_val = raw_val
+        }
+    }
+
+    // Filter modules if --module was explicitly specified.
+    let scoped_modules: Vec<yastreb.ModuleInfo> = match module_opt {
+        .Some(mn) => {
+            let ms: Vec<yastreb.ModuleInfo> = []
+            for m in ledger.modules {
+                if m.name == mn || m.path == mn { ms.push(m.clone()) }
+            }
+            if ms.is_empty() {
+                fail yastreb.YastrebError.not_found("module '$mn' not found in ledger")
+            }
+            move ms
+        }
+        .None => ledger.modules.clone(),
+    }
+
+    let need_provider = want_live || from_space is .Gva | .Gpa | .Hva || to_space is .Gva | .Gpa | .Hva
+    let tr: yastreb.TranslationResult = if need_provider && ledger.provider is .Some(cfg) {
+        let opened = try yastreb.open_provider(cfg)
+        match move opened {
+            .Ok(prov) => {
+                let res = try prov.translate(from_space, to_space, canonical_val)
+                match res {
+                    .Ok(t) => t,
+                    .Err(e) => {
+                        if from_space is .Gva | .Gpa | .Hva || to_space is .Gva | .Gpa | .Hva {
+                            fail e
+                        }
+                        yastreb.translate_address_from_data(from_space, to_space, canonical_val, scoped_modules, ledger.regions)?
+                    }
+                }
+            }
+            .Err(e) => {
+                if from_space is .Gva | .Gpa | .Hva || to_space is .Gva | .Gpa | .Hva {
+                    fail e
+                }
+                yastreb.translate_address_from_data(from_space, to_space, canonical_val, scoped_modules, ledger.regions)?
+            }
+        }
+    } else {
+        yastreb.translate_address_from_data(from_space, to_space, canonical_val, scoped_modules, ledger.regions)?
+    }
+
+    let mod_name = match tr.module {
+        .Some(m) => m,
+        .None => "",
+    }
+    let build_uuid: str = ""
+    for m in ledger.modules {
+        if m.name == mod_name {
+            build_uuid = m.build_uuid.clone()
+            break
+        }
+    }
+
+    let cls = yastreb.classify_address_from_data(to_space, tr.output_value, ledger.regions, ledger.modules)
+    let peek_space = if to_space.is_live() { to_space } else if from_space.is_live() { from_space } else { to_space }
+    let peek_addr = if to_space.is_live() { tr.output_value } else if from_space.is_live() { canonical_val } else { tr.output_value }
+    let live_bs_opt: Option<Vec<u8>> = if peek_space.is_live() {
+        try_read_live_bytes(ledger, peek_space, peek_addr, peek_len)
+    } else {
+        .None
+    }
+    let eff_bytes_opt: Option<Vec<u8>> = match live_bs_opt {
+        .Some(bs) => .Some(bs),
+        .None => try_read_static_disk_bytes(ledger, mod_name, to_space, tr.output_value, peek_len),
+    }
+    let live_bytes_hex: Option<str> = match eff_bytes_opt {
+        .Some(bs) => .Some(yastreb.format_bytes_hex(bs)),
+        .None => .None,
+    }
+    let insn_opt: Option<str> = match eff_bytes_opt {
+        .Some(bs) => yastreb.format.disasm.decode_one(ledger.arch.arch, tr.output_value, bs),
+        .None => .None,
+    }
+
+    let combined_flags = yastreb.PointerFlags.union(ptr_flags, tr.pointer_flags)
+    let conf = if handle_opt is .Some(_) {
+        yastreb.Confidence.min(base_conf, tr.confidence)
+    } else {
+        tr.confidence
+    }
+
+    let resp = ConvertResponse {
+        ok: true,
+        epoch: ledger.epoch,
+        handle: handle_opt,
+        raw_input,
+        canonical_value: yastreb.format_hex_u64(canonical_val),
+        from_space,
+        to_space,
+        output_value: yastreb.format_hex_u64(tr.output_value),
+        space: to_space,
+        confidence: conf,
+        module: mod_name,
+        build_uuid,
+        slide: tr.slide,
+        context: yastreb.VerifyContext {
+            segment: match tr.segment {
+                .Some(s) => .Some(s),
+                .None => cls.segment,
+            },
+            perms: if !tr.perms.is_empty() { tr.perms } else { cls.perms },
+            symbol: cls.symbol,
+            live_bytes: live_bytes_hex,
+            insn: insn_opt,
+        },
+        checks,
+        nudges,
+        pointer_flags: combined_flags.to_flags(),
+    }
+    encode_out(resp, compact)
+}
+
+// ---------------------------------------------------------------------------
+// Command 7: `calc`
+// ---------------------------------------------------------------------------
+
+priv fn cmd_calc(args: Vec<str>, session_path: str, compact: bool) -> str
+    needs { std.sys.Fs }
+    fails { yastreb.YastrebError }
+{
+    let expr_parts: Vec<str> = []
+    let mode: yastreb.calc.CalcMode = .Evaluate
+    let space_override: Option<yastreb.AddressSpace> = .None
+    let allow_hypothesis = false
+    let force_blackbox = false
+    let require_current = true
+    let pac_mask_opt: Option<u64> = .None
+    let save_handle: Option<str> = .None
+
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--mode" && i + 1u64 < n {
+            let m = args[i + 1u64]
+            if m == "eval" || m == "evaluate" { mode = .Evaluate }
+            else if m == "normalize" { mode = .Normalize }
+            else { fail yastreb.YastrebError.parse("unknown --mode '$m' (expected: eval | normalize)") }
+            i += 2u64
+        } else if a == "--space" && i + 1u64 < n {
+            space_override = .Some(yastreb.AddressSpace.parse(args[i + 1u64])?)
+            i += 2u64
+        } else if a == "--hypothesis" || a == "--allow-hypothesis" {
+            allow_hypothesis = true
+            i += 1u64
+        } else if a == "--blackbox" {
+            force_blackbox = true
+            i += 1u64
+        } else if a == "--allow-stale" {
+            require_current = false
+            i += 1u64
+        } else if a == "--pac-mask" && i + 1u64 < n {
+            pac_mask_opt = .Some(yastreb.parse_hex_u64(args[i + 1u64])?)
+            i += 2u64
+        } else if a == "--save" && i + 1u64 < n {
+            save_handle = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            expr_parts.push(a.clone())
+            i += 1u64
+        }
+    }
+
+    if expr_parts.is_empty() {
+        fail yastreb.YastrebError.invalid_argument("`calc` requires an expression")
+    }
+    let expr = std.text.join(expr_parts, " ")
+    let ledger = load_or_empty_session(session_path)?
+
+    let opts = yastreb.calc.CalcOptions {
+        mode,
+        blackbox_mode: force_blackbox || ledger.blackbox_mode,
+        allow_hypothesis,
+        require_current_epoch: require_current,
+        pac_mask_override: pac_mask_opt,
+    }
+    let res = yastreb.calc.eval_expr(expr, ledger, opts)?
+
+    let effective_space: Option<yastreb.AddressSpace> = match space_override {
+        .Some(sp) => .Some(sp),
+        .None => res.space,
+    }
+    let saved_opt: Option<str> = .None
+    if save_handle is .Some(h) {
+        let save_sp: yastreb.AddressSpace = match effective_space {
+            .Some(sp) => sp,
+            .None => .RuntimeVa,
+        }
+        let mod_hint = match res.module {
+            .Some(m) => m.clone(),
+            .None => "",
+        }
+        let saved_anc = ledger.create_anchor(h, save_sp, res.value_u64, res.confidence, "calc:${res.expression}", mod_hint, .None, .None)?
+        let with_flags = yastreb.Anchor {
+            raw_value: match res.raw_value {
+                .Some(rv) => rv,
+                .None => saved_anc.raw_value,
+            },
+            pointer_flags: yastreb.PointerFlags.union(saved_anc.pointer_flags, res.pointer_flags),
+            ..saved_anc
+        }
+        let _ = ledger.add_anchor(with_flags)?
+        save_session(ledger, session_path)?
+        saved_opt = .Some(h)
+    }
+
+    let raw_hex_opt: Option<str> = match res.raw_value {
+        .Some(rv) => .Some(yastreb.format_hex_u64_padded(rv, 16u64)),
+        .None => .None,
+    }
+    let resp = CalcCommandResponse {
+        ok: true,
+        mode: res.mode,
+        kind: res.kind,
+        expression: res.expression,
+        epoch: res.epoch ?? ledger.epoch,
+        value_u64: res.value_u64,
+        value_i64: res.value_i64,
+        hex_value: res.hex_value,
+        raw_value: raw_hex_opt,
+        space: effective_space,
+        module: res.module,
+        run: res.run,
+        confidence: res.confidence,
+        saved_handle: saved_opt,
+        pointer_flags: res.pointer_flags,
+        nudges: res.nudges,
+    }
+    encode_out(resp, compact)
+}
+
+// ---------------------------------------------------------------------------
+// Command 8: `verify`
+// ---------------------------------------------------------------------------
+
+priv fn page_align_check_name(align: u64) -> str {
+    if align == 0x4000u64 { "page_16k_aligned" }
+    else if align == 0x1000u64 { "page_4k_aligned" }
+    else if align == 0x10000u64 { "page_64k_aligned" }
+    else { "page_aligned" }
+}
+
+priv fn cmd_verify(args: Vec<str>, session_path: str, compact: bool) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    let input_opt: Option<str> = .None
+    let space_override: Option<yastreb.AddressSpace> = .None
+    let want_live = false
+    let read_len: u64 = 16u64
+    let allow_stale = false
+
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--space" && i + 1u64 < n {
+            space_override = .Some(yastreb.AddressSpace.parse(args[i + 1u64])?)
+            i += 2u64
+        } else if a == "--live" {
+            want_live = true
+            i += 1u64
+        } else if a == "--len" && i + 1u64 < n {
+            read_len = yastreb.parse_u64_auto(args[i + 1u64])?
+            i += 2u64
+        } else if a == "--allow-stale" {
+            allow_stale = true
+            i += 1u64
+        } else if !a.starts_with("-") && input_opt is .None {
+            input_opt = .Some(a.clone())
+            i += 1u64
+        } else {
+            fail yastreb.YastrebError.invalid_argument("unknown or incomplete `verify` flag '$a'")
+        }
+    }
+
+    let raw_input = match input_opt {
+        .Some(s) => s,
+        .None => fail yastreb.YastrebError.invalid_argument("`verify` requires <@handle|hex>"),
+    }
+
+    let ledger = load_session(session_path)?
+    let checks: Vec<yastreb.VerifyCheck> = []
+    let nudges: Vec<str> = []
+
+    let handle_opt: Option<str> = .None
+    let space: yastreb.AddressSpace = .RuntimeVa
+    let raw_val: u64 = 0u64
+    let canonical_val: u64 = 0u64
+    let ptr_flags = yastreb.PointerFlags.none()
+    let confidence = yastreb.Confidence.ObservedRaw
+    let anchor_mod: str = ""
+    let anchor_uuid: str = ""
+    let anchor_slide: Option<i64> = .None
+
+    if raw_input.starts_with("@") || raw_input.starts_with("$") {
+        let anc = ledger.resolve_anchor(raw_input, !allow_stale)?
+        handle_opt = .Some(anc.handle.clone())
+        space = match space_override {
+            .Some(sp) => sp,
+            .None => anc.space,
+        }
+        raw_val = anc.raw_value
+        canonical_val = anc.canonical_value
+        ptr_flags = anc.pointer_flags
+        confidence = anc.confidence
+        anchor_mod = anc.module.clone()
+        anchor_uuid = anc.build_uuid.clone()
+        anchor_slide = anc.slide
+
+        let epoch_ok = !anc.is_stale(ledger.epoch)
+        checks.push(yastreb.VerifyCheck {
+            name: "epoch_current",
+            passed: epoch_ok,
+            detail: if epoch_ok { "ok (epoch ${ledger.epoch})" } else { "stale (anchor epoch ${anc.epoch} != current ${ledger.epoch})" },
+        })
+        if anc.raw_value != anc.canonical_value {
+            let norm = yastreb.normalize.normalize_pointer_with(anc.raw_value, ledger.arch, ledger.normalize_options(.Code))
+            for ndg in norm.nudges { nudges.push(ndg.clone()) }
+            checks.push(yastreb.VerifyCheck { name: "pac_canonical", passed: true, detail: "ok (${norm.raw_hex} -> ${norm.canonical_hex})" })
+        }
+    } else {
+        space = match space_override {
+            .Some(sp) => sp,
+            .None => .RuntimeVa,
+        }
+        if ledger.blackbox_mode {
+            let v = yastreb.parse_u64_auto(raw_input)?
+            if (raw_input.starts_with("0x") || raw_input.starts_with("0X")) && v > yastreb.calc.BLACKBOX_LITERAL_THRESHOLD {
+                fail yastreb.YastrebError.ungrounded_blackbox_literal(raw_input)
+            }
+        }
+        raw_val = yastreb.parse_u64_auto(raw_input)?
+        if space.is_virtual() {
+            let norm = yastreb.normalize.normalize_pointer_with(raw_val, ledger.arch, ledger.normalize_options(.Code))
+            canonical_val = norm.canonical_value
+            ptr_flags = norm.flags
+            for ndg in norm.nudges { nudges.push(ndg.clone()) }
+            if norm.changed {
+                checks.push(yastreb.VerifyCheck { name: "pac_canonical", passed: true, detail: "ok (${norm.raw_hex} -> ${norm.canonical_hex})" })
+            }
+        } else {
+            canonical_val = raw_val
+        }
+        checks.push(yastreb.VerifyCheck { name: "epoch_current", passed: true, detail: "ok (epoch ${ledger.epoch})" })
+    }
+
+    // Live provider classification when connected, falling back to ledger snapshot.
+    let cls: yastreb.AddressClassification = if (want_live || ledger.provider is .Some(_)) && ledger.provider is .Some(cfg) {
+        let opened = try yastreb.open_provider(cfg)
+        match move opened {
+            .Ok(prov) => {
+                let c_res = try prov.classify_address(space, canonical_val)
+                match c_res {
+                    .Ok(c) => c,
+                    .Err(_) => yastreb.classify_address_from_data(space, canonical_val, ledger.regions, ledger.modules),
+                }
+            }
+            .Err(_) => yastreb.classify_address_from_data(space, canonical_val, ledger.regions, ledger.modules),
+        }
+    } else {
+        yastreb.classify_address_from_data(space, canonical_val, ledger.regions, ledger.modules)
+    }
+
+    let mod_name = match cls.module {
+        .Some(m) => m.clone(),
+        .None => anchor_mod,
+    }
+
+    let mod_uuid: str = anchor_uuid.clone()
+    let mod_slide: Option<i64> = anchor_slide
+    for m in ledger.modules {
+        if !mod_name.is_empty() && m.name == mod_name {
+            if !anchor_uuid.is_empty() && !m.build_uuid.is_empty() {
+                let uuid_res = try yastreb.ledger.verify_build_uuid_match(m.name, m.build_uuid, anchor_uuid)
+                match uuid_res {
+                    .Ok(_) => checks.push(yastreb.VerifyCheck { name: "uuid_match", passed: true, detail: "ok (${m.build_uuid})" }),
+                    .Err(_) => {
+                        checks.push(yastreb.VerifyCheck { name: "uuid_match", passed: false, detail: "mismatch (module ${m.build_uuid} != anchor $anchor_uuid)" })
+                        nudges.push("[WARN] Binary UUID mismatch for module ${m.name}; reload matching binary.")
+                    }
+                }
+            } else if !m.build_uuid.is_empty() {
+                checks.push(yastreb.VerifyCheck { name: "uuid_match", passed: true, detail: "ok (${m.build_uuid})" })
+            }
+            mod_uuid = m.build_uuid.clone()
+            if m.effective_slide() is .Some(sl) { mod_slide = .Some(sl) }
+            break
+        }
+    }
+
+    // Platform page-alignment check on active ASLR slide.
+    let page_sz = yastreb.normalize.platform_page_size(ledger.arch, .None)
+    if mod_slide is .Some(sl) {
+        let aligned = yastreb.normalize.is_slide_aligned(sl, page_sz)
+        checks.push(yastreb.VerifyCheck {
+            name: page_align_check_name(page_sz),
+            passed: aligned,
+            detail: if aligned { "ok (slide ${yastreb.format_signed_hex(sl)})" } else { "misaligned slide ${yastreb.format_signed_hex(sl)} for ${yastreb.format_hex_u64(page_sz)} page size" },
+        })
+    }
+
+    // Live VM region mapping & RAM vs MMIO classification check.
+    let map_check_name = if space.is_live() { "mapped_live" } else { "mapped_static" }
+    checks.push(yastreb.VerifyCheck {
+        name: map_check_name,
+        passed: cls.mapped,
+        detail: if cls.mapped { "ok (${cls.perms})" } else { "unmapped in ${space.as_str()}" },
+    })
+
+    if cls.mapped {
+        let mem_class_detail = match cls.class {
+            .Mmio => {
+                nudges.push("[WARN] Target address lies in MMIO space; memory reads may have device side effects.")
+                "mmio"
+            }
+            .Kernel => "kernel_ram"
+            .Code => "ram (code)"
+            .Rodata => "ram (rodata)"
+            .Data => "ram (data)"
+            .Heap => "ram (heap)"
+            .Stack => "ram (stack)"
+            .DyldSharedCache => "ram (dyld_shared_cache)"
+            .Mapped | .Unmapped | .Unknown => "ram"
+        }
+        checks.push(yastreb.VerifyCheck { name: "mem_class", passed: cls.class != .Mmio, detail: mem_class_detail })
+    }
+
+    // Instruction alignment check when mapped executable.
+    let perms = yastreb.Perms.parse(cls.perms)
+    if cls.mapped && perms.exec && ledger.arch.insn_align > 1u64 {
+        let insn_ok = (canonical_val % ledger.arch.insn_align) == 0u64
+        checks.push(yastreb.VerifyCheck {
+            name: "insn_aligned",
+            passed: insn_ok,
+            detail: if insn_ok { "ok (${ledger.arch.insn_align}-byte aligned)" } else { "misaligned for ${ledger.arch.arch.as_str()} (${ledger.arch.insn_align}-byte insns)" },
+        })
+    }
+
+    // Live bytes peek + static disk bytes verification + instruction disassembly.
+    let live_bytes_opt: Option<Vec<u8>> = if cls.mapped && space.is_live() && read_len > 0u64 {
+        try_read_live_bytes(ledger, space, canonical_val, read_len)
+    } else {
+        .None
+    }
+    let disk_bytes_opt: Option<Vec<u8>> = if !mod_name.is_empty() && read_len > 0u64 {
+        try_read_static_disk_bytes(ledger, mod_name, space, canonical_val, read_len)
+    } else {
+        .None
+    }
+
+    let final_bytes_opt: Option<Vec<u8>> = match live_bytes_opt {
+        .Some(live_bs) => {
+            if disk_bytes_opt is .Some(disk_bs) {
+                let matched = bytes_prefix_equal(live_bs, disk_bs)
+                checks.push(yastreb.VerifyCheck {
+                    name: "disk_bytes_match",
+                    passed: matched,
+                    detail: if matched { "ok" } else { "mismatch (live RAM differs from static binary on disk)" },
+                })
+                if !matched {
+                    nudges.push("[WARN] Live RAM bytes differ from static disk binary (JIT, inline hook, self-modified code, or decrypted segment).")
+                }
+            }
+            if handle_opt is .None && cls.confidence == .VerifiedLive {
+                confidence = .VerifiedLive
+            }
+            .Some(live_bs)
+        }
+        .None => {
+            if cls.mapped && handle_opt is .None {
+                confidence = cls.confidence
+            }
+            disk_bytes_opt
+        }
+    }
+
+    let live_bytes_hex: Option<str> = match final_bytes_opt {
+        .Some(bs) => .Some(yastreb.format_bytes_hex(bs)),
+        .None => .None,
+    }
+    let insn_opt: Option<str> = match final_bytes_opt {
+        .Some(bs) => yastreb.format.disasm.decode_one(ledger.arch.arch, canonical_val, bs),
+        .None => .None,
+    }
+
+    let all_ok = cls.mapped
+    for chk in checks {
+        if !chk.passed { all_ok = false }
+    }
+
+    let report = yastreb.VerifyReport {
+        ok: all_ok,
+        epoch: ledger.epoch,
+        handle: handle_opt,
+        raw_input,
+        canonical_value: yastreb.format_hex_u64(canonical_val),
+        space,
+        confidence,
+        module: mod_name,
+        build_uuid: mod_uuid,
+        slide: mod_slide,
+        context: yastreb.VerifyContext {
+            segment: cls.segment,
+            perms: cls.perms,
+            symbol: cls.symbol,
+            live_bytes: live_bytes_hex,
+            insn: insn_opt,
+        },
+        checks,
+        nudges,
+        pointer_flags: ptr_flags.to_flags(),
+    }
+    encode_out(report, compact)
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level CLI Execution & Entry Point
+// ---------------------------------------------------------------------------
+
+/// Executes the Yastreb CLI against `args` (excluding argv[0]), returning structured [[CliOutcome]].
+pub fn execute(args: Vec<str>) -> CliOutcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Env }
+{
+    let globals_res = try parse_global_opts(args)
+    let globals = match globals_res {
+        .Ok(g) => g,
+        .Err(err) => {
+            let body = encode_out(err.to_response(), false)
+            return CliOutcome { exit_code: err.code.exit_code(), stdout: body, stderr: "" }
+        }
+    }
+
+    if globals.version {
+        return CliOutcome { exit_code: 0u8, stdout: "${yastreb.version_string()}\n", stderr: "" }
+    }
+    if globals.help || globals.rest.is_empty() {
+        let sub_opt: Option<str> = if globals.rest.is_empty() { .None } else { .Some(globals.rest[0].clone()) }
+        return CliOutcome { exit_code: 0u8, stdout: usage_text(sub_opt), stderr: "" }
+    }
+
+    let cmd = globals.rest[0].clone()
+    let sub_args: Vec<str> = []
+    for i in 1u64..globals.rest.len() {
+        sub_args.push(globals.rest[i].clone())
+    }
+
+    if cmd == "help" {
+        let topic: Option<str> = if sub_args.is_empty() { .None } else { .Some(sub_args[0].clone()) }
+        return CliOutcome { exit_code: 0u8, stdout: usage_text(topic), stderr: "" }
+    }
+
+    let dispatch_res: Result<str, yastreb.YastrebError> = if cmd == "connect" {
+        try cmd_connect(sub_args, globals.session_path, globals.compact)
+    } else if cmd == "sync" {
+        try cmd_sync(sub_args, globals.session_path, globals.compact)
+    } else if cmd == "load" {
+        try cmd_load(sub_args, globals.session_path, globals.compact)
+    } else if cmd == "anchor" {
+        try cmd_anchor(sub_args, globals.session_path, globals.compact)
+    } else if cmd == "observe" {
+        let fwd: Vec<str> = ["observe"]
+        for a in sub_args { fwd.push(a.clone()) }
+        try cmd_anchor(fwd, globals.session_path, globals.compact)
+    } else if cmd == "rebase" {
+        try cmd_rebase(sub_args, globals.session_path, globals.compact)
+    } else if cmd == "convert" {
+        try cmd_convert(sub_args, globals.session_path, globals.compact)
+    } else if cmd == "calc" {
+        try cmd_calc(sub_args, globals.session_path, globals.compact)
+    } else if cmd == "verify" {
+        try cmd_verify(sub_args, globals.session_path, globals.compact)
+    } else {
+        .Err(yastreb.YastrebError.invalid_argument("unknown Yastreb command '$cmd' (expected: connect, sync, load, anchor, rebase, convert, calc, verify)"))
+    }
+
+    match dispatch_res {
+        .Ok(out_text) => CliOutcome { exit_code: 0u8, stdout: out_text, stderr: "" },
+        .Err(err) => {
+            let body = encode_out(err.to_response(), globals.compact)
+            CliOutcome { exit_code: err.code.exit_code(), stdout: body, stderr: "" }
         }
     }
 }
 
-/// Runs the Yastreb CLI against `args` (excluding argv[0]), returning the process exit status.
+/// Runs the Yastreb CLI against `args` (excluding argv[0]), writing stdout/stderr and returning exit code.
 pub fn run(args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Env, std.sys.Stdio }
 {
-    if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
-        let help = "${yastreb.version_string()}\nusage: yastreb <connect|sync|load|anchor|rebase|convert|calc|verify> [options]\n"
-        return write_stdout_line(help)
+    let outcome = execute(args)
+    if !outcome.stdout.is_empty() {
+        try {
+            std.sys.Stdio.write_out(outcome.stdout)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("yastreb: failed to write to stdout")
+                return 5u8
+            }
+        }
     }
-    if args[0] == "--version" || args[0] == "-V" {
-        return write_stdout_line("${yastreb.version_string()}\n")
+    if !outcome.stderr.is_empty() {
+        std.sys.Stdio.eprintln(outcome.stderr)
     }
-    let cmd = args[0].clone()
-    let err = yastreb.YastrebError.unsupported("CLI subcommand '$cmd' Wave 2 implementation pending")
-    let json_out = yastreb.encode_pretty(err.to_response())
-    let _ = write_stdout_line("$json_out\n")
-    err.code.exit_code()
+    outcome.exit_code
 }
