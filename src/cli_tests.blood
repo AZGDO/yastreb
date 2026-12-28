@@ -331,3 +331,183 @@ test "CLI blackbox end-to-end: observe, invariants, clusters, intra/cross-run ca
         assert ld_resp.ingested_handles.len() == 3u64
     }
 }
+
+test "CLI connects and verifies offline ios-ips crash report and linux-proc maps dump" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("yastreb-cli-offline")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. Offline Apple .ips crash report via `connect --provider ios-ips --dump <path>`
+        let ips_path = std.path.join(dir.path(), "app.ips")
+        let ips_sess = std.path.join(dir.path(), "ios_ips.json")
+        let pc_raw: u64 = 0x8042_0001_8a21_44b0u64
+        let img_base: u64 = 0x0000_0001_8a20_0000u64
+        let lr_raw: u64 = 0x0000_0001_8a21_44c0u64
+        let ips_body = "{\"app_name\":\"TargetApp\",\"bug_type\":\"309\"}\n"
+        ips_body.push("{\"pid\":4812,\"procName\":\"TargetApp\",\"cpuType\":\"ARM-64\",\"osVersion\":{\"train\":\"iOS 17.5\"},\"faultingThread\":0,")
+        ips_body.push("\"threads\":[{\"triggered\":true,\"threadState\":{\"pc\":{\"value\":$pc_raw},\"sp\":{\"value\":6170783744},\"fp\":{\"value\":6170783776},\"lr\":{\"value\":$lr_raw}},\"frames\":[{\"imageIndex\":0,\"imageOffset\":83120}]}],")
+        ips_body.push("\"usedImages\":[{\"base\":$img_base,\"size\":1048576,\"uuid\":\"11223344-5566-7788-99aa-bbccddeeff00\",\"name\":\"TargetApp\",\"path\":\"/private/var/TargetApp\",\"arch\":\"arm64e\"}]}")
+        std.sys.write_text(ips_path, ips_body)?
+
+        let c_ips = yastreb.cli.execute([
+            "--session", ips_sess.clone(),
+            "connect", "--provider", "ios-ips", "--dump", ips_path.clone(),
+        ])
+        assert c_ips.exit_code == 0u8
+        let ips_resp: yastreb.cli.ConnectResponse = yastreb.decode_json(c_ips.stdout)?
+        assert ips_resp.ok && ips_resp.epoch == 1u64 && ips_resp.module_count == 1u64
+        assert ips_resp.registered_anchors.contains(r"$pc")
+
+        // Verify $pc from the .ips report (PAC stripped from 0x804200018a2144b0 -> 0x000000018a2144b0)
+        let v_ips = yastreb.cli.execute(["--session", ips_sess.clone(), "verify", r"$pc"])
+        assert v_ips.exit_code == 0u8
+        let v_rep: yastreb.VerifyReport = yastreb.decode_json(v_ips.stdout)?
+        assert v_rep.module == "TargetApp" && v_rep.build_uuid == "11223344-5566-7788-99aa-bbccddeeff00"
+
+        // 2. Offline Linux `/proc/<pid>/maps` via `connect --provider linux-proc --dump <path>`
+        let maps_path = std.path.join(dir.path(), "proc.maps")
+        let lin_sess = std.path.join(dir.path(), "linux_proc.json")
+        let maps_text = "555555554000-555555564000 r-xp 00000000 08:01 1234 /usr/bin/demo\n7ffffffde000-7ffffffff000 rw-p 00000000 00:00 0 [stack]\n"
+        std.sys.write_text(maps_path, maps_text)?
+
+        let c_lin = yastreb.cli.execute([
+            "--session", lin_sess.clone(),
+            "connect", "--provider", "linux-proc", "--dump", maps_path,
+        ])
+        assert c_lin.exit_code == 0u8
+        let lin_resp: yastreb.cli.ConnectResponse = yastreb.decode_json(c_lin.stdout)?
+        assert lin_resp.ok && lin_resp.region_count == 2u64 && lin_resp.module_count >= 1u64
+
+        let v_lin = yastreb.cli.execute(["--session", lin_sess, "verify", "0x555555555000"])
+        assert v_lin.exit_code == 0u8
+        let vl_rep: yastreb.VerifyReport = yastreb.decode_json(v_lin.stdout)?
+        assert vl_rep.ok && vl_rep.context.perms == "r-x"
+
+        // 3. Check usbmux:// URI parsing
+        let mux_cfg = yastreb.parse_target_uri("ios-lldb:usbmux://00008130-ABCD:62078,mux=/tmp/mux.sock")?
+        assert mux_cfg.kind == .Ios && mux_cfg.udid == .Some("00008130-ABCD")
+            && mux_cfg.port == .Some(62078u16) && mux_cfg.socket_path == .Some("/tmp/mux.sock")
+    }
+}
+
+priv fn qmp_send_line(fd: std.os.Fd, line: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, "$line\n")?
+}
+
+priv fn qmp_read_line(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let acc = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(fd, mut chunk, 256u64)?
+        if n == 0u64 { break }
+        acc.push_bytes(chunk.view_of())
+        let txt = std.text.from_utf8_lossy(acc.view_of())
+        if txt.contains("\n") { return txt }
+    }
+    std.text.from_utf8_lossy(acc.view_of())
+}
+
+test "CLI QEMU end-to-end over loopback QMP: info mtree RAM vs MMIO, gva->gpa->hva, and savevm/loadvm" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("yastreb-cli-qemu")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sess = std.path.join(dir.path(), "qemu.json")
+
+        let qmp_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 16 },
+        )?
+        defer std.sys.Net.close_quiet(move qmp_listener)
+        let qmp_port = std.sys.Net.local_port(qmp_listener)?
+
+        scope {
+            let srv = fork {
+                // Handle up to 10 sequential short-lived QMP connections during the CLI sequence.
+                for _iter in 0u64..10u64 {
+                    let conn = std.sys.Net.accept(qmp_listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    qmp_send_line(conn, r#"{"QMP":{"version":{"qemu":{"major":9,"minor":0,"micro":0},"package":""},"capabilities":[]}}"#)?
+                    let _caps = qmp_read_line(conn)?
+                    qmp_send_line(conn, r#"{"return":{}}"#)?
+
+                    // Serve commands on this connection until client closes.
+                    loop {
+                        let req_opt: Option<str> = try qmp_read_line(conn)
+                        let req = match req_opt {
+                            .Some(line) => if line.trim().is_empty() { break } else { line },
+                            .None => break,
+                        }
+                        if req.contains("info mtree") {
+                            qmp_send_line(conn, r#"{"return":"address-space: memory\n  0000000009000000-0000000009000fff (prio 0, i/o): pl011\n  0000000040000000-000000007fffffff (prio 0, ram): mach-virt.ram\n"}"#)?
+                        } else if req.contains("gva2gpa") {
+                            qmp_send_line(conn, r#"{"return":"gpa: 0x40001000\n"}"#)?
+                        } else if req.contains("gpa2hva") {
+                            qmp_send_line(conn, r#"{"return":"Host virtual address for 0x40001000 (mach-virt.ram) is 0x7f1000001000\n"}"#)?
+                        } else if req.contains("savevm") {
+                            qmp_send_line(conn, r#"{"return":""}"#)?
+                        } else if req.contains("loadvm") {
+                            qmp_send_line(conn, r#"{"return":""}"#)?
+                        } else {
+                            qmp_send_line(conn, r#"{"return":{}}"#)?
+                        }
+                    }
+                }
+            }
+            errdefer srv.cancel()
+
+            // 1. Connect QEMU provider with QMP endpoint
+            let c = yastreb.cli.execute([
+                "--session", sess.clone(),
+                "connect", "--provider", "qemu", "--qmp", "127.0.0.1:$qmp_port", "--arch", "arm64",
+            ])
+            assert c.exit_code == 0u8
+            let c_resp: yastreb.cli.ConnectResponse = yastreb.decode_json(c.stdout)?
+            assert c_resp.ok && c_resp.region_count == 2u64
+
+            // 2. Convert GVA -> GPA and GVA -> HVA through QMP!
+            let conv_gpa = yastreb.cli.execute([
+                "--session", sess.clone(),
+                "convert", "0xffff800008001000", "--from", "gva", "--to", "gpa",
+            ])
+            assert conv_gpa.exit_code == 0u8
+            let cg: yastreb.cli.ConvertResponse = yastreb.decode_json(conv_gpa.stdout)?
+            assert cg.output_value == "0x40001000"
+
+            let conv_hva = yastreb.cli.execute([
+                "--session", sess.clone(),
+                "convert", "0xffff800008001000", "--from", "gva", "--to", "hva",
+            ])
+            assert conv_hva.exit_code == 0u8
+            let ch: yastreb.cli.ConvertResponse = yastreb.decode_json(conv_hva.stdout)?
+            assert ch.output_value == "0x7f1000001000"
+
+            // 3. Verify RAM vs MMIO classification via QEMU `info mtree`
+            let v_mmio = yastreb.cli.execute(["--session", sess.clone(), "verify", "0x09000000", "--space", "gpa", "--live"])
+            assert v_mmio.exit_code == 0u8
+            let vm_rep: yastreb.VerifyReport = yastreb.decode_json(v_mmio.stdout)?
+            let saw_mmio = false
+            for chk in vm_rep.checks {
+                if chk.name == "mem_class" && chk.detail == "mmio" && !chk.passed { saw_mmio = true }
+            }
+            assert saw_mmio
+
+            let v_ram = yastreb.cli.execute(["--session", sess.clone(), "verify", "0x40001000", "--space", "gpa", "--live"])
+            assert v_ram.exit_code == 0u8
+            let vr_rep: yastreb.VerifyReport = yastreb.decode_json(v_ram.stdout)?
+            assert vr_rep.ok
+
+            // 4. Live QEMU `savevm` & `loadvm` bound to ledger epoch via `sync --snapshot-save` / `--snapshot-load`!
+            let sv = yastreb.cli.execute(["--session", sess.clone(), "sync", "--snapshot-save", "vm_snap1"])
+            assert sv.exit_code == 0u8
+            let sv_resp: yastreb.cli.SyncResponse = yastreb.decode_json(sv.stdout)?
+            assert sv_resp.ok && sv_resp.nudges[0].contains("savevm vm_snap1")
+
+            let ld = yastreb.cli.execute(["--session", sess.clone(), "sync", "--snapshot-load", "vm_snap1"])
+            assert ld.exit_code == 0u8
+            let ld_resp: yastreb.cli.SyncResponse = yastreb.decode_json(ld.stdout)?
+            assert ld_resp.ok && ld_resp.nudges[0].contains("loadvm vm_snap1")
+
+            srv.cancel()
+        }
+    }
+}

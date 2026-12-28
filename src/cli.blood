@@ -530,7 +530,7 @@ priv fn cmd_connect(args: Vec<str>, session_path: str, compact: bool) -> str
     if pac_mask_opt is .Some(pm) { cfg.pac_mask_override = .Some(pm) }
     if dump_path is .Some(dp) {
         cfg.dump_path = .Some(dp.clone())
-        if cfg.evidence_dir is .None && cfg.kind == .Blackbox {
+        if cfg.evidence_dir is .None {
             cfg.evidence_dir = .Some(dp)
         }
     }
@@ -678,8 +678,16 @@ priv fn cmd_sync(args: Vec<str>, session_path: str, compact: bool) -> str
     }
 
     if snap_save is .Some(name) {
+        let vm_nudges: Vec<str> = []
+        if ledger.provider is .Some(cfg) && cfg.kind == .Qemu && (cfg.qmp_socket is .Some(_) || cfg.qmp_host is .Some(_)) {
+            let prov = yastreb.open_provider(cfg)?
+            if prov.save_vm_snapshot(name)? is .Some(_) {
+                vm_nudges.push("[INFO] QEMU QMP/HMP `savevm $name` succeeded.")
+            }
+        }
         let saved = ledger.save_named_snapshot(name, note)?
         save_session(ledger, session_path)?
+        vm_nudges.push("[INFO] Snapshot bound to epoch ${saved.epoch}; restore later with `yastreb sync --snapshot-load ${saved.name}`.")
         let resp = SyncResponse {
             ok: true,
             action: "snapshot_save",
@@ -690,14 +698,22 @@ priv fn cmd_sync(args: Vec<str>, session_path: str, compact: bool) -> str
             region_count: ledger.regions.len(),
             module_count: ledger.modules.len(),
             anchor_count: ledger.anchors.len(),
-            nudges: ["[INFO] Snapshot bound to epoch ${saved.epoch}; restore later with `yastreb sync --snapshot-load ${saved.name}`."],
+            nudges: vm_nudges,
         }
         return encode_out(resp, compact)
     }
 
     if snap_load is .Some(name) {
+        let vm_nudges: Vec<str> = []
+        if ledger.provider is .Some(cfg) && cfg.kind == .Qemu && (cfg.qmp_socket is .Some(_) || cfg.qmp_host is .Some(_)) {
+            let prov = yastreb.open_provider(cfg)?
+            if prov.load_vm_snapshot(name)? is .Some(_) {
+                vm_nudges.push("[INFO] QEMU QMP/HMP `loadvm $name` succeeded.")
+            }
+        }
         let loaded = ledger.load_named_snapshot(name)?
         save_session(ledger, session_path)?
+        vm_nudges.push("[INFO] Restored epoch ${loaded.epoch} and ${ledger.anchors.len()} anchor(s) from snapshot '${loaded.name}'.")
         let resp = SyncResponse {
             ok: true,
             action: "snapshot_load",
@@ -708,7 +724,7 @@ priv fn cmd_sync(args: Vec<str>, session_path: str, compact: bool) -> str
             region_count: ledger.regions.len(),
             module_count: ledger.modules.len(),
             anchor_count: ledger.anchors.len(),
-            nudges: ["[INFO] Restored epoch ${loaded.epoch} and ${ledger.anchors.len()} anchor(s) from snapshot '${loaded.name}'."],
+            nudges: vm_nudges,
         }
         return encode_out(resp, compact)
     }
@@ -867,11 +883,57 @@ priv fn cmd_load(args: Vec<str>, session_path: str, compact: bool) -> str
         return encode_out(resp, compact)
     }
 
+    if resolved_fmt == "ips" {
+        let text = try { std.text.from_utf8_slice(bytes)? } catch {
+            std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in .ips report '$path' at byte $at"),
+        }
+        let report = yastreb.providers.ios.parse_ips_report(text, if ledger.target.is_empty() { "ios-ips:$path" } else { ledger.target })?
+        let snap = yastreb.SnapshotRecord {
+            epoch: ledger.epoch,
+            target: report.identity.target.clone(),
+            provider_kind: "ios",
+            arch: report.arch,
+            identity: report.identity,
+            regions: report.regions,
+            modules: report.modules,
+            registers: .Some(report.registers),
+        }
+        let outcome = ledger.apply_snapshot(snap)?
+        save_session(ledger, session_path)?
+        let primary_mod = if !ledger.modules.is_empty() { ledger.modules[0].name.clone() } else { mod_name }
+        let primary_uuid = if !ledger.modules.is_empty() { ledger.modules[0].build_uuid.clone() } else { "" }
+        let primary_base = if !ledger.modules.is_empty() { yastreb.format_hex_u64(ledger.modules[0].static_base) } else { "0x0" }
+        let primary_rbase: Option<str> = if !ledger.modules.is_empty() {
+            match ledger.modules[0].runtime_base {
+                .Some(rb) => .Some(yastreb.format_hex_u64(rb)),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let primary_slide: Option<i64> = if !ledger.modules.is_empty() { ledger.modules[0].effective_slide() } else { .None }
+        let resp = LoadResponse {
+            ok: true,
+            epoch: outcome.epoch,
+            path,
+            format: "ips",
+            module: primary_mod,
+            build_uuid: primary_uuid,
+            static_base: primary_base,
+            runtime_base: primary_rbase,
+            slide: primary_slide,
+            region_count: ledger.regions.len(),
+            ingested_handles: outcome.registered_anchors,
+            nudges: outcome.nudges,
+        }
+        return encode_out(resp, compact)
+    }
+
     if resolved_fmt == "maps" {
         let text = try { std.text.from_utf8_slice(bytes)? } catch {
             std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in maps file '$path' at byte $at"),
         }
-        let regs = yastreb.format.dumps.parse_proc_maps(text)?
+        let regs = yastreb.providers.linux.parse_proc_maps(text)
         for mr in regs { ledger.regions.push(mr.clone()) }
         save_session(ledger, session_path)?
         let resp = LoadResponse {

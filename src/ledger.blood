@@ -113,7 +113,7 @@ pub fn Ledger.for_provider(cfg: yastreb.ProviderConfig) -> Ledger {
         },
         ..arch
     }
-    let is_bb = cfg.kind == .Blackbox || cfg.provider_alias == .Some("ios-ips")
+    let is_bb = cfg.kind == .Blackbox
     Ledger {
         target: cfg.target.clone(),
         provider: .Some(cfg.clone()),

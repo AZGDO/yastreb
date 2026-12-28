@@ -269,7 +269,7 @@ test "Ledger deterministic disk persistence and provider alias configs" {
         }
 
         let l1 = yastreb.ledger.Ledger.for_provider(cfg_with_flags)
-        assert l1.blackbox_mode && l1.arch.page_size == 0x4000u64 && l1.arch.pac_insn_mask == .Some(0xffff_0000_0000_0000u64)
+        assert !l1.blackbox_mode && l1.arch.arch == .Arm64e && l1.arch.page_size == 0x4000u64 && l1.arch.pac_insn_mask == .Some(0xffff_0000_0000_0000u64)
         let _ = l1.apply_snapshot(yastreb.MockProvider.default_arm64e_ios().snapshot_at(0u64))?
         let _ = l1.create_anchor("@target", .RuntimeVa, 0x0000_0001_0420_4000u64, .VerifiedLive, "ips", "SpringBoard", .None, .None)?
 

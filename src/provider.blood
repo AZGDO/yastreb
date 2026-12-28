@@ -1022,6 +1022,44 @@ pub fn RuntimeProvider.capture_snapshot(mut p: RuntimeProvider, epoch: u64) -> S
     }
 }
 
+/// Triggers a live VM snapshot save (`savevm <name>`) on QEMU providers; returns `.None` for other providers.
+pub fn RuntimeProvider.save_vm_snapshot(mut p: RuntimeProvider, name: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Unix }
+    fails { YastrebError }
+{
+    match move p {
+        .Qemu(q) => {
+            let res: Result<str, YastrebError> = try q.save_vm_snapshot(name)
+            p = .Qemu(move q)
+            let out = res?
+            .Some(out)
+        }
+        .Mock(m) => { p = .Mock(move m); .None }
+        .Linux(l) => { p = .Linux(move l); .None }
+        .Ios(i) => { p = .Ios(move i); .None }
+        .Blackbox(b) => { p = .Blackbox(move b); .None }
+    }
+}
+
+/// Triggers a live VM snapshot restore (`loadvm <name>`) on QEMU providers; returns `.None` for other providers.
+pub fn RuntimeProvider.load_vm_snapshot(mut p: RuntimeProvider, name: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Unix }
+    fails { YastrebError }
+{
+    match move p {
+        .Qemu(q) => {
+            let res: Result<str, YastrebError> = try q.load_vm_snapshot(name)
+            p = .Qemu(move q)
+            let out = res?
+            .Some(out)
+        }
+        .Mock(m) => { p = .Mock(move m); .None }
+        .Linux(l) => { p = .Linux(move l); .None }
+        .Ios(i) => { p = .Ios(move i); .None }
+        .Blackbox(b) => { p = .Blackbox(move b); .None }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Provider Registry & Target URI Parser
 // ---------------------------------------------------------------------------
@@ -1096,7 +1134,10 @@ pub fn parse_target_uri(uri: str) -> ProviderConfig fails { YastrebError } {
                 let parsed_pid = try parse_u64_auto(rest)
                 match parsed_pid {
                     .Ok(n) => { cfg.pid = .Some(n) },
-                    .Err(_) => { cfg.dump_path = .Some(rest.clone()) },
+                    .Err(_) => {
+                        cfg.dump_path = .Some(rest.clone())
+                        cfg.evidence_dir = .Some(rest.clone())
+                    },
                 }
             } else if raw_scheme == "linux-gdb" && !rest.is_empty() {
                 if rest.starts_with("/") {
@@ -1147,6 +1188,7 @@ pub fn parse_target_uri(uri: str) -> ProviderConfig fails { YastrebError } {
                 cfg.arch_override = .Some(.Arm64e)
                 if !rest.is_empty() {
                     cfg.dump_path = .Some(rest.clone())
+                    cfg.evidence_dir = .Some(rest.clone())
                 }
                 return move cfg
             }
@@ -1155,13 +1197,34 @@ pub fn parse_target_uri(uri: str) -> ProviderConfig fails { YastrebError } {
                 let p = part.trim()
                 if strip_prefix_opt(p, "usb://") is .Some(ud) {
                     if !ud.is_empty() { cfg.udid = .Some(ud) }
+                } else if strip_prefix_opt(p, "usbmux://") is .Some(spec) {
+                    let upair = try std.text.split_once(spec, ":")
+                    match upair {
+                        .Ok(pr) => {
+                            if !pr.before.is_empty() { cfg.udid = .Some(pr.before.clone()) }
+                            let port_u64 = parse_u64_auto(pr.after)?
+                            if port_u64 > 65535u64 {
+                                fail YastrebError.parse("usbmux port out of range: '${pr.after}'")
+                            }
+                            cfg.port = .Some(port_u64.to_u16())
+                        }
+                        .Err(_) => {
+                            if !spec.is_empty() { cfg.udid = .Some(spec) }
+                        }
+                    }
                 } else if strip_prefix_opt(p, "usb:pid=") is .Some(pid_s) {
                     cfg.pid = .Some(parse_u64_auto(pid_s)?)
                 } else if strip_prefix_opt(p, "pid=") is .Some(pid_s) {
                     cfg.pid = .Some(parse_u64_auto(pid_s)?)
                 } else if strip_prefix_opt(p, "unix://") is .Some(sp) {
                     cfg.socket_path = .Some(sp)
+                } else if strip_prefix_opt(p, "mux=") is .Some(ms) {
+                    cfg.socket_path = .Some(ms)
                 } else if strip_prefix_opt(p, "gdb://") is .Some(hp) {
+                    let (h, pt) = parse_host_port(hp)?
+                    cfg.host = .Some(h)
+                    cfg.port = .Some(pt)
+                } else if strip_prefix_opt(p, "tcp://") is .Some(hp) {
                     let (h, pt) = parse_host_port(hp)?
                     cfg.host = .Some(h)
                     cfg.port = .Some(pt)
@@ -1169,10 +1232,19 @@ pub fn parse_target_uri(uri: str) -> ProviderConfig fails { YastrebError } {
                     let (h, pt) = parse_host_port(hp)?
                     cfg.host = .Some(h)
                     cfg.port = .Some(pt)
+                } else if strip_prefix_opt(p, "tunnel://") is .Some(tp) {
+                    cfg.evidence_dir = .Some(tp)
+                } else if strip_prefix_opt(p, "ips://") is .Some(ip) {
+                    cfg.dump_path = .Some(ip.clone())
+                    cfg.evidence_dir = .Some(ip)
                 } else if strip_prefix_opt(p, "bundle=") is .Some(bid) {
                     cfg.bundle_id = .Some(bid)
                 } else if strip_prefix_opt(p, "ips=") is .Some(dp) {
-                    cfg.dump_path = .Some(dp)
+                    cfg.dump_path = .Some(dp.clone())
+                    cfg.evidence_dir = .Some(dp)
+                } else if strip_prefix_opt(p, "port=") is .Some(ps) {
+                    let port_u64 = parse_u64_auto(ps)?
+                    if port_u64 <= 65535u64 { cfg.port = .Some(port_u64.to_u16()) }
                 } else if raw_scheme == "ios-lldb" && !p.is_empty() && p.contains(":") && cfg.host is .None {
                     let (h, pt) = parse_host_port(p)?
                     cfg.host = .Some(h)
