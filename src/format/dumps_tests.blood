@@ -1,0 +1,186 @@
+/// Comprehensive unit tests for Apple `.ips` crash reports, Linux `/proc/<pid>/maps`,
+/// macOS/iOS `vmmap` logs, and `nm`/`/proc/kallsyms` symbol file parsers.
+namespace yastreb.format.dumps_tests
+
+test "parse_ips handles two-JSON-object Apple .ips crash report with threadState, usedImages, and anchors" {
+    let ips = "{\"app_name\":\"SpringBoard\",\"bundleID\":\"com.apple.springboard\",\"bug_type\":\"309\",\"os_version\":\"iPhone OS 17.4 (21E219)\"}\n"
+    ips.push("{\n")
+    ips.push("  \"procName\": \"SpringBoard\",\n")
+    ips.push("  \"pid\": 4812,\n")
+    ips.push("  \"cpuType\": \"ARM-64\",\n")
+    ips.push("  \"osVersion\": {\"train\": \"iPhone OS 17.4\", \"build\": \"21E219\"},\n")
+    ips.push("  \"faultingThread\": 0,\n")
+    ips.push("  \"exception\": {\n")
+    ips.push("    \"type\": \"EXC_BAD_ACCESS\",\n")
+    ips.push("    \"signal\": \"SIGSEGV\",\n")
+    ips.push("    \"subtype\": \"KERN_INVALID_ADDRESS at 0x0000000000000018\",\n")
+    ips.push("    \"codes\": \"0x0000000000000001, 0x0000000000000018\"\n")
+    ips.push("  },\n")
+    ips.push("  \"usedImages\": [\n")
+    ips.push("    {\n")
+    ips.push("      \"source\": \"P\",\n")
+    ips.push("      \"arch\": \"arm64e\",\n")
+    ips.push("      \"base\": 4364173312,\n")
+    ips.push("      \"size\": 1048576,\n")
+    ips.push("      \"uuid\": \"11223344-5566-7788-99AA-BBCCDDEEFF00\",\n")
+    ips.push("      \"path\": \"/System/Library/CoreServices/SpringBoard.app/SpringBoard\",\n")
+    ips.push("      \"name\": \"SpringBoard\"\n")
+    ips.push("    },\n")
+    ips.push("    {\n")
+    ips.push("      \"source\": \"S\",\n")
+    ips.push("      \"arch\": \"arm64e\",\n")
+    ips.push("      \"base\": 6442450944,\n")
+    ips.push("      \"size\": 262144,\n")
+    ips.push("      \"uuid\": \"aabbccdd11223344556677889900ffee\",\n")
+    ips.push("      \"path\": \"/usr/lib/libSystem.B.dylib\",\n")
+    ips.push("      \"name\": \"libSystem.B.dylib\"\n")
+    ips.push("    }\n")
+    ips.push("  ],\n")
+    ips.push("  \"threads\": [\n")
+    ips.push("    {\n")
+    ips.push("      \"id\": 1001,\n")
+    ips.push("      \"triggered\": true,\n")
+    ips.push("      \"queue\": \"com.apple.main-thread\",\n")
+    ips.push("      \"frames\": [\n")
+    ips.push("        {\"imageOffset\": 16384, \"symbol\": \"_sb_crash_here\", \"symbolLocation\": 32, \"imageIndex\": 0},\n")
+    ips.push("        {\"imageOffset\": 4096, \"symbol\": \"_start\", \"symbolLocation\": 0, \"imageIndex\": 1}\n")
+    ips.push("      ],\n")
+    ips.push("      \"threadState\": {\n")
+    ips.push("        \"x\": [{\"value\": 1}, {\"value\": 2}],\n")
+    ips.push("        \"pc\": {\"value\": 4364189696},\n")
+    ips.push("        \"sp\": {\"value\": 6170787840},\n")
+    ips.push("        \"fp\": {\"value\": 6170787904},\n")
+    ips.push("        \"lr\": {\"value\": 6442455040},\n")
+    ips.push("        \"far\": {\"value\": 24}\n")
+    ips.push("      }\n")
+    ips.push("    }\n")
+    ips.push("  ]\n")
+    ips.push("}\n")
+
+    let dump = yastreb.format.dumps.parse_ips_with_target(ips, "iphone15:ips", 2u64)?
+    assert dump.app_name == "SpringBoard"
+    assert dump.bundle_id == "com.apple.springboard"
+    assert dump.bug_type == "309"
+    assert dump.build_version == "21E219"
+    assert dump.pid == .Some(4812u64)
+    assert dump.faulting_thread == .Some(0u64)
+
+    assert dump.exception is .Some(exc) && exc.exc_type == "EXC_BAD_ACCESS" && exc.signal == "SIGSEGV" && exc.fault_address == .Some(0x18u64)
+
+    // 4364173312 == 0x1_0420_0000 -> slide from 0x1_0000_0000 is +0x0420_0000
+    assert dump.used_images.len() == 2u64
+    assert dump.used_images[0].base == 0x1_0420_0000u64
+    assert dump.used_images[0].uuid == "11223344-5566-7788-99aa-bbccddeeff00"
+    assert dump.used_images[0].slide == .Some(0x0420_0000i64)
+    assert dump.used_images[0].arch == .Arm64e
+    assert dump.used_images[1].uuid == "aabbccdd-1122-3344-5566-77889900ffee"
+
+    assert dump.modules.len() == 2u64
+    assert dump.modules[0].runtime_base == .Some(0x1_0420_0000u64)
+    assert dump.modules[0].static_base == 0x1_0000_0000u64
+    assert dump.regions.len() == 2u64
+    assert dump.regions[0].start == 0x1_0420_0000u64 && dump.regions[0].end == 0x1_0430_0000u64
+
+    assert dump.threads.len() == 1u64
+    assert dump.threads[0].triggered
+    assert dump.threads[0].frames.len() == 2u64
+    assert dump.threads[0].frames[0].runtime_va == .Some(0x1_0420_4000u64)
+    assert dump.threads[0].frames[1].runtime_va == .Some(0x1_8000_1000u64)
+    assert dump.threads[0].registers is .Some(rset) && rset.pc() == .Some(0x1_0420_4000u64) && rset.lr() == .Some(0x1_8000_1000u64)
+
+    // Anchors: @ips_fault_pc, @ips_fault_far, @ips_frame_0, @ips_frame_1
+    assert dump.anchors.len() == 4u64
+    assert dump.anchors[0].handle == "@ips_fault_pc" && dump.anchors[0].canonical_value == 0x1_0420_4000u64 && dump.anchors[0].epoch == 2u64
+    assert dump.anchors[1].handle == "@ips_fault_far" && dump.anchors[1].canonical_value == 0x18u64
+    assert dump.anchors[2].handle == "@ips_frame_0" && dump.anchors[2].symbol == .Some("_sb_crash_here+0x20")
+    assert dump.anchors[3].handle == "@ips_frame_1" && dump.anchors[3].symbol == .Some("_start")
+}
+
+test "parse_ips handles single-JSON-body format without separate header line" {
+    let single = "{\"procName\":\"Worker\",\"cpuType\":\"X86-64\",\"osVersion\":\"macOS 14.5\",\"usedImages\":[{\"base\":4294967296,\"size\":65536,\"uuid\":\"00112233-4455-6677-8899-aabbccddeeff\",\"name\":\"Worker\",\"path\":\"/usr/local/bin/Worker\",\"source\":\"P\",\"arch\":\"x86_64\"}],\"threads\":[{\"id\":1,\"triggered\":true,\"frames\":[{\"imageIndex\":0,\"imageOffset\":4096,\"symbol\":\"main\"}]}],\"exception\":{\"type\":\"EXC_CRASH\",\"codes\":\"0x0, 0xdeadbeef\"}}"
+    let dump = yastreb.format.dumps.parse_ips(single)?
+    assert dump.app_name == "Worker"
+    assert dump.arch == .X8664
+    assert dump.os_version == "macOS 14.5"
+    assert dump.faulting_thread == .Some(0u64)
+    assert dump.modules.len() == 1u64
+    assert dump.anchors.len() == 2u64
+    assert dump.anchors[0].handle == "@ips_frame_0" && dump.anchors[0].canonical_value == 0x1_0000_1000u64
+    assert dump.anchors[1].handle == "@ips_fault_addr" && dump.anchors[1].canonical_value == 0xdeadbeefu64
+}
+
+test "parse_proc_maps parses all mapping types and infers loaded modules" {
+    let maps = "555555554000-555555556000 r--p 00000000 08:01 1001    /usr/local/bin/my target\n"
+    maps.push("555555556000-55555555a000 r-xp 00002000 08:01 1001    /usr/local/bin/my target\n")
+    maps.push("55555555a000-55555555c000 rw-p 00006000 08:01 1001    /usr/local/bin/my target\n")
+    maps.push("555555570000-555555591000 rw-p 00000000 00:00 0       [heap]\n")
+    maps.push("7ffff7dc0000-7ffff7de0000 rw-p 00000000 00:00 0\n")
+    maps.push("7ffff7e00000-7ffff7e25000 r--p 00000000 08:01 2002    /lib/x86_64-linux-gnu/libc.so.6 (deleted)\n")
+    maps.push("7ffff7e25000-7ffff7f80000 r-xp 00025000 08:01 2002    /lib/x86_64-linux-gnu/libc.so.6 (deleted)\n")
+    maps.push("7ffff7fc3000-7ffff7fc7000 r--p 00000000 00:00 0       [vvar]\n")
+    maps.push("7ffff7fc7000-7ffff7fc9000 r-xp 00000000 00:00 0       [vdso]\n")
+    maps.push("7ffffffde000-7ffffffff000 rw-p 00000000 00:00 0       [stack]\n")
+
+    let res = yastreb.format.dumps.parse_proc_maps_with_modules(maps)?
+    assert res.regions.len() == 10u64
+
+    // First segment: path with space preserved
+    assert res.regions[0].start == 0x5555_5555_4000u64 && res.regions[0].end == 0x5555_5555_6000u64
+    assert res.regions[0].perms == "r--" && res.regions[0].file_offset == 0u64
+    assert res.regions[0].module == .Some("my target")
+    assert res.regions[0].tag == .Some("/usr/local/bin/my target")
+
+    // Executable text segment
+    assert res.regions[1].perms == "r-x" && res.regions[1].file_offset == 0x2000u64
+    // Heap, anonymous, vvar, vdso, stack
+    assert res.regions[3].module == .Some("[heap]") && res.regions[3].tag == .Some("heap")
+    assert res.regions[4].module is .None && res.regions[4].tag == .Some("anonymous")
+    assert res.regions[7].module == .Some("[vvar]") && res.regions[7].tag == .Some("vvar")
+    assert res.regions[8].module == .Some("[vdso]") && res.regions[8].tag == .Some("vdso")
+    assert res.regions[9].module == .Some("[stack]") && res.regions[9].tag == .Some("stack")
+
+    // Inferred modules: my target, libc.so.6, [vdso]
+    assert res.modules.len() == 3u64
+    assert res.modules[0].name == "my target" && res.modules[0].runtime_base == .Some(0x5555_5555_4000u64) && res.modules[0].size == 0x8000u64
+    assert res.modules[1].name == "libc.so.6" && res.modules[1].runtime_base == .Some(0x7fff_f7e0_0000u64) && res.modules[1].size == 0x18_0000u64
+    assert res.modules[2].name == "[vdso]" && res.modules[2].runtime_base == .Some(0x7fff_f7fc_7000u64)
+}
+
+test "parse_vmmap parses macOS/iOS vmmap output with headers, segments, heap, and stack" {
+    let vm = "==== Non-writable regions for process 4812\n"
+    vm.push("REGION TYPE                    START - END         [ VSIZE  RSDNT  DIRTY   SWAP] PRT/MAX SHRMOD PURGE REGION DETAIL\n")
+    vm.push("__TEXT                      104200000-104280000    [  512K   512K     0K     0K] r-x/r-x SM=COW       /System/Library/CoreServices/SpringBoard.app/SpringBoard\n")
+    vm.push("__DATA_CONST                104280000 - 104290000  [   64K    64K    16K     0K] r--/rw- SM=COW  N    /System/Library/CoreServices/SpringBoard.app/SpringBoard\n")
+    vm.push("MALLOC_TINY                 130000000-130100000    [ 1024K    64K    64K     0K] rw-/rwx SM=PRV       DefaultMallocZone_0x104300000\n")
+    vm.push("Stack                       16fce0000-16fd68000    [  544K    32K    32K     0K] rw-/rwx SM=PRV       thread 0\n")
+    vm.push("VM_ALLOCATE                 180000000-180010000    [   64K    64K     0K     0K] rw-/rw- SM=PRV\n")
+    vm.push("TOTAL                       104200000-180010000    [ 2176K   736K   112K     0K]\n")
+
+    let regs = yastreb.format.dumps.parse_vmmap(vm)?
+    assert regs.len() == 5u64
+    assert regs[0].start == 0x1_0420_0000u64 && regs[0].end == 0x1_0428_0000u64 && regs[0].perms == "r-x"
+    assert regs[0].segment == .Some("__TEXT") && regs[0].module == .Some("SpringBoard")
+    assert regs[1].start == 0x1_0428_0000u64 && regs[1].end == 0x1_0429_0000u64 && regs[1].perms == "r--"
+    assert regs[1].segment == .Some("__DATA_CONST") && regs[1].module == .Some("SpringBoard")
+    assert regs[2].perms == "rw-" && regs[2].tag == .Some("malloc:DefaultMallocZone_0x104300000")
+    assert regs[3].start == 0x1_6fce_0000u64 && regs[3].tag == .Some("stack:thread 0")
+    assert regs[4].start == 0x1_8000_0000u64 && regs[4].tag == .Some("VM_ALLOCATE")
+}
+
+test "parse_symbol_file parses /proc/kallsyms, nm, and nm -S formats" {
+    let text = "# Linux kallsyms + nm sample\n"
+    text.push("ffffffff81000000 T _text\n")
+    text.push("ffffffffc0123000 t ext4_file_open\t[ext4]\n")
+    text.push("ffffffff82200040 D jiffies_64\n")
+    text.push("                 U printf\n")
+    text.push("0000000000401000 0000000000000080 T main\n")
+    text.push("0x0000000000403000 R ro_banner\n")
+
+    let syms = yastreb.format.dumps.parse_symbol_file(text)?
+    assert syms.len() == 5u64
+    assert syms[0].name == "_text" && syms[0].static_va == 0xffff_ffff_8100_0000u64 && syms[0].is_function && syms[0].section == .Some(".text")
+    assert syms[1].name == "ext4_file_open" && syms[1].static_va == 0xffff_ffff_c012_3000u64 && syms[1].is_function && syms[1].section == .Some("ext4")
+    assert syms[2].name == "jiffies_64" && !syms[2].is_function && syms[2].section == .Some(".data")
+    assert syms[3].name == "main" && syms[3].static_va == 0x401000u64 && syms[3].size == 0x80u64 && syms[3].is_function
+    assert syms[4].name == "ro_banner" && syms[4].static_va == 0x403000u64 && !syms[4].is_function && syms[4].section == .Some(".rodata")
+}

@@ -1,11 +1,1139 @@
-/// Pure-Blood ELF32/ELF64 binary parser (PT_LOAD segments, sections, GNU build-id, symtab/dynsym).
-/// Wave 2 owner implements full bounds-checked parsing into `yastreb.ModuleInfo`.
+/// Pure-Blood ELF32/ELF64 binary & core dump parser:
+/// - Little-endian & big-endian ELF32/ELF64 headers, program headers, section headers
+/// - GNU Build-ID extraction via `PT_NOTE`, `.note.gnu.build-id` section, and live memory headers
+/// - PIE (`ET_DYN`) vs non-PIE (`ET_EXEC`) detection, `static_base`, `.symtab`/`.dynsym` symbols
+/// - Bidirectional `file <-> rva <-> static_va` coordinate conversion
+/// - ELF core dump (`ET_CORE`: `NT_FILE`, `NT_PRSTATUS`, `NT_ARM_PAC_MASK`) & `kallsyms`/`vmlinux`
 namespace yastreb.format.elf
+
+// ---------------------------------------------------------------------------
+// ELF Constants
+// ---------------------------------------------------------------------------
+
+pub const ET_REL: u16 = 1u16
+pub const ET_EXEC: u16 = 2u16
+pub const ET_DYN: u16 = 3u16
+pub const ET_CORE: u16 = 4u16
+
+pub const EM_386: u16 = 3u16
+pub const EM_ARM: u16 = 40u16
+pub const EM_X86_64: u16 = 62u16
+pub const EM_AARCH64: u16 = 183u16
+pub const EM_RISCV: u16 = 243u16
+
+pub const PT_LOAD: u32 = 1u32
+pub const PT_DYNAMIC: u32 = 2u32
+pub const PT_NOTE: u32 = 4u32
+pub const PT_PHDR: u32 = 6u32
+
+pub const PF_X: u32 = 1u32
+pub const PF_W: u32 = 2u32
+pub const PF_R: u32 = 4u32
+
+pub const SHT_SYMTAB: u32 = 2u32
+pub const SHT_STRTAB: u32 = 3u32
+pub const SHT_NOTE: u32 = 7u32
+pub const SHT_NOBITS: u32 = 8u32
+pub const SHT_DYNSYM: u32 = 11u32
+
+pub const SHF_WRITE: u64 = 1u64
+pub const SHF_ALLOC: u64 = 2u64
+pub const SHF_EXECINSTR: u64 = 4u64
+
+pub const NT_PRSTATUS: u32 = 1u32
+pub const NT_GNU_BUILD_ID: u32 = 3u32
+pub const NT_ARM_PAC_MASK: u32 = 0x406u32
+pub const NT_FILE: u32 = 0x46494c45u32
+
+// ---------------------------------------------------------------------------
+// Data Structures
+// ---------------------------------------------------------------------------
+
+/// Parsed ELF32 or ELF64 file header.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ElfHeader {
+    pub is_64: bool,
+    pub endian: yastreb.Endianness,
+    pub e_type: u16,
+    pub e_machine: u16,
+    pub e_entry: u64,
+    pub e_phoff: u64,
+    pub e_shoff: u64,
+    pub e_phentsize: u16,
+    pub e_phnum: u16,
+    pub e_shentsize: u16,
+    pub e_shnum: u16,
+    pub e_shstrndx: u16,
+}
+
+/// Parsed ELF program header entry.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ElfProgramHeader {
+    pub p_type: u32,
+    pub p_flags: u32,
+    pub p_offset: u64,
+    pub p_vaddr: u64,
+    pub p_paddr: u64,
+    pub p_filesz: u64,
+    pub p_memsz: u64,
+    pub p_align: u64,
+}
+
+/// Parsed ELF `PT_DYNAMIC` entry.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ElfDynamicEntry {
+    pub d_tag: i64,
+    pub d_val: u64,
+}
+
+/// Full detailed result of parsing an ELF binary.
+@derive(Eq, Show, std.Json)
+pub struct ElfInfo {
+    pub header: ElfHeader,
+    pub is_pie: bool,
+    pub build_id: str,
+    pub program_headers: Vec<ElfProgramHeader> = [],
+    pub dynamic_entries: Vec<ElfDynamicEntry> = [],
+    pub module: yastreb.ModuleInfo,
+}
+
+/// One file mapping entry extracted from an ELF core dump `NT_FILE` note.
+@derive(Eq, Show, std.Json)
+pub struct ElfCoreFileMapping {
+    pub start: u64,
+    pub end: u64,
+    pub file_offset: u64,
+    pub path: str,
+}
+
+/// Parsed ELF core dump (`ET_CORE`) containing regions, mapped files, thread registers, and ARM64 PAC masks.
+@derive(Eq, Show, std.Json)
+pub struct ElfCoreDump {
+    pub arch: yastreb.ArchKind,
+    pub endian: yastreb.Endianness,
+    pub is_64: bool,
+    pub regions: Vec<yastreb.MemoryRegion> = [],
+    pub mapped_files: Vec<ElfCoreFileMapping> = [],
+    pub threads: Vec<yastreb.RegisterSet> = [],
+    @std.Json(omit_empty: true) pub pac_data_mask: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub pac_insn_mask: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub pac_mask: Option<u64> = .None,
+}
+
+// ---------------------------------------------------------------------------
+// Internal Safe Endian & Bounds Helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_end(off: u64, len: u64, total: u64) -> Option<u64> {
+    match try std.u64.checked_add(off, len) {
+        .Ok(end) => if end <= total { .Some(end) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn rd_u16(bytes: [u8], at: u64, endian: yastreb.Endianness) -> Option<u16> {
+    if checked_end(at, 2u64, bytes.len()) is .None { return .None }
+    match endian {
+        .Little => .Some(std.bytes.load_u16_le(bytes, at)),
+        .Big => .Some(std.bytes.load_u16_be(bytes, at)),
+    }
+}
+
+priv fn rd_u32(bytes: [u8], at: u64, endian: yastreb.Endianness) -> Option<u32> {
+    if checked_end(at, 4u64, bytes.len()) is .None { return .None }
+    match endian {
+        .Little => .Some(std.bytes.load_u32_le(bytes, at)),
+        .Big => .Some(std.bytes.load_u32_be(bytes, at)),
+    }
+}
+
+priv fn rd_u64(bytes: [u8], at: u64, endian: yastreb.Endianness) -> Option<u64> {
+    if checked_end(at, 8u64, bytes.len()) is .None { return .None }
+    match endian {
+        .Little => .Some(std.bytes.load_u64_le(bytes, at)),
+        .Big => .Some(std.bytes.load_u64_be(bytes, at)),
+    }
+}
+
+priv fn rd_word(bytes: [u8], at: u64, is_64: bool, endian: yastreb.Endianness) -> Option<u64> {
+    if is_64 {
+        rd_u64(bytes, at, endian)
+    } else {
+        match rd_u32(bytes, at, endian) {
+            .Some(v) => .Some(v.to_u64()),
+            .None => .None,
+        }
+    }
+}
+
+priv fn read_cstr(bytes: [u8], start: u64, limit: u64) -> str {
+    let end_lim = std.num.min<u64>(limit, bytes.len())
+    if start >= end_lim { return "" }
+    let cur = start
+    while cur < end_lim && bytes[cur] != 0u8 {
+        cur += 1u64
+    }
+    std.text.from_utf8_lossy(bytes[start..cur])
+}
+
+priv fn basename_of(path: str) -> str {
+    let raw: [u8] = path
+    if raw.len() == 0u64 { return "" }
+    let last: Option<u64> = .None
+    for i in 0u64..raw.len() {
+        if raw[i] == '/' { last = .Some(i) }
+    }
+    match last {
+        .Some(idx) => if idx + 1u64 < path.len() {
+            let tail: view str = path[idx + 1u64..path.len()]
+            tail.to_owned()
+        } else { path.clone() },
+        .None => path.clone(),
+    }
+}
+
+priv fn align_up_4(n: u64) -> Option<u64> {
+    match try std.u64.checked_add(n, 3u64) {
+        .Ok(v) => .Some(v & ~3u64),
+        .Err(_) => .None,
+    }
+}
+
+priv fn elf_machine_to_arch(e_machine: u16, is_64: bool) -> yastreb.ArchKind {
+    match e_machine {
+        62u16 => .X8664,
+        3u16 => .X86,
+        183u16 => .Arm64,
+        40u16 => .Arm32,
+        243u16 => if is_64 { .Riscv64 } else { .Unknown },
+        _ => .Unknown,
+    }
+}
+
+priv fn pf_to_perms(flags: u32) -> str {
+    let r = if (flags & PF_R) != 0u32 { "r" } else { "-" }
+    let w = if (flags & PF_W) != 0u32 { "w" } else { "-" }
+    let x = if (flags & PF_X) != 0u32 { "x" } else { "-" }
+    "$r$w$x"
+}
+
+priv fn shf_to_perms(flags: u64) -> str {
+    let r = if (flags & SHF_ALLOC) != 0u64 { "r" } else { "-" }
+    let w = if (flags & SHF_WRITE) != 0u64 { "w" } else { "-" }
+    let x = if (flags & SHF_EXECINSTR) != 0u64 { "x" } else { "-" }
+    "$r$w$x"
+}
+
+// ---------------------------------------------------------------------------
+// Header, Program Header, Section Header & Note Parsing
+// ---------------------------------------------------------------------------
+
+priv fn parse_elf_header(bytes: [u8], path: str) -> ElfHeader fails { yastreb.YastrebError } {
+    if bytes.len() < 16u64 || bytes[0] != 0x7fu8 || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F' {
+        fail yastreb.YastrebError.parse("not a valid ELF binary: $path")
+    }
+    let ei_class = bytes[4]
+    let is_64 = if ei_class == 2u8 {
+        true
+    } else if ei_class == 1u8 {
+        false
+    } else {
+        fail yastreb.YastrebError.parse("unsupported ELF class ($ei_class) in $path")
+    }
+
+    let ei_data = bytes[5]
+    let endian: yastreb.Endianness = if ei_data == 1u8 {
+        .Little
+    } else if ei_data == 2u8 {
+        .Big
+    } else {
+        fail yastreb.YastrebError.parse("unsupported ELF endianness ($ei_data) in $path")
+    }
+
+    let min_hdr: u64 = if is_64 { 64u64 } else { 52u64 }
+    if bytes.len() < min_hdr {
+        fail yastreb.YastrebError.parse("truncated ELF header in $path (need $min_hdr bytes, got ${bytes.len()})")
+    }
+
+    let e_type = rd_u16(bytes, 16u64, endian) ?? 0u16
+    let e_machine = rd_u16(bytes, 18u64, endian) ?? 0u16
+    if is_64 {
+        let e_entry = rd_u64(bytes, 24u64, endian) ?? 0u64
+        let e_phoff = rd_u64(bytes, 32u64, endian) ?? 0u64
+        let e_shoff = rd_u64(bytes, 40u64, endian) ?? 0u64
+        let e_phentsize = rd_u16(bytes, 54u64, endian) ?? 0u16
+        let e_phnum = rd_u16(bytes, 56u64, endian) ?? 0u16
+        let e_shentsize = rd_u16(bytes, 58u64, endian) ?? 0u16
+        let e_shnum = rd_u16(bytes, 60u64, endian) ?? 0u16
+        let e_shstrndx = rd_u16(bytes, 62u64, endian) ?? 0u16
+        ElfHeader {
+            is_64: true, endian, e_type, e_machine, e_entry, e_phoff, e_shoff,
+            e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx,
+        }
+    } else {
+        let e_entry = (rd_u32(bytes, 24u64, endian) ?? 0u32).to_u64()
+        let e_phoff = (rd_u32(bytes, 28u64, endian) ?? 0u32).to_u64()
+        let e_shoff = (rd_u32(bytes, 32u64, endian) ?? 0u32).to_u64()
+        let e_phentsize = rd_u16(bytes, 42u64, endian) ?? 0u16
+        let e_phnum = rd_u16(bytes, 44u64, endian) ?? 0u16
+        let e_shentsize = rd_u16(bytes, 46u64, endian) ?? 0u16
+        let e_shnum = rd_u16(bytes, 48u64, endian) ?? 0u16
+        let e_shstrndx = rd_u16(bytes, 50u64, endian) ?? 0u16
+        ElfHeader {
+            is_64: false, endian, e_type, e_machine, e_entry, e_phoff, e_shoff,
+            e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx,
+        }
+    }
+}
+
+priv fn parse_program_headers(bytes: [u8], hdr: ElfHeader, strict: bool) -> Vec<ElfProgramHeader> fails { yastreb.YastrebError } {
+    let out: Vec<ElfProgramHeader> = []
+    if hdr.e_phnum == 0u16 || hdr.e_phoff == 0u64 { return move out }
+    let min_ent: u64 = if hdr.is_64 { 56u64 } else { 32u64 }
+    let ent_sz = hdr.e_phentsize.to_u64()
+    if ent_sz < min_ent {
+        if strict {
+            fail yastreb.YastrebError.parse("invalid ELF e_phentsize $ent_sz (expected >= $min_ent)")
+        }
+        return move out
+    }
+    for i in 0u64..hdr.e_phnum.to_u64() {
+        let off = match try std.u64.checked_mul(i, ent_sz) {
+            .Ok(delta) => match try std.u64.checked_add(hdr.e_phoff, delta) {
+                .Ok(v) => v,
+                .Err(_) => break,
+            },
+            .Err(_) => break,
+        }
+        if checked_end(off, min_ent, bytes.len()) is .None {
+            if strict {
+                fail yastreb.YastrebError.parse("ELF program header $i at offset $off exceeds buffer length ${bytes.len()}")
+            }
+            break
+        }
+        if hdr.is_64 {
+            let p_type = rd_u32(bytes, off, hdr.endian) ?? 0u32
+            let p_flags = rd_u32(bytes, off + 4u64, hdr.endian) ?? 0u32
+            let p_offset = rd_u64(bytes, off + 8u64, hdr.endian) ?? 0u64
+            let p_vaddr = rd_u64(bytes, off + 16u64, hdr.endian) ?? 0u64
+            let p_paddr = rd_u64(bytes, off + 24u64, hdr.endian) ?? 0u64
+            let p_filesz = rd_u64(bytes, off + 32u64, hdr.endian) ?? 0u64
+            let p_memsz = rd_u64(bytes, off + 40u64, hdr.endian) ?? 0u64
+            let p_align = rd_u64(bytes, off + 48u64, hdr.endian) ?? 0u64
+            out.push(ElfProgramHeader { p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align })
+        } else {
+            let p_type = rd_u32(bytes, off, hdr.endian) ?? 0u32
+            let p_offset = (rd_u32(bytes, off + 4u64, hdr.endian) ?? 0u32).to_u64()
+            let p_vaddr = (rd_u32(bytes, off + 8u64, hdr.endian) ?? 0u32).to_u64()
+            let p_paddr = (rd_u32(bytes, off + 12u64, hdr.endian) ?? 0u32).to_u64()
+            let p_filesz = (rd_u32(bytes, off + 16u64, hdr.endian) ?? 0u32).to_u64()
+            let p_memsz = (rd_u32(bytes, off + 20u64, hdr.endian) ?? 0u32).to_u64()
+            let p_flags = rd_u32(bytes, off + 24u64, hdr.endian) ?? 0u32
+            let p_align = (rd_u32(bytes, off + 28u64, hdr.endian) ?? 0u32).to_u64()
+            out.push(ElfProgramHeader { p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align })
+        }
+    }
+    move out
+}
+
+@derive(Copy)
+priv struct RawSectionHeader {
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+}
+
+priv fn parse_raw_sections(bytes: [u8], hdr: ElfHeader, strict: bool) -> Vec<RawSectionHeader> fails { yastreb.YastrebError } {
+    let out: Vec<RawSectionHeader> = []
+    if hdr.e_shnum == 0u16 || hdr.e_shoff == 0u64 { return move out }
+    let min_ent: u64 = if hdr.is_64 { 64u64 } else { 40u64 }
+    let ent_sz = hdr.e_shentsize.to_u64()
+    if ent_sz < min_ent {
+        if strict {
+            fail yastreb.YastrebError.parse("invalid ELF e_shentsize $ent_sz (expected >= $min_ent)")
+        }
+        return move out
+    }
+    for i in 0u64..hdr.e_shnum.to_u64() {
+        let off = match try std.u64.checked_mul(i, ent_sz) {
+            .Ok(delta) => match try std.u64.checked_add(hdr.e_shoff, delta) {
+                .Ok(v) => v,
+                .Err(_) => break,
+            },
+            .Err(_) => break,
+        }
+        if checked_end(off, min_ent, bytes.len()) is .None {
+            if strict {
+                fail yastreb.YastrebError.parse("ELF section header $i at offset $off exceeds buffer length ${bytes.len()}")
+            }
+            break
+        }
+        if hdr.is_64 {
+            out.push(RawSectionHeader {
+                sh_name: rd_u32(bytes, off, hdr.endian) ?? 0u32,
+                sh_type: rd_u32(bytes, off + 4u64, hdr.endian) ?? 0u32,
+                sh_flags: rd_u64(bytes, off + 8u64, hdr.endian) ?? 0u64,
+                sh_addr: rd_u64(bytes, off + 16u64, hdr.endian) ?? 0u64,
+                sh_offset: rd_u64(bytes, off + 24u64, hdr.endian) ?? 0u64,
+                sh_size: rd_u64(bytes, off + 32u64, hdr.endian) ?? 0u64,
+                sh_link: rd_u32(bytes, off + 40u64, hdr.endian) ?? 0u32,
+                sh_info: rd_u32(bytes, off + 44u64, hdr.endian) ?? 0u32,
+                sh_addralign: rd_u64(bytes, off + 48u64, hdr.endian) ?? 0u64,
+                sh_entsize: rd_u64(bytes, off + 56u64, hdr.endian) ?? 0u64,
+            })
+        } else {
+            out.push(RawSectionHeader {
+                sh_name: rd_u32(bytes, off, hdr.endian) ?? 0u32,
+                sh_type: rd_u32(bytes, off + 4u64, hdr.endian) ?? 0u32,
+                sh_flags: (rd_u32(bytes, off + 8u64, hdr.endian) ?? 0u32).to_u64(),
+                sh_addr: (rd_u32(bytes, off + 12u64, hdr.endian) ?? 0u32).to_u64(),
+                sh_offset: (rd_u32(bytes, off + 16u64, hdr.endian) ?? 0u32).to_u64(),
+                sh_size: (rd_u32(bytes, off + 20u64, hdr.endian) ?? 0u32).to_u64(),
+                sh_link: rd_u32(bytes, off + 24u64, hdr.endian) ?? 0u32,
+                sh_info: rd_u32(bytes, off + 28u64, hdr.endian) ?? 0u32,
+                sh_addralign: (rd_u32(bytes, off + 32u64, hdr.endian) ?? 0u32).to_u64(),
+                sh_entsize: (rd_u32(bytes, off + 36u64, hdr.endian) ?? 0u32).to_u64(),
+            })
+        }
+    }
+    move out
+}
+
+priv struct RawNote {
+    name: str,
+    ntype: u32,
+    desc_start: u64,
+    desc_len: u64,
+}
+
+/// Scans an ELF note region `[start .. start + len)` returning all well-formed note entries.
+priv fn scan_notes(bytes: [u8], start: u64, len: u64, endian: yastreb.Endianness) -> Vec<RawNote> {
+    let out: Vec<RawNote> = []
+    let end = match checked_end(start, len, bytes.len()) {
+        .Some(e) => e,
+        .None => return move out,
+    }
+    let pos = start
+    while pos + 12u64 <= end {
+        let namesz = (rd_u32(bytes, pos, endian) ?? 0u32).to_u64()
+        let descsz = (rd_u32(bytes, pos + 4u64, endian) ?? 0u32).to_u64()
+        let ntype = rd_u32(bytes, pos + 8u64, endian) ?? 0u32
+        let name_start = pos + 12u64
+        let name_aligned = match align_up_4(namesz) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let desc_start = match checked_end(name_start, name_aligned, end) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let desc_aligned = match align_up_4(descsz) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let desc_end = match checked_end(desc_start, descsz, end) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let _ = desc_end
+        let next_pos = match checked_end(desc_start, desc_aligned, end) {
+            .Some(v) => v,
+            .None => end,
+        }
+        // Strip trailing NUL bytes from note owner name (e.g. `"GNU\0"` -> `"GNU"`).
+        let name_actual_end = name_start + namesz
+        while name_actual_end > name_start && bytes[name_actual_end - 1u64] == 0u8 {
+            name_actual_end -= 1u64
+        }
+        let note_name = std.text.from_utf8_lossy(bytes[name_start..name_actual_end])
+        out.push(RawNote { name: note_name, ntype, desc_start, desc_len: descsz })
+        if next_pos <= pos { break }
+        pos = next_pos
+    }
+    move out
+}
+
+priv fn find_build_id_in_notes(bytes: [u8], start: u64, len: u64, endian: yastreb.Endianness) -> Option<str> {
+    let notes = scan_notes(bytes, start, len, endian)
+    for note in notes {
+        if note.name == "GNU" && note.ntype == NT_GNU_BUILD_ID && note.desc_len > 0u64 {
+            if checked_end(note.desc_start, note.desc_len, bytes.len()) is .Some(end) {
+                return .Some(yastreb.format_bytes_hex(bytes[note.desc_start..end]))
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_dynamic_entries(
+    bytes: [u8],
+    phdrs: Vec<ElfProgramHeader>,
+    hdr: ElfHeader,
+) -> Vec<ElfDynamicEntry> {
+    let out: Vec<ElfDynamicEntry> = []
+    let ent_sz: u64 = if hdr.is_64 { 16u64 } else { 8u64 }
+    for ph in phdrs {
+        if ph.p_type != PT_DYNAMIC { continue }
+        let end = match checked_end(ph.p_offset, ph.p_filesz, bytes.len()) {
+            .Some(e) => e,
+            .None => continue,
+        }
+        let pos = ph.p_offset
+        while pos + ent_sz <= end {
+            let tag_raw = rd_word(bytes, pos, hdr.is_64, hdr.endian) ?? 0u64
+            let val_raw = rd_word(bytes, pos + (ent_sz / 2u64), hdr.is_64, hdr.endian) ?? 0u64
+            let d_tag: i64 = if hdr.is_64 {
+                tag_raw.to_i64()
+            } else {
+                tag_raw.to_u32().to_i32().to_i64()
+            }
+            if d_tag == 0i64 { break }
+            out.push(ElfDynamicEntry { d_tag, d_val: val_raw })
+            pos += ent_sz
+        }
+    }
+    move out
+}
+
+priv fn parse_symbol_table(
+    bytes: [u8],
+    sec: RawSectionHeader,
+    raw_secs: Vec<RawSectionHeader>,
+    sec_names: Vec<str>,
+    hdr: ElfHeader,
+    mut symbols: Vec<yastreb.SymbolInfo>,
+) {
+    let min_ent: u64 = if hdr.is_64 { 24u64 } else { 16u64 }
+    let ent_sz = if sec.sh_entsize >= min_ent { sec.sh_entsize } else { min_ent }
+    let sym_end = match checked_end(sec.sh_offset, sec.sh_size, bytes.len()) {
+        .Some(e) => e,
+        .None => return,
+    }
+    let link_idx = sec.sh_link.to_u64()
+    if link_idx >= raw_secs.len() { return }
+    let strtab = raw_secs[link_idx]
+    let str_end = match checked_end(strtab.sh_offset, strtab.sh_size, bytes.len()) {
+        .Some(e) => e,
+        .None => return,
+    }
+
+    let pos = sec.sh_offset
+    while pos + min_ent <= sym_end {
+        let st_name: u32 = rd_u32(bytes, pos, hdr.endian) ?? 0u32
+        let st_info: u8 = 0u8
+        let st_shndx: u16 = 0u16
+        let st_value: u64 = 0u64
+        let st_size: u64 = 0u64
+
+        if hdr.is_64 {
+            st_info = bytes[pos + 4u64]
+            st_shndx = rd_u16(bytes, pos + 6u64, hdr.endian) ?? 0u16
+            st_value = rd_u64(bytes, pos + 8u64, hdr.endian) ?? 0u64
+            st_size = rd_u64(bytes, pos + 16u64, hdr.endian) ?? 0u64
+        } else {
+            st_value = (rd_u32(bytes, pos + 4u64, hdr.endian) ?? 0u32).to_u64()
+            st_size = (rd_u32(bytes, pos + 8u64, hdr.endian) ?? 0u32).to_u64()
+            st_info = bytes[pos + 12u64]
+            st_shndx = rd_u16(bytes, pos + 14u64, hdr.endian) ?? 0u16
+        }
+
+        if st_name != 0u32 && !(st_shndx == 0u16 && st_value == 0u64) {
+            let name_off = match try std.u64.checked_add(strtab.sh_offset, st_name.to_u64()) {
+                .Ok(v) => v,
+                .Err(_) => str_end,
+            }
+            let sym_name = read_cstr(bytes, name_off, str_end)
+            if !sym_name.is_empty() {
+                let st_type = st_info & 0xfu8
+                // STT_FUNC (2) or STT_GNU_IFUNC (10)
+                let is_func = st_type == 2u8 || st_type == 10u8
+                let sec_opt: Option<str> = if st_shndx > 0u16 && st_shndx < 0xff00u16 && st_shndx.to_u64() < sec_names.len() {
+                    let sn = sec_names[st_shndx.to_u64()]
+                    if sn.is_empty() { .None } else { .Some(sn.clone()) }
+                } else {
+                    .None
+                }
+                // Avoid exact duplicate (same name & static_va) when both .symtab and .dynsym exist.
+                let dup = for existing in symbols {
+                    if existing.name == sym_name && existing.static_va == st_value {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !dup {
+                    symbols.push(yastreb.SymbolInfo {
+                        name: sym_name,
+                        static_va: st_value,
+                        size: st_size,
+                        is_function: is_func,
+                        section: sec_opt,
+                    })
+                }
+            }
+        }
+        pos += ent_sz
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public ELF Binary & Live-Header Parsers
+// ---------------------------------------------------------------------------
+
+/// Extracts GNU Build-ID (lowercase hex) directly from a remote/live memory ELF header buffer.
+/// Inspects `PT_NOTE` segments (checking both mapped VA layout `p_vaddr - static_base` and raw
+/// file layout `p_offset`) and falls back to section headers if present in `header_bytes`.
+pub fn extract_elf_build_id_from_memory(header_bytes: [u8]) -> Option<str> {
+    let hdr = match try parse_elf_header(header_bytes, "<memory>") {
+        .Ok(h) => h,
+        .Err(_) => return .None,
+    }
+    let phdrs = match try parse_program_headers(header_bytes, hdr, false) {
+        .Ok(p) => p,
+        .Err(_) => [],
+    }
+
+    // Determine lowest PT_LOAD vaddr (0 for typical PIE, e.g. 0x400000 for non-PIE).
+    let base_opt: Option<u64> = .None
+    for ph in phdrs {
+        if ph.p_type == PT_LOAD {
+            match base_opt {
+                .None => { base_opt = .Some(ph.p_vaddr) },
+                .Some(cur) => { if ph.p_vaddr < cur { base_opt = .Some(ph.p_vaddr) } },
+            }
+        }
+    }
+    let static_base = base_opt ?? 0u64
+
+    // 1. Check PT_NOTE segments in memory-mapped offset first, then file offset.
+    for ph in phdrs {
+        if ph.p_type != PT_NOTE { continue }
+        let mem_len = if ph.p_memsz > 0u64 { ph.p_memsz } else { ph.p_filesz }
+        if ph.p_vaddr >= static_base {
+            let mem_off = ph.p_vaddr - static_base
+            if find_build_id_in_notes(header_bytes, mem_off, mem_len, hdr.endian) is .Some(bid) {
+                return .Some(bid)
+            }
+        }
+        if ph.p_filesz > 0u64 {
+            if find_build_id_in_notes(header_bytes, ph.p_offset, ph.p_filesz, hdr.endian) is .Some(bid) {
+                return .Some(bid)
+            }
+        }
+    }
+
+    // 2. Fallback: check SHT_NOTE section headers if the buffer includes section headers.
+    let raw_secs = match try parse_raw_sections(header_bytes, hdr, false) {
+        .Ok(s) => s,
+        .Err(_) => [],
+    }
+    for sec in raw_secs {
+        if sec.sh_type == SHT_NOTE && sec.sh_size > 0u64 {
+            if find_build_id_in_notes(header_bytes, sec.sh_offset, sec.sh_size, hdr.endian) is .Some(bid) {
+                return .Some(bid)
+            }
+        }
+    }
+
+    .None
+}
+
+/// Parses an ELF32 or ELF64 binary into a full [[ElfInfo]] containing headers, PIE status,
+/// GNU Build-ID, program headers, dynamic entries, and populated [[yastreb.ModuleInfo]].
+pub fn parse_elf_detailed(bytes: [u8], name: str, path: str) -> ElfInfo fails { yastreb.YastrebError } {
+    let hdr = parse_elf_header(bytes, path)?
+    let phdrs = parse_program_headers(bytes, hdr, true)?
+    let raw_secs = parse_raw_sections(bytes, hdr, true)?
+    let dyn_entries = parse_dynamic_entries(bytes, phdrs, hdr)
+
+    // Collect PT_LOAD segments, compute static_base and virtual image span.
+    let segments: Vec<yastreb.SegmentInfo> = []
+    let min_va_opt: Option<u64> = .None
+    let max_va_end: u64 = 0u64
+    let load_idx: u64 = 0u64
+
+    for ph in phdrs {
+        if ph.p_type != PT_LOAD { continue }
+        let seg_name = "PT_LOAD[$load_idx]"
+        load_idx += 1u64
+        segments.push(yastreb.SegmentInfo {
+            name: seg_name,
+            static_va: ph.p_vaddr,
+            mem_size: ph.p_memsz,
+            file_offset: ph.p_offset,
+            file_size: ph.p_filesz,
+            perms: pf_to_perms(ph.p_flags),
+        })
+        match min_va_opt {
+            .None => { min_va_opt = .Some(ph.p_vaddr) },
+            .Some(cur) => { if ph.p_vaddr < cur { min_va_opt = .Some(ph.p_vaddr) } },
+        }
+        let seg_end = match try std.u64.checked_add(ph.p_vaddr, ph.p_memsz) {
+            .Ok(v) => v,
+            .Err(_) => std.u64.MAX,
+        }
+        if seg_end > max_va_end {
+            max_va_end = seg_end
+        }
+    }
+
+    let static_base = min_va_opt ?? 0u64
+    let image_size = if max_va_end > static_base { max_va_end - static_base } else { 0u64 }
+
+    // Extract build-id via PT_NOTE first.
+    let build_id = ""
+    for ph in phdrs {
+        if ph.p_type == PT_NOTE && ph.p_filesz > 0u64 {
+            if find_build_id_in_notes(bytes, ph.p_offset, ph.p_filesz, hdr.endian) is .Some(bid) {
+                build_id = bid
+                break
+            }
+        }
+    }
+
+    // Resolve section header string table.
+    let shstr_off: u64 = 0u64
+    let shstr_end: u64 = 0u64
+    let shstr_idx = hdr.e_shstrndx.to_u64()
+    if shstr_idx < raw_secs.len() {
+        let shstr = raw_secs[shstr_idx]
+        if checked_end(shstr.sh_offset, shstr.sh_size, bytes.len()) is .Some(end) {
+            shstr_off = shstr.sh_offset
+            shstr_end = end
+        }
+    }
+
+    let sec_names: Vec<str> = []
+    let sections: Vec<yastreb.SectionInfo> = []
+    for sec in raw_secs {
+        let sname = if shstr_end > shstr_off {
+            let noff = match try std.u64.checked_add(shstr_off, sec.sh_name.to_u64()) {
+                .Ok(v) => v,
+                .Err(_) => shstr_end,
+            }
+            read_cstr(bytes, noff, shstr_end)
+        } else {
+            ""
+        }
+        sec_names.push(sname.clone())
+
+        // Fallback build-id extraction via `.note.gnu.build-id` or any SHT_NOTE section.
+        if build_id.is_empty() && (sec.sh_type == SHT_NOTE || sname == ".note.gnu.build-id") && sec.sh_size > 0u64 {
+            if find_build_id_in_notes(bytes, sec.sh_offset, sec.sh_size, hdr.endian) is .Some(bid) {
+                build_id = bid
+            }
+        }
+
+        if !sname.is_empty() {
+            // Find owning PT_LOAD segment.
+            let owning_seg = ""
+            for seg in segments {
+                if sec.sh_addr != 0u64 && seg.contains_static_va(sec.sh_addr) {
+                    owning_seg = seg.name.clone()
+                    break
+                }
+                if sec.sh_type != SHT_NOBITS && sec.sh_offset > 0u64 && seg.contains_file_offset(sec.sh_offset) {
+                    owning_seg = seg.name.clone()
+                    break
+                }
+            }
+            sections.push(yastreb.SectionInfo {
+                name: sname,
+                segment: owning_seg,
+                static_va: sec.sh_addr,
+                size: sec.sh_size,
+                file_offset: if sec.sh_type == SHT_NOBITS { 0u64 } else { sec.sh_offset },
+                perms: shf_to_perms(sec.sh_flags),
+            })
+        }
+    }
+
+    // Parse `.symtab` first, then `.dynsym` (deduplicating overlaps).
+    let symbols: Vec<yastreb.SymbolInfo> = []
+    for sec in raw_secs {
+        if sec.sh_type == SHT_SYMTAB {
+            parse_symbol_table(bytes, sec, raw_secs, sec_names, hdr, mut symbols)
+        }
+    }
+    for sec in raw_secs {
+        if sec.sh_type == SHT_DYNSYM {
+            parse_symbol_table(bytes, sec, raw_secs, sec_names, hdr, mut symbols)
+        }
+    }
+
+    let is_pie = hdr.e_type == ET_DYN
+    let arch = elf_machine_to_arch(hdr.e_machine, hdr.is_64)
+    let mod_info = yastreb.ModuleInfo {
+        name: name.clone(),
+        path: path.clone(),
+        build_uuid: build_id.clone(),
+        format: "elf",
+        arch,
+        static_base,
+        runtime_base: .None,
+        size: image_size,
+        slide: .None,
+        segments: move segments,
+        sections: move sections,
+        symbols: move symbols,
+        confidence: .VerifiedStatic,
+    }
+
+    ElfInfo {
+        header: hdr,
+        is_pie,
+        build_id,
+        program_headers: move phdrs,
+        dynamic_entries: move dyn_entries,
+        module: move mod_info,
+    }
+}
 
 /// Parses an ELF binary buffer into a [[yastreb.ModuleInfo]] record.
 pub fn parse_elf(bytes: [u8], name: str, path: str) -> yastreb.ModuleInfo fails { yastreb.YastrebError } {
-    if bytes.len() < 4u64 || bytes[0] != 0x7fu8 || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F' {
-        fail yastreb.YastrebError.parse("not a valid ELF binary: $path")
+    let info = parse_elf_detailed(bytes, name, path)?
+    info.module
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional Coordinate Conversion (`file <-> rva <-> static_va`)
+// ---------------------------------------------------------------------------
+
+/// Converts an ELF file offset to a static virtual address using `PT_LOAD` segments.
+pub fn file_offset_to_static_va(m: yastreb.ModuleInfo, file_off: u64) -> u64 fails { yastreb.YastrebError } {
+    for seg in m.segments {
+        if seg.contains_file_offset(file_off) {
+            let delta = file_off - seg.file_offset
+            return try { std.u64.checked_add(seg.static_va, delta)? } catch {
+                _ => fail yastreb.YastrebError.overflow("static_va overflow converting file offset ${yastreb.format_hex_u64(file_off)}"),
+            }
+        }
     }
-    fail yastreb.YastrebError.unsupported("ELF parser Wave 2 implementation pending for $name")
+    fail yastreb.YastrebError.unmapped_address(
+        yastreb.format_hex_u64(file_off),
+        "file",
+        "no file-backed ELF segment in ${m.name} covers file offset",
+    )
+}
+
+/// Converts a static virtual address to an ELF file offset using `PT_LOAD` segments.
+pub fn static_va_to_file_offset(m: yastreb.ModuleInfo, static_va: u64) -> u64 fails { yastreb.YastrebError } {
+    for seg in m.segments {
+        if seg.contains_static_va(static_va) {
+            let delta = static_va - seg.static_va
+            if delta >= seg.file_size {
+                fail yastreb.YastrebError.unmapped_address(
+                    yastreb.format_hex_u64(static_va),
+                    "static_va",
+                    "static_va falls in unbacked BSS tail of segment ${seg.name}",
+                )
+            }
+            return try { std.u64.checked_add(seg.file_offset, delta)? } catch {
+                _ => fail yastreb.YastrebError.overflow("file offset overflow converting static_va ${yastreb.format_hex_u64(static_va)}"),
+            }
+        }
+    }
+    fail yastreb.YastrebError.unmapped_address(
+        yastreb.format_hex_u64(static_va),
+        "static_va",
+        "no ELF segment in ${m.name} covers static_va",
+    )
+}
+
+/// Converts a module-relative RVA (`static_va - static_base`) to a static virtual address.
+pub fn rva_to_static_va(m: yastreb.ModuleInfo, rva: u64) -> u64 fails { yastreb.YastrebError } {
+    let sva = try { std.u64.checked_add(m.static_base, rva)? } catch {
+        _ => fail yastreb.YastrebError.overflow("static_va overflow adding RVA ${yastreb.format_hex_u64(rva)} to static_base"),
+    }
+    if m.segments.len() > 0u64 && !m.contains_static_va(sva) {
+        fail yastreb.YastrebError.unmapped_address(
+            yastreb.format_hex_u64(rva),
+            "rva",
+            "RVA outside mapped segments of ${m.name}",
+        )
+    }
+    sva
+}
+
+/// Converts a static virtual address to a module-relative RVA (`static_va - static_base`).
+pub fn static_va_to_rva(m: yastreb.ModuleInfo, static_va: u64) -> u64 fails { yastreb.YastrebError } {
+    if static_va < m.static_base {
+        fail yastreb.YastrebError.unmapped_address(
+            yastreb.format_hex_u64(static_va),
+            "static_va",
+            "static_va precedes static_base ${yastreb.format_hex_u64(m.static_base)} of ${m.name}",
+        )
+    }
+    if m.segments.len() > 0u64 && !m.contains_static_va(static_va) {
+        fail yastreb.YastrebError.unmapped_address(
+            yastreb.format_hex_u64(static_va),
+            "static_va",
+            "static_va outside mapped segments of ${m.name}",
+        )
+    }
+    static_va - m.static_base
+}
+
+/// Converts an ELF file offset directly to a module-relative RVA.
+pub fn file_offset_to_rva(m: yastreb.ModuleInfo, file_off: u64) -> u64 fails { yastreb.YastrebError } {
+    let sva = file_offset_to_static_va(m, file_off)?
+    static_va_to_rva(m, sva)?
+}
+
+/// Converts a module-relative RVA directly to an ELF file offset.
+pub fn rva_to_file_offset(m: yastreb.ModuleInfo, rva: u64) -> u64 fails { yastreb.YastrebError } {
+    let sva = rva_to_static_va(m, rva)?
+    static_va_to_file_offset(m, sva)?
+}
+
+// ---------------------------------------------------------------------------
+// ELF Core Dump Parser (`ET_CORE`: `NT_FILE`, `NT_PRSTATUS`, `NT_ARM_PAC_MASK`)
+// ---------------------------------------------------------------------------
+
+priv fn parse_nt_file(
+    bytes: [u8],
+    desc_start: u64,
+    desc_len: u64,
+    is_64: bool,
+    endian: yastreb.Endianness,
+) -> Vec<ElfCoreFileMapping> {
+    let out: Vec<ElfCoreFileMapping> = []
+    let end = match checked_end(desc_start, desc_len, bytes.len()) {
+        .Some(e) => e,
+        .None => return move out,
+    }
+    let wsz: u64 = if is_64 { 8u64 } else { 4u64 }
+    if desc_len < wsz * 2u64 { return move out }
+
+    let count = rd_word(bytes, desc_start, is_64, endian) ?? 0u64
+    let page_size = rd_word(bytes, desc_start + wsz, is_64, endian) ?? 4096u64
+    let table_start = desc_start + wsz * 2u64
+    let entry_sz = wsz * 3u64
+    let table_bytes = match try std.u64.checked_mul(count, entry_sz) {
+        .Ok(v) => v,
+        .Err(_) => return move out,
+    }
+    let str_pos = match checked_end(table_start, table_bytes, end) {
+        .Some(v) => v,
+        .None => return move out,
+    }
+
+    for i in 0u64..count {
+        let eoff = table_start + i * entry_sz
+        let start_va = rd_word(bytes, eoff, is_64, endian) ?? 0u64
+        let end_va = rd_word(bytes, eoff + wsz, is_64, endian) ?? 0u64
+        let page_off = rd_word(bytes, eoff + wsz * 2u64, is_64, endian) ?? 0u64
+        let byte_off = page_off.saturating_mul(page_size)
+        let fpath = read_cstr(bytes, str_pos, end)
+        while str_pos < end && bytes[str_pos] != 0u8 {
+            str_pos += 1u64
+        }
+        if str_pos < end { str_pos += 1u64 }
+        out.push(ElfCoreFileMapping {
+            start: start_va,
+            end: end_va,
+            file_offset: byte_off,
+            path: fpath,
+        })
+    }
+    move out
+}
+
+priv fn parse_nt_prstatus(
+    bytes: [u8],
+    desc_start: u64,
+    desc_len: u64,
+    arch: yastreb.ArchKind,
+    is_64: bool,
+    endian: yastreb.Endianness,
+) -> Option<yastreb.RegisterSet> {
+    let end = match checked_end(desc_start, desc_len, bytes.len()) {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    if is_64 {
+        // Linux 64-bit `struct elf_prstatus`: pr_pid at +32, pr_reg at +112.
+        if desc_len < 112u64 { return .None }
+        let pid = (rd_u32(bytes, desc_start + 32u64, endian) ?? 0u32).to_u64()
+        let reg_base = desc_start + 112u64
+        let rset = yastreb.RegisterSet { arch, thread_id: .Some(pid) }
+
+        if arch == .X8664 {
+            let names: Vec<str> = [
+                "r15", "r14", "r13", "r12", "rbp", "rbx", "r11", "r10", "r9", "r8",
+                "rax", "rcx", "rdx", "rsi", "rdi", "orig_rax",
+                "rip", "cs", "eflags", "rsp", "ss",
+                "fs_base", "gs_base", "ds", "es", "fs", "gs",
+            ]
+            for i in 0u64..names.len() {
+                let roff = reg_base + i * 8u64
+                if roff + 8u64 > end { break }
+                let val = rd_u64(bytes, roff, endian) ?? 0u64
+                rset.set(names[i], val)
+            }
+            return .Some(move rset)
+        } else if arch == .Arm64 || arch == .Arm64e {
+            // Linux AArch64 `user_pt_regs`: x0..x30 (31), sp (31), pc (32), pstate (33).
+            for i in 0u64..31u64 {
+                let roff = reg_base + i * 8u64
+                if roff + 8u64 > end { break }
+                let val = rd_u64(bytes, roff, endian) ?? 0u64
+                rset.set("x$i", val)
+            }
+            if reg_base + 32u64 * 8u64 <= end {
+                rset.set("sp", rd_u64(bytes, reg_base + 31u64 * 8u64, endian) ?? 0u64)
+            }
+            if reg_base + 33u64 * 8u64 <= end {
+                rset.set("pc", rd_u64(bytes, reg_base + 32u64 * 8u64, endian) ?? 0u64)
+            }
+            if reg_base + 34u64 * 8u64 <= end {
+                rset.set("pstate", rd_u64(bytes, reg_base + 33u64 * 8u64, endian) ?? 0u64)
+            }
+            return .Some(move rset)
+        }
+        return .Some(move rset)
+    } else {
+        // Linux 32-bit `struct elf_prstatus`: pr_pid at +24, pr_reg at +72.
+        if desc_len < 72u64 { return .None }
+        let pid = (rd_u32(bytes, desc_start + 24u64, endian) ?? 0u32).to_u64()
+        let reg_base = desc_start + 72u64
+        let rset = yastreb.RegisterSet { arch, thread_id: .Some(pid) }
+        if arch == .X86 {
+            let names: Vec<str> = [
+                "ebx", "ecx", "edx", "esi", "edi", "ebp", "eax",
+                "xds", "xes", "xfs", "xgs", "orig_eax", "eip", "xcs", "eflags", "esp", "xss",
+            ]
+            for i in 0u64..names.len() {
+                let roff = reg_base + i * 4u64
+                if roff + 4u64 > end { break }
+                let val = (rd_u32(bytes, roff, endian) ?? 0u32).to_u64()
+                rset.set(names[i], val)
+            }
+        }
+        return .Some(move rset)
+    }
+}
+
+/// Parses an ELF core dump (`ET_CORE`), extracting `NT_FILE` memory regions, `NT_PRSTATUS` thread
+/// register sets, `NT_ARM_PAC_MASK` masks, and `PT_LOAD` segments.
+pub fn parse_elf_core(bytes: [u8], path: str) -> ElfCoreDump fails { yastreb.YastrebError } {
+    let hdr = parse_elf_header(bytes, path)?
+    if hdr.e_type != ET_CORE {
+        fail yastreb.YastrebError.parse("ELF file '$path' is not a core dump (e_type=${hdr.e_type}, expected ET_CORE=4)")
+    }
+    let arch = elf_machine_to_arch(hdr.e_machine, hdr.is_64)
+    let phdrs = parse_program_headers(bytes, hdr, true)?
+
+    let mapped_files: Vec<ElfCoreFileMapping> = []
+    let threads: Vec<yastreb.RegisterSet> = []
+    let pac_data_mask: Option<u64> = .None
+    let pac_insn_mask: Option<u64> = .None
+
+    for ph in phdrs {
+        if ph.p_type != PT_NOTE || ph.p_filesz == 0u64 { continue }
+        let notes = scan_notes(bytes, ph.p_offset, ph.p_filesz, hdr.endian)
+        for note in notes {
+            if note.ntype == NT_FILE {
+                let entries = parse_nt_file(bytes, note.desc_start, note.desc_len, hdr.is_64, hdr.endian)
+                for e in move entries {
+                    mapped_files.push(move e)
+                }
+            } else if note.ntype == NT_PRSTATUS {
+                if parse_nt_prstatus(bytes, note.desc_start, note.desc_len, arch, hdr.is_64, hdr.endian) is .Some(rset) {
+                    threads.push(move rset)
+                }
+            } else if note.ntype == NT_ARM_PAC_MASK {
+                if note.desc_len >= 16u64 {
+                    pac_data_mask = rd_u64(bytes, note.desc_start, hdr.endian)
+                    pac_insn_mask = rd_u64(bytes, note.desc_start + 8u64, hdr.endian)
+                } else if note.desc_len >= 8u64 {
+                    let m = rd_u64(bytes, note.desc_start, hdr.endian)
+                    pac_data_mask = m
+                    pac_insn_mask = m
+                }
+            }
+        }
+    }
+
+    // Build regions from NT_FILE (enriched with PT_LOAD perms) plus any uncovered PT_LOAD segments.
+    let regions: Vec<yastreb.MemoryRegion> = []
+    for fm in mapped_files {
+        let perms = "r--"
+        for ph in phdrs {
+            if ph.p_type == PT_LOAD && ph.p_memsz > 0u64 {
+                let ph_end = ph.p_vaddr.saturating_add(ph.p_memsz)
+                if fm.start < ph_end && fm.end > ph.p_vaddr {
+                    perms = pf_to_perms(ph.p_flags)
+                    break
+                }
+            }
+        }
+        regions.push(yastreb.MemoryRegion {
+            start: fm.start,
+            end: fm.end,
+            space: .RuntimeVa,
+            perms,
+            file_offset: fm.file_offset,
+            module: .Some(basename_of(fm.path)),
+            segment: .None,
+            section: .None,
+            tag: .Some(fm.path.clone()),
+            confidence: .VerifiedStatic,
+        })
+    }
+
+    for ph in phdrs {
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0u64 { continue }
+        let ph_end = ph.p_vaddr.saturating_add(ph.p_memsz)
+        let covered = for fm in mapped_files {
+            if ph.p_vaddr >= fm.start && ph_end <= fm.end {
+                break true
+            }
+        } else {
+            false
+        }
+        if !covered {
+            regions.push(yastreb.MemoryRegion {
+                start: ph.p_vaddr,
+                end: ph_end,
+                space: .RuntimeVa,
+                perms: pf_to_perms(ph.p_flags),
+                file_offset: ph.p_offset,
+                module: .None,
+                segment: .None,
+                section: .None,
+                tag: .Some("core_pt_load"),
+                confidence: .VerifiedStatic,
+            })
+        }
+    }
+
+    let pac_mask: Option<u64> = match pac_insn_mask {
+        .Some(v) => .Some(v),
+        .None => pac_data_mask,
+    }
+
+    ElfCoreDump {
+        arch,
+        endian: hdr.endian,
+        is_64: hdr.is_64,
+        regions: move regions,
+        mapped_files: move mapped_files,
+        threads: move threads,
+        pac_data_mask,
+        pac_insn_mask,
+        pac_mask,
+    }
+}
+
+/// Parses Linux `vmlinux` (`nm`) or `/proc/kallsyms` text symbol files into [[yastreb.SymbolInfo]]s.
+pub fn parse_kallsyms(text: str) -> Vec<yastreb.SymbolInfo> fails { yastreb.YastrebError } {
+    yastreb.format.dumps.parse_symbol_file(text)?
 }
