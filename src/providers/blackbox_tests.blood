@@ -608,3 +608,105 @@ test "blackbox edge cases: empty state, page boundary, u64 saturation, overflow 
     let no_path: Result<str, yastreb.YastrebError> = try empty.resolve_evidence_path(.None)
     assert no_path is .Err(yastreb.YastrebError { code: .InvalidArgumentError, .. })
 }
+
+test "blackbox to_anchor_in_epoch preserves run while stamping session epoch" {
+    let p = BlackboxProvider.new("blackbox:multi-run", yastreb.ArchMeta.x86_64_linux())
+    let obs_r2 = p.observe(0x7f91_0420_c830u64, "crash_pc", 2u64)?
+
+    // Session-epoch anchor stamps epoch=1 (active session epoch) while keeping run=Some("2").
+    let anc_ep1 = obs_r2.to_anchor_in_epoch("blackbox:multi-run", 1u64)
+    assert anc_ep1.handle == "@obs_1"
+    assert anc_ep1.epoch == 1u64
+    assert anc_ep1.run == .Some("2")
+    assert anc_ep1.tag == .Some("crash_pc")
+    assert anc_ep1.canonical_value == 0x7f91_0420_c830u64
+    assert anc_ep1.confidence == .ObservedRaw
+    assert !anc_ep1.is_stale(1u64)
+
+    // Backward-compatible to_anchor retains epoch == obs.run.
+    let anc_legacy = obs_r2.to_anchor("blackbox:multi-run")
+    assert anc_legacy.epoch == 2u64
+    assert anc_legacy.run == .Some("2")
+}
+
+test "blackbox remove_observation updates evidence store and shrinks/clears inferred regions" {
+    let p = BlackboxProvider.new("blackbox:delete-case", yastreb.ArchMeta.x86_64_linux())
+    let _ = p.observe(0x7f8a_1240_c830u64, "crash_pc", 1u64)?
+    let _ = p.observe(0x7f8a_1240_0140u64, "stack_ret", 1u64)?
+    let _ = p.observe(0x7f91_0420_c830u64, "crash_pc", 2u64)?
+    let hyp = p.register_hypothesis(0x5555_0000_0000u64, "base_guess", 1u64, "guess")?
+    assert hyp.anchor.handle == "@hyp_1"
+
+    // Before deletion: anon_region_0 covers [0x7f8a12400000 .. >=0x7f8a1240d000].
+    let before = p.infer_regions_for_run(1u64)?
+    assert before.len() == 1u64
+    assert before[0u64].start == 0x7f8a_1240_0000u64
+    assert before[0u64].end == 0x7f8a_1240_d000u64
+
+    // Deleting @obs_2 removes it cleanly and shrinks anon_region_0 to [0x7f8a1240c000 .. >=0x7f8a1240d000].
+    assert p.remove_observation("@obs_2") == true
+    assert p.remove_observation("@obs_2") == false
+    assert p.get_observation("@obs_2") is .None
+    assert p.get_anchor("@obs_2") is .None
+    let after = p.infer_regions_for_run(1u64)?
+    assert after.len() == 1u64
+    assert after[0u64].start == 0x7f8a_1240_c000u64
+    assert after[0u64].end == 0x7f8a_1240_d000u64
+    assert after[0u64].handles == ["@obs_1"]
+    assert p.get_memory_map()?[0u64].start == 0x7f8a_1240_c000u64
+
+    // Observing a new pointer does NOT resurrect deleted @obs_2.
+    let o4 = p.observe(0x7f8a_1240_e100u64, "next_pc", 1u64)?
+    assert o4.handle == "@obs_4"
+    assert p.get_observation("@obs_2") is .None
+
+    // Deleting a hypothesis anchor also succeeds.
+    assert p.remove_observation("@hyp_1") == true
+    assert p.get_anchor("@hyp_1") is .None
+
+    // BlackboxEvidenceStore.remove_observation removes handle directly from persisted store.
+    let store = p.to_evidence_store()
+    assert store.remove_observation("@obs_3") == true
+    assert store.remove_observation("@obs_3") == false
+    assert store.observations.len() == 2u64
+
+    // Round-tripping the mutated store keeps @obs_2 and @obs_3 deleted and clears run 2 region.
+    let store_json = yastreb.encode_compact<BlackboxEvidenceStore>(store)
+    let p_reloaded = BlackboxProvider.new("blackbox:reloaded", yastreb.ArchMeta.x86_64_linux())
+    p_reloaded.apply_evidence_json(store_json)?
+    assert p_reloaded.get_observation("@obs_2") is .None
+    assert p_reloaded.get_observation("@obs_3") is .None
+    assert p_reloaded.infer_regions_for_run(2u64)?.is_empty()
+    assert p_reloaded.detect_invariants()?.is_empty()
+
+    // Removing the last remaining observations clears all inferred regions.
+    assert p_reloaded.remove_observation("@obs_1") == true
+    assert p_reloaded.remove_observation("@obs_4") == true
+    assert p_reloaded.get_memory_map()?.is_empty()
+}
+
+test "blackbox honors ArchMeta pac_data_mask and ProviderConfig overrides" {
+    provide { std.sys.MemFs } {
+        let cfg = yastreb.ProviderConfig {
+            kind: .Blackbox,
+            target: "blackbox:custom-overrides",
+            arch_override: .Some(.Arm64e),
+            page_size_override: .Some(PAGE_SIZE_4K),
+            pac_mask_override: .Some(0xffff_ff80_0000_0000u64),
+        }
+        let p = BlackboxProvider.from_config(cfg)?
+        assert p.page_size == PAGE_SIZE_4K
+        assert p.pac_mask_override == .Some(0xffff_ff80_0000_0000u64)
+
+        let obs = p.observe(0x5210_0080_1234_5678u64, "va39_pc", 1u64)?
+        assert obs.canonical_value == 0x0000_0000_1234_5678u64
+        assert obs.pointer_flags.has(.Arm64ePacStripped)
+
+        // Also test ArchMeta.pac_data_mask when explicit pac_mask_override is None.
+        let arch = yastreb.ArchMeta.arm64_linux()
+        arch.pac_data_mask = .Some(0xffff_ff80_0000_0000u64)
+        let norm = normalize_blackbox_pointer(0x5210_0080_1234_5678u64, arch, .None)
+        assert norm.canonical_value == 0x0000_0000_1234_5678u64
+        assert norm.pointer_flags.has(.Arm64ePacStripped)
+    }
+}
