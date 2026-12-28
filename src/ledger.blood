@@ -218,6 +218,25 @@ pub fn Ledger.effective_page_size(l: Ledger, extra_override: Option<u64>) -> u64
     yastreb.normalize.platform_page_size(l.arch, ov)
 }
 
+/// Resolves slide alignment for a specific module (honoring explicit override -> provider override ->
+/// module binary format/arch (`pe` -> `0x10000`, `macho` arm64/arm64e -> `0x4000`) -> session arch).
+pub fn module_slide_alignment(l: Ledger, mod_info: yastreb.ModuleInfo, extra_override: Option<u64>) -> u64 {
+    let ov: Option<u64> = match extra_override {
+        .Some(ps) => .Some(ps),
+        .None => provider_page_size_override(l),
+    }
+    if ov is .Some(ps) && ps > 0u64 {
+        return ps
+    }
+    if mod_info.format == "pe" {
+        return yastreb.normalize.PAGE_ALIGN_WINDOWS_PE
+    }
+    if mod_info.format == "macho" && (mod_info.arch == .Arm64e || mod_info.arch == .Arm64) {
+        return yastreb.normalize.PAGE_ALIGN_IOS_APPLE
+    }
+    yastreb.normalize.platform_page_size(l.arch, .None)
+}
+
 // ---------------------------------------------------------------------------
 // Monotonic Epoch Management & Snapshot Synchronization
 // ---------------------------------------------------------------------------
@@ -544,8 +563,13 @@ pub fn Ledger.create_anchor(
             "invalid anchor handle '$handle' (must start with '@' or '$$')",
         )
     }
+    let purpose: yastreb.normalize.PointerPurpose = if handle == r"$sp" || handle == r"$fp" {
+        .Data
+    } else {
+        .Code
+    }
     let (canonical_val, ptr_flags) = if space.is_virtual() {
-        let norm = yastreb.normalize.normalize_pointer_with(raw_value, l.arch, l.normalize_options(.Code))
+        let norm = yastreb.normalize.normalize_pointer_with(raw_value, l.arch, l.normalize_options(purpose))
         (norm.canonical_value, norm.flags)
     } else {
         (raw_value, yastreb.PointerFlags.none())
@@ -714,12 +738,8 @@ pub fn Ledger.rebase_module(mut l: Ledger, req: RebaseRequest) -> RebaseOutcome 
         },
     }
 
-    // Platform alignment guard (0x1000 Linux/x86, 0x4000 iOS/Apple Silicon, 0x10000 Windows PE).
-    let page_override: Option<u64> = match req.page_size_override {
-        .Some(ps) => .Some(ps),
-        .None => provider_page_size_override(l),
-    }
-    let align = yastreb.normalize.platform_page_size(l.arch, page_override)
+    // Platform & module-format alignment guard (0x1000 Linux/x86, 0x4000 Mach-O/iOS arm64/arm64e, 0x10000 Windows PE).
+    let align = module_slide_alignment(l, mod_info, req.page_size_override)
     yastreb.normalize.validate_slide_alignment(new_slide, align, "rebase slide for module ${mod_info.name}")?
 
     let shifted = match old_runtime_base {
@@ -754,7 +774,7 @@ pub fn Ledger.rebase_module(mut l: Ledger, req: RebaseRequest) -> RebaseOutcome 
     }
     if shifted_region_count == 0u64 && !mod_info.segments.is_empty() {
         for seg in mod_info.segments {
-            if seg.mem_size == 0u64 { continue }
+            if seg.mem_size == 0u64 || seg.name == "__PAGEZERO" { continue }
             let rs = checked_add_signed(seg.static_va, new_slide, "rebase segment start")?
             let re = rs.wrapping_add(seg.mem_size)
             if re > rs {
@@ -839,11 +859,10 @@ pub fn Ledger.rebase_anchor(
             .None => fail yastreb.YastrebError.not_found("cannot rebase '$handle': module '${a.module}' not found"),
         },
     }
-    let page_ov: Option<u64> = match page_size_override {
-        .Some(ps) => .Some(ps),
-        .None => provider_page_size_override(l),
+    let align = match find_module_index(l.modules, a.module, "") {
+        .Some(idx) => module_slide_alignment(l, l.modules[idx], page_size_override),
+        .None => l.effective_page_size(page_size_override),
     }
-    let align = yastreb.normalize.platform_page_size(l.arch, page_ov)
     yastreb.normalize.validate_slide_alignment(target_slide, align, "rebase anchor $handle")?
 
     let static_va: u64 = match a.space {

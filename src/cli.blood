@@ -811,6 +811,103 @@ priv fn basename_of(path: str) -> str {
     if last.is_empty() { path.clone() } else { last.clone() }
 }
 
+priv fn arch_meta_for_module(m: yastreb.ModuleInfo) -> yastreb.ArchMeta {
+    if m.format == "macho" {
+        return match m.arch {
+            .Arm64e => yastreb.ArchMeta.arm64e_ios(),
+            .Arm64 => yastreb.ArchMeta { arch: .Arm64, has_pac: false, abi: "darwin-arm64", ..yastreb.ArchMeta.arm64e_ios() },
+            .X8664 => yastreb.ArchMeta { os: "macos", abi: "darwin-x86_64", ..yastreb.ArchMeta.x86_64_linux() },
+            _ => yastreb.ArchMeta.arm64e_ios(),
+        }
+    }
+    if m.format == "pe" {
+        return match m.arch {
+            .X86 => yastreb.ArchMeta { arch: .X86, pointer_bits: 32u8, va_bits: 32u8, page_size: 0x10000u64, insn_align: 1u64, os: "windows", abi: "win32" },
+            .Arm64 | .Arm64e => yastreb.ArchMeta { arch: m.arch, pointer_bits: 64u8, va_bits: 48u8, page_size: 0x10000u64, insn_align: 4u64, os: "windows", abi: "win64-arm64" },
+            _ => yastreb.ArchMeta.x86_64_windows(),
+        }
+    }
+    match m.arch {
+        .Arm64e => yastreb.ArchMeta.arm64e_ios(),
+        .Arm64 => yastreb.ArchMeta.arm64_linux(),
+        .X86 => yastreb.ArchMeta { arch: .X86, pointer_bits: 32u8, va_bits: 32u8, page_size: 4096u64, insn_align: 1u64, os: "linux", abi: "sysv-x86" },
+        .Arm32 => yastreb.ArchMeta { arch: .Arm32, pointer_bits: 32u8, va_bits: 32u8, page_size: 4096u64, insn_align: 2u64, os: "linux", abi: "eabi" },
+        .Riscv64 => yastreb.ArchMeta { arch: .Riscv64, pointer_bits: 64u8, va_bits: 48u8, page_size: 4096u64, insn_align: 2u64, os: "linux", abi: "sysv-riscv64" },
+        .X8664 | .Unknown => yastreb.ArchMeta.x86_64_linux(),
+    }
+}
+
+priv fn apply_elf_core_load(
+    mut ledger: yastreb.ledger.Ledger,
+    core: yastreb.format.elf.ElfCoreDump,
+    move path: str,
+    move mod_name: str,
+    session_path: str,
+    move nudges: Vec<str>,
+    compact: bool,
+) -> str
+    needs { std.sys.Fs }
+    fails { yastreb.YastrebError }
+{
+    if ledger.epoch == 0u64 { ledger.epoch = 1u64 }
+    let base_arch = match core.arch {
+        .Arm64 => yastreb.ArchMeta.arm64_linux(),
+        .Arm64e => yastreb.ArchMeta.arm64e_ios(),
+        .X86 => yastreb.ArchMeta { arch: .X86, pointer_bits: 32u8, va_bits: 32u8, page_size: 4096u64, insn_align: 1u64, os: "linux", abi: "sysv-x86" },
+        _ => yastreb.ArchMeta.x86_64_linux(),
+    }
+    ledger.arch = yastreb.ArchMeta { arch: core.arch, endian: core.endian, ..base_arch }
+    if core.pac_data_mask is .Some(dm) {
+        ledger.arch.pac_data_mask = .Some(dm)
+        ledger.arch.has_pac = true
+    }
+    if core.pac_insn_mask is .Some(im) {
+        ledger.arch.pac_insn_mask = .Some(im)
+        ledger.arch.has_pac = true
+    }
+    if core.pac_mask is .Some(pm) {
+        if ledger.arch.pac_data_mask is .None { ledger.arch.pac_data_mask = .Some(pm) }
+        if ledger.arch.pac_insn_mask is .None { ledger.arch.pac_insn_mask = .Some(pm) }
+        ledger.arch.has_pac = true
+    }
+    for mr in core.regions { ledger.regions.push(mr.clone()) }
+    let reg_handles: Vec<str> = []
+    if !core.threads.is_empty() {
+        let t0 = core.threads[0].clone()
+        ledger.registers = .Some(t0.clone())
+        if t0.pc() is .Some(pc_v) {
+            let _ = ledger.create_anchor(r"$pc", .RuntimeVa, pc_v, .ObservedRaw, "elf_core:NT_PRSTATUS", "", .Some("register"), .None)?
+            reg_handles.push(r"$pc")
+        }
+        if t0.sp() is .Some(sp_v) {
+            let _ = ledger.create_anchor(r"$sp", .RuntimeVa, sp_v, .ObservedRaw, "elf_core:NT_PRSTATUS", "", .Some("register"), .None)?
+            reg_handles.push(r"$sp")
+        }
+        if t0.fp() is .Some(fp_v) {
+            let _ = ledger.create_anchor(r"$fp", .RuntimeVa, fp_v, .ObservedRaw, "elf_core:NT_PRSTATUS", "", .Some("register"), .None)?
+            reg_handles.push(r"$fp")
+        }
+        if t0.lr() is .Some(lr_v) {
+            let _ = ledger.create_anchor(r"$lr", .RuntimeVa, lr_v, .ObservedRaw, "elf_core:NT_PRSTATUS", "", .Some("register"), .None)?
+            reg_handles.push(r"$lr")
+        }
+    }
+    save_session(ledger, session_path)?
+    let resp = LoadResponse {
+        ok: true,
+        epoch: ledger.epoch,
+        path,
+        format: "elf-core",
+        module: mod_name,
+        build_uuid: "",
+        static_base: "0x0",
+        region_count: core.regions.len(),
+        ingested_handles: reg_handles,
+        nudges,
+    }
+    encode_out(resp, compact)
+}
+
 priv fn cmd_load(args: Vec<str>, session_path: str, compact: bool) -> str
     needs { std.sys.Fs }
     fails { yastreb.YastrebError }
@@ -1014,17 +1111,89 @@ priv fn cmd_load(args: Vec<str>, session_path: str, compact: bool) -> str
             yastreb.format.dumps.parse_symbol_file(text)?
         }
         let sym_count = syms.len()
-        let sym_mod = yastreb.ModuleInfo {
-            name: mod_name.clone(),
-            path: path.clone(),
-            build_uuid: "",
-            format: resolved_fmt.clone(),
-            arch: ledger.arch.arch,
-            symbols: syms,
-            confidence: .VerifiedStatic,
+        let min_addr: u64 = std.u64.MAX
+        let max_end: u64 = 0u64
+        for s in syms {
+            if s.static_va < min_addr { min_addr = s.static_va }
+            let s_span = if s.size > 0u64 { s.size } else { 0x1000u64 }
+            let s_end = s.static_va.saturating_add(s_span)
+            if s_end > max_end { max_end = s_end }
+        }
+        let base_va = if sym_count > 0u64 && min_addr != std.u64.MAX { min_addr } else { 0u64 }
+        let mod_size = if max_end > base_va { max_end - base_va } else if sym_count > 0u64 { 0x1000u64 } else { 0u64 }
+        let has_existing_mod = for em in ledger.modules {
+            if em.name == mod_name && (em.size > 0u64 || !em.segments.is_empty()) {
+                break true
+            }
+        } else {
+            false
+        }
+        let is_kallsyms = resolved_fmt == "kallsyms"
+        let sym_mod = if has_existing_mod {
+            yastreb.ModuleInfo {
+                name: mod_name.clone(),
+                path: path.clone(),
+                build_uuid: "",
+                format: "",
+                arch: .Unknown,
+                static_base: 0u64,
+                runtime_base: .None,
+                size: 0u64,
+                slide: .None,
+                segments: [],
+                symbols: syms,
+                confidence: if is_kallsyms { .ObservedRaw } else { .VerifiedStatic },
+            }
+        } else {
+            let segs: Vec<yastreb.SegmentInfo> = if mod_size > 0u64 {
+                [yastreb.SegmentInfo {
+                    name: if is_kallsyms { ".text.kallsyms" } else { ".text" },
+                    static_va: base_va,
+                    mem_size: mod_size,
+                    file_offset: 0u64,
+                    file_size: 0u64,
+                    perms: "r-x",
+                }]
+            } else {
+                []
+            }
+            let rt_base: Option<u64> = if is_kallsyms && mod_size > 0u64 { .Some(base_va) } else { .None }
+            let rt_slide: Option<i64> = if is_kallsyms && mod_size > 0u64 { .Some(0i64) } else { .None }
+            yastreb.ModuleInfo {
+                name: mod_name.clone(),
+                path: path.clone(),
+                build_uuid: "",
+                format: resolved_fmt.clone(),
+                arch: ledger.arch.arch,
+                static_base: base_va,
+                runtime_base: rt_base,
+                size: mod_size,
+                slide: rt_slide,
+                segments: segs,
+                symbols: syms,
+                confidence: if is_kallsyms { .ObservedRaw } else { .VerifiedStatic },
+            }
         }
         let merged = ledger.load_module(sym_mod)?
+        if is_kallsyms && !has_existing_mod && mod_size > 0u64 {
+            if ledger.epoch == 0u64 { ledger.epoch = 1u64 }
+            ledger.regions.push(yastreb.MemoryRegion {
+                start: base_va,
+                end: base_va.saturating_add(mod_size),
+                space: .RuntimeVa,
+                perms: "r-x",
+                file_offset: 0u64,
+                module: .Some(merged.name.clone()),
+                segment: .Some(".text.kallsyms"),
+                tag: .Some("kernel"),
+                confidence: .ObservedRaw,
+            })
+        }
         save_session(ledger, session_path)?
+        let rb_str: Option<str> = match merged.runtime_base {
+            .Some(rb) => .Some(yastreb.format_hex_u64(rb)),
+            .None => .None,
+        }
         let resp = LoadResponse {
             ok: true,
             epoch: ledger.epoch,
@@ -1033,6 +1202,9 @@ priv fn cmd_load(args: Vec<str>, session_path: str, compact: bool) -> str
             module: merged.name,
             build_uuid: merged.build_uuid,
             static_base: yastreb.format_hex_u64(merged.static_base),
+            runtime_base: rb_str,
+            slide: merged.effective_slide(),
+            segment_count: merged.segments.len(),
             symbol_count: sym_count,
             region_count: ledger.regions.len(),
             nudges,
@@ -1042,93 +1214,14 @@ priv fn cmd_load(args: Vec<str>, session_path: str, compact: bool) -> str
 
     if resolved_fmt == "elf-core" || resolved_fmt == "core" {
         let core = yastreb.format.elf.parse_elf_core(bytes, path)?
-        if ledger.epoch == 0u64 { ledger.epoch = 1u64 }
-        ledger.arch.arch = core.arch
-        ledger.arch.endian = core.endian
-        if core.pac_data_mask is .Some(dm) {
-            ledger.arch.pac_data_mask = .Some(dm)
-            ledger.arch.has_pac = true
-        }
-        if core.pac_insn_mask is .Some(im) {
-            ledger.arch.pac_insn_mask = .Some(im)
-            ledger.arch.has_pac = true
-        }
-        if core.pac_mask is .Some(pm) && ledger.arch.pac_data_mask is .None {
-            ledger.arch.pac_data_mask = .Some(pm)
-            ledger.arch.pac_insn_mask = .Some(pm)
-            ledger.arch.has_pac = true
-        }
-        for mr in core.regions { ledger.regions.push(mr.clone()) }
-        let reg_handles: Vec<str> = []
-        if !core.threads.is_empty() {
-            let t0 = core.threads[0].clone()
-            ledger.registers = .Some(t0.clone())
-            if t0.pc() is .Some(pc_v) {
-                let _ = ledger.create_anchor(r"$pc", .RuntimeVa, pc_v, .ObservedRaw, "elf_core:NT_PRSTATUS", "", .Some("register"), .None)?
-                reg_handles.push(r"$pc")
-            }
-            if t0.sp() is .Some(sp_v) {
-                let _ = ledger.create_anchor(r"$sp", .RuntimeVa, sp_v, .ObservedRaw, "elf_core:NT_PRSTATUS", "", .Some("register"), .None)?
-                reg_handles.push(r"$sp")
-            }
-            if t0.fp() is .Some(fp_v) {
-                let _ = ledger.create_anchor(r"$fp", .RuntimeVa, fp_v, .ObservedRaw, "elf_core:NT_PRSTATUS", "", .Some("register"), .None)?
-                reg_handles.push(r"$fp")
-            }
-        }
-        save_session(ledger, session_path)?
-        let resp = LoadResponse {
-            ok: true,
-            epoch: ledger.epoch,
-            path,
-            format: "elf-core",
-            module: mod_name,
-            build_uuid: "",
-            static_base: "0x0",
-            region_count: core.regions.len(),
-            ingested_handles: reg_handles,
-            nudges,
-        }
-        return encode_out(resp, compact)
+        return apply_elf_core_load(mut ledger, core, move path, move mod_name, session_path, move nudges, compact)?
     }
 
     // Auto-detect ELF ET_CORE when --format elf/auto sees an ELF core dump.
     if resolved_fmt == "elf" {
         let core_try = try yastreb.format.elf.parse_elf_core(bytes, path)
         if core_try is .Ok(core) {
-            if ledger.epoch == 0u64 { ledger.epoch = 1u64 }
-            ledger.arch.arch = core.arch
-            ledger.arch.endian = core.endian
-            if core.pac_data_mask is .Some(dm) { ledger.arch.pac_data_mask = .Some(dm); ledger.arch.has_pac = true }
-            if core.pac_insn_mask is .Some(im) { ledger.arch.pac_insn_mask = .Some(im); ledger.arch.has_pac = true }
-            for mr in core.regions { ledger.regions.push(mr.clone()) }
-            let reg_handles: Vec<str> = []
-            if !core.threads.is_empty() {
-                let t0 = core.threads[0].clone()
-                ledger.registers = .Some(t0.clone())
-                if t0.pc() is .Some(pc_v) {
-                    let _ = ledger.create_anchor(r"$pc", .RuntimeVa, pc_v, .ObservedRaw, "elf_core:NT_PRSTATUS", "", .Some("register"), .None)?
-                    reg_handles.push(r"$pc")
-                }
-                if t0.sp() is .Some(sp_v) {
-                    let _ = ledger.create_anchor(r"$sp", .RuntimeVa, sp_v, .ObservedRaw, "elf_core:NT_PRSTATUS", "", .Some("register"), .None)?
-                    reg_handles.push(r"$sp")
-                }
-            }
-            save_session(ledger, session_path)?
-            let resp = LoadResponse {
-                ok: true,
-                epoch: ledger.epoch,
-                path,
-                format: "elf-core",
-                module: mod_name,
-                build_uuid: "",
-                static_base: "0x0",
-                region_count: core.regions.len(),
-                ingested_handles: reg_handles,
-                nudges,
-            }
-            return encode_out(resp, compact)
+            return apply_elf_core_load(mut ledger, core, move path, move mod_name, session_path, move nudges, compact)?
         }
     }
 
@@ -1153,6 +1246,22 @@ priv fn cmd_load(args: Vec<str>, session_path: str, compact: bool) -> str
         }
     } else {
         fail yastreb.YastrebError.parse("unrecognized format '$resolved_fmt' for '$path' (pass --format elf|elf-core|macho|pe|ips|maps|vmmap|kallsyms|symbols|log|json)")
+    }
+
+    // When no live provider owns the session, adopt the loaded binary's architecture & page-size defaults.
+    if ledger.provider is .None && (parsed_mod.arch != .Unknown || parsed_mod.format == "pe" || parsed_mod.format == "macho") {
+        let adopted = arch_meta_for_module(parsed_mod)
+        ledger.arch = yastreb.ArchMeta {
+            pac_data_mask: match ledger.arch.pac_data_mask {
+                .Some(dm) => .Some(dm),
+                .None => adopted.pac_data_mask,
+            },
+            pac_insn_mask: match ledger.arch.pac_insn_mask {
+                .Some(im) => .Some(im),
+                .None => adopted.pac_insn_mask,
+            },
+            ..adopted
+        }
     }
 
     let loaded = ledger.load_module(parsed_mod)?
@@ -1975,9 +2084,11 @@ priv fn cmd_convert(args: Vec<str>, session_path: str, compact: bool) -> str
         .None => "",
     }
     let build_uuid: str = ""
+    let disasm_arch = ledger.arch.arch
     for m in ledger.modules {
         if m.name == mod_name {
             build_uuid = m.build_uuid.clone()
+            if m.arch != .Unknown { disasm_arch = m.arch }
             break
         }
     }
@@ -1999,7 +2110,7 @@ priv fn cmd_convert(args: Vec<str>, session_path: str, compact: bool) -> str
         .None => .None,
     }
     let insn_opt: Option<str> = match eff_bytes_opt {
-        .Some(bs) => yastreb.format.disasm.decode_one(ledger.arch.arch, tr.output_value, bs),
+        .Some(bs) => yastreb.format.disasm.decode_one(disasm_arch, tr.output_value, bs),
         .None => .None,
     }
 
@@ -2349,6 +2460,8 @@ priv fn cmd_verify(args: Vec<str>, session_path: str, compact: bool) -> str
 
     let mod_uuid: str = anchor_uuid.clone()
     let mod_slide: Option<i64> = anchor_slide
+    let disasm_arch = ledger.arch.arch
+    let matched_mod_opt: Option<yastreb.ModuleInfo> = .None
     for m in ledger.modules {
         if !mod_name.is_empty() && m.name == mod_name {
             if !anchor_uuid.is_empty() && !m.build_uuid.is_empty() {
@@ -2365,12 +2478,17 @@ priv fn cmd_verify(args: Vec<str>, session_path: str, compact: bool) -> str
             }
             mod_uuid = m.build_uuid.clone()
             if m.effective_slide() is .Some(sl) { mod_slide = .Some(sl) }
+            if m.arch != .Unknown { disasm_arch = m.arch }
+            matched_mod_opt = .Some(m.clone())
             break
         }
     }
 
-    // Platform page-alignment check on active ASLR slide (honoring `--page-size` override!).
-    let page_sz = ledger.effective_page_size(.None)
+    // Platform & module-format page-alignment check on active ASLR slide (honoring `--page-size` override!).
+    let page_sz = match matched_mod_opt {
+        .Some(mm) => yastreb.ledger.module_slide_alignment(ledger, mm, .None),
+        .None => ledger.effective_page_size(.None),
+    }
     if mod_slide is .Some(sl) {
         let aligned = yastreb.normalize.is_slide_aligned(sl, page_sz)
         checks.push(yastreb.VerifyCheck {
@@ -2460,7 +2578,7 @@ priv fn cmd_verify(args: Vec<str>, session_path: str, compact: bool) -> str
         .None => .None,
     }
     let insn_opt: Option<str> = match final_bytes_opt {
-        .Some(bs) => yastreb.format.disasm.decode_one(ledger.arch.arch, canonical_val, bs),
+        .Some(bs) => yastreb.format.disasm.decode_one(disasm_arch, canonical_val, bs),
         .None => .None,
     }
 

@@ -695,3 +695,285 @@ test "verifier Part 1 P1/P2 regressions: blackbox run-2 verify/show/delete/sync/
         assert il.resolve_anchor(r"$pc", true)?.confidence == .ObservedRaw
     }
 }
+
+priv fn put_ascii_bytes(mut b: std.bytes.Bytes, at: u64, s: str) {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() { b.set(at + i, raw[i]) }
+}
+
+priv fn build_arm64e_macho_slice_with_code() -> Vec<u8> {
+    // 0x3000-byte ARM64e Mach-O slice:
+    // - __PAGEZERO [0x0..0x100000000) fileoff=0 filesize=0
+    // - __TEXT [0x100000000..0x100004000) fileoff=0 filesize=0x3000, __text at 0x100002000 (off 0x2000)
+    //   holding ARM64e `cmp x1, #0; b.lt ...; ret; nop` (`3f0000f16d010054c0035fd61f2003d5`).
+    let img = std.bytes.Bytes.zeroed(0x3000u64)
+    img.put_u32_le(0u64, yastreb.format.macho.MH_MAGIC_64)
+    img.put_u32_le(4u64, yastreb.format.macho.CPU_TYPE_ARM64)
+    img.put_u32_le(8u64, yastreb.format.macho.CPU_SUBTYPE_ARM64E)
+    img.put_u32_le(12u64, 2u32) // MH_EXECUTE
+    img.put_u32_le(16u64, 3u32) // ncmds: __PAGEZERO + __TEXT + LC_UUID
+    img.put_u32_le(20u64, 72u32 + 152u32 + 24u32)
+    // cmd 0: __PAGEZERO (72 bytes)
+    let p: u64 = 32u64
+    img.put_u32_le(p, yastreb.format.macho.LC_SEGMENT_64)
+    img.put_u32_le(p + 4u64, 72u32)
+    put_ascii_bytes(mut img, p + 8u64, "__PAGEZERO")
+    img.put_u64_le(p + 24u64, 0u64)
+    img.put_u64_le(p + 32u64, 0x1_0000_0000u64)
+    p += 72u64
+    // cmd 1: __TEXT + 1 section __text (72 + 80 = 152 bytes)
+    img.put_u32_le(p, yastreb.format.macho.LC_SEGMENT_64)
+    img.put_u32_le(p + 4u64, 152u32)
+    put_ascii_bytes(mut img, p + 8u64, "__TEXT")
+    img.put_u64_le(p + 24u64, 0x1_0000_0000u64)
+    img.put_u64_le(p + 32u64, 0x4000u64)
+    img.put_u64_le(p + 40u64, 0u64)
+    img.put_u64_le(p + 48u64, 0x3000u64)
+    img.put_u32_le(p + 56u64, 5u32)
+    img.put_u32_le(p + 60u64, 5u32)
+    img.put_u32_le(p + 64u64, 1u32)
+    let s1 = p + 72u64
+    put_ascii_bytes(mut img, s1, "__text")
+    put_ascii_bytes(mut img, s1 + 16u64, "__TEXT")
+    img.put_u64_le(s1 + 32u64, 0x1_0000_2000u64)
+    img.put_u64_le(s1 + 40u64, 0x1000u64)
+    img.put_u32_le(s1 + 48u64, 0x2000u32)
+    p += 152u64
+    // cmd 2: LC_UUID
+    img.put_u32_le(p, yastreb.format.macho.LC_UUID)
+    img.put_u32_le(p + 4u64, 24u32)
+    for k in 0u64..16u64 { img.set(p + 8u64 + k, (0x10u64 + k).to_u8()) }
+    // ARM64e instructions at slice offset 0x2000: `cmp x1, #0; b.lt ...; ret; nop`
+    let code: [u8] = [
+        0x3fu8, 0x00u8, 0x00u8, 0xf1u8,
+        0x6du8, 0x01u8, 0x00u8, 0x54u8,
+        0xc0u8, 0x03u8, 0x5fu8, 0xd6u8,
+        0x1fu8, 0x20u8, 0x03u8, 0xd5u8,
+    ]
+    for k in 0u64..code.len() { img.set(0x2000u64 + k, code[k]) }
+    std.bytes.Bytes.into_vec(move img)
+}
+
+priv fn build_fat_macho_arm64e_at_0x8000() -> Vec<u8> {
+    // Universal/Fat32 Mach-O with a dummy x86_64 slice at 0x4000 and real ARM64e slice at 0x8000.
+    // Container offset of ARM64e `__text` is 0x8000 + 0x2000 = 0xa000!
+    let x64_slice = std.bytes.Bytes.zeroed(0x100u64)
+    x64_slice.put_u32_le(0u64, yastreb.format.macho.MH_MAGIC_64)
+    x64_slice.put_u32_le(4u64, yastreb.format.macho.CPU_TYPE_X86_64)
+    x64_slice.put_u32_le(8u64, 3u32)
+    x64_slice.put_u32_le(12u64, 2u32)
+    let x64_vec = std.bytes.Bytes.into_vec(move x64_slice)
+    let arm_vec = build_arm64e_macho_slice_with_code()
+
+    let fat = std.bytes.Bytes.zeroed(0x8000u64 + arm_vec.len())
+    fat.put_u32_be(0u64, yastreb.format.macho.FAT_MAGIC)
+    fat.put_u32_be(4u64, 2u32)
+    // Slice 0: x86_64 at 0x4000
+    fat.put_u32_be(8u64, yastreb.format.macho.CPU_TYPE_X86_64)
+    fat.put_u32_be(12u64, 3u32)
+    fat.put_u32_be(16u64, 0x4000u32)
+    fat.put_u32_be(20u64, x64_vec.len().to_u32())
+    fat.put_u32_be(24u64, 14u32)
+    // Slice 1: arm64e at 0x8000
+    fat.put_u32_be(28u64, yastreb.format.macho.CPU_TYPE_ARM64)
+    fat.put_u32_be(32u64, yastreb.format.macho.CPU_SUBTYPE_ARM64E)
+    fat.put_u32_be(36u64, 0x8000u32)
+    fat.put_u32_be(40u64, arm_vec.len().to_u32())
+    fat.put_u32_be(44u64, 14u32)
+    fat.copy_from_slice(0x4000u64, x64_vec, 0u64, x64_vec.len())
+    fat.copy_from_slice(0x8000u64, arm_vec, 0u64, arm_vec.len())
+    std.bytes.Bytes.into_vec(move fat)
+}
+
+priv fn build_min_pe64() -> Vec<u8> {
+    let img = std.bytes.Bytes.zeroed(0x600u64)
+    img.set(0u64, 'M'); img.set(1u64, 'Z')
+    img.put_u32_le(0x3cu64, 0x80u32)
+    img.set(0x80u64, 'P'); img.set(0x81u64, 'E')
+    img.put_u16_le(0x84u64, yastreb.format.pe.IMAGE_FILE_MACHINE_AMD64)
+    img.put_u16_le(0x86u64, 1u16)
+    img.put_u16_le(0x94u64, 240u16)
+    img.put_u16_le(0x96u64, 0x2022u16)
+    img.put_u16_le(0x98u64, yastreb.format.pe.PE32_PLUS_MAGIC)
+    img.put_u32_le(0xa8u64, 0x1000u32)
+    img.put_u64_le(0xb0u64, 0x0000_0001_8000_0000u64)
+    img.put_u32_le(0xb8u64, 0x1000u32)
+    img.put_u32_le(0xbcu64, 0x200u32)
+    img.put_u32_le(0xd0u64, 0x2000u32)
+    img.put_u32_le(0xd4u64, 0x400u32)
+    img.put_u32_le(0x104u64, 16u32)
+    let st: u64 = 0x188u64
+    put_ascii_bytes(mut img, st, ".text")
+    img.put_u32_le(st + 8u64, 0x200u32)
+    img.put_u32_le(st + 12u64, 0x1000u32)
+    img.put_u32_le(st + 16u64, 0x200u32)
+    img.put_u32_le(st + 20u64, 0x400u32)
+    img.put_u32_le(st + 36u64, yastreb.format.pe.IMAGE_SCN_MEM_READ | yastreb.format.pe.IMAGE_SCN_MEM_EXECUTE)
+    std.bytes.Bytes.into_vec(move img)
+}
+
+priv fn build_min_aarch64_elf_core() -> Vec<u8> {
+    let core = std.bytes.Bytes.zeroed(0x500u64)
+    core.set(0u64, 0x7fu8); core.set(1u64, 'E'); core.set(2u64, 'L'); core.set(3u64, 'F')
+    core.set(4u64, 2u8); core.set(5u64, 1u8); core.set(6u64, 1u8)
+    core.put_u16_le(16u64, yastreb.format.elf.ET_CORE)
+    core.put_u16_le(18u64, yastreb.format.elf.EM_AARCH64)
+    core.put_u64_le(32u64, 64u64)
+    core.put_u16_le(54u64, 56u16)
+    core.put_u16_le(56u64, 2u16) // PT_NOTE + PT_LOAD
+    let note_start: u64 = 0x100u64
+    let cur = note_start
+    // NT_PRSTATUS (namesz=5 -> 8, descsz=392)
+    core.put_u32_le(cur, 5u32)
+    core.put_u32_le(cur + 4u64, 392u32)
+    core.put_u32_le(cur + 8u64, yastreb.format.elf.NT_PRSTATUS)
+    put_ascii_bytes(mut core, cur + 12u64, "CORE")
+    let pr_desc = cur + 20u64
+    core.put_u32_le(pr_desc + 32u64, 777u32)
+    let regs = pr_desc + 112u64
+    core.put_u64_le(regs + 29u64 * 8u64, 0x0000_ffff_e000_1200u64) // x29 (fp)
+    core.put_u64_le(regs + 30u64 * 8u64, 0x4231_2aaa_0000_2040u64) // x30 (lr, PAC-signed)
+    core.put_u64_le(regs + 31u64 * 8u64, 0x0000_ffff_e000_1180u64) // sp
+    core.put_u64_le(regs + 32u64 * 8u64, 0x0000_aaaa_0000_2010u64) // pc
+    cur = pr_desc + 392u64
+    // NT_ARM_PAC_MASK (namesz=6 -> 8, descsz=16)
+    core.put_u32_le(cur, 6u32)
+    core.put_u32_le(cur + 4u64, 16u32)
+    core.put_u32_le(cur + 8u64, yastreb.format.elf.NT_ARM_PAC_MASK)
+    put_ascii_bytes(mut core, cur + 12u64, "LINUX")
+    let pac_desc = cur + 20u64
+    core.put_u64_le(pac_desc, 0xff7f_0000_0000_0000u64)
+    core.put_u64_le(pac_desc + 8u64, 0xff7f_8000_0000_0000u64)
+    let notes_end = pac_desc + 16u64
+    // PH 0: PT_NOTE
+    core.put_u32_le(64u64, yastreb.format.elf.PT_NOTE)
+    core.put_u64_le(72u64, note_start)
+    core.put_u64_le(96u64, notes_end - note_start)
+    core.put_u64_le(104u64, notes_end - note_start)
+    // PH 1: PT_LOAD
+    let ph1: u64 = 120u64
+    core.put_u32_le(ph1, yastreb.format.elf.PT_LOAD)
+    core.put_u32_le(ph1 + 4u64, yastreb.format.elf.PF_R | yastreb.format.elf.PF_X)
+    core.put_u64_le(ph1 + 16u64, 0x0000_aaaa_0000_0000u64)
+    core.put_u64_le(ph1 + 40u64, 0x4000u64)
+    std.bytes.Bytes.into_vec(move core)
+}
+
+test "verifier Part 2 P1/P2 regressions: Fat Mach-O offsets, standalone load arch/alignment/disasm, kallsyms verify, auto-detected ET_CORE" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("yastreb-cli-reg2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // --- A. P1 #1 & P1 #2: Standalone Universal/Fat ARM64e Mach-O load (no `connect`!) ---
+        let fat_sess = std.path.join(dir.path(), "fat_macho.json")
+        let fat_path = std.path.join(dir.path(), "FatApp.macho")
+        std.sys.Fs.write(fat_path, build_fat_macho_arm64e_at_0x8000())?
+        let l_fat = yastreb.cli.execute(["--session", fat_sess.clone(), "load", fat_path, "--name", "FatApp"])
+        assert l_fat.exit_code == 0u8
+        let lf_resp: yastreb.cli.LoadResponse = yastreb.decode_json(l_fat.stdout)?
+        assert lf_resp.ok && lf_resp.format == "macho"
+
+        // Standalone load adopts arm64e_ios: PAC stripping works immediately!
+        let norm_pac = yastreb.cli.execute(["--session", fat_sess.clone(), "calc", "0x804200018a2144b0", "--mode", "normalize"])
+        assert norm_pac.exit_code == 0u8
+        let np_resp: yastreb.cli.CalcCommandResponse = yastreb.decode_json(norm_pac.stdout)?
+        assert np_resp.ok && np_resp.value_u64 == 0x18a2144b0u64 && np_resp.hex_value == "0x000000018a2144b0" && np_resp.pointer_flags.has(.Arm64ePacStripped)
+
+        // Format-aware Mach-O ARM64e rebase alignment rejects 0x1000 and accepts 0x4000!
+        let rb_bad = yastreb.cli.execute(["--session", fat_sess.clone(), "rebase", "--module", "FatApp", "--slide", "0x1000"])
+        assert rb_bad.exit_code == 4u8
+        let rbb_err: yastreb.ErrorResponse = yastreb.decode_json(rb_bad.stdout)?
+        assert rbb_err.error.code == .AlignmentError
+
+        let rb_ok = yastreb.cli.execute(["--session", fat_sess.clone(), "rebase", "--module", "FatApp", "--slide", "0x4000"])
+        assert rb_ok.exit_code == 0u8
+
+        // Fat slice container file_offset: runtime_va 0x100006000 (static 0x100002000) -> container file offset 0xa000!
+        let c_file = yastreb.cli.execute(["--session", fat_sess.clone(), "convert", "0x100006000", "--from", "runtime_va", "--to", "file", "--module", "FatApp"])
+        assert c_file.exit_code == 0u8
+        let cf_resp: yastreb.cli.ConvertResponse = yastreb.decode_json(c_file.stdout)?
+        assert cf_resp.ok && cf_resp.output_value == "0xa000"
+
+        // Reverse convert from container file offset 0xa000 -> static_va 0x100002000!
+        let c_sva = yastreb.cli.execute(["--session", fat_sess.clone(), "convert", "0xa000", "--from", "file", "--to", "static_va", "--module", "FatApp"])
+        assert c_sva.exit_code == 0u8
+        let cs_resp: yastreb.cli.ConvertResponse = yastreb.decode_json(c_sva.stdout)?
+        assert cs_resp.ok && cs_resp.output_value == "0x100002000"
+
+        // Verify reads real ARM64e bytes at container offset 0xa000 and decodes `cmp x1, #0` with 16KB slide check!
+        let v_fat = yastreb.cli.execute(["--session", fat_sess.clone(), "verify", "0x100006000"])
+        assert v_fat.exit_code == 0u8
+        let vf_rep: yastreb.VerifyReport = yastreb.decode_json(v_fat.stdout)?
+        assert vf_rep.ok
+            && vf_rep.context.live_bytes == .Some("3f0000f16d010054c0035fd61f2003d5")
+            && vf_rep.context.insn == .Some("cmp x1, #0")
+        let saw_16k = false
+        for chk in vf_rep.checks {
+            if chk.name == "page_16k_aligned" && chk.passed { saw_16k = true }
+        }
+        assert saw_16k
+
+        // --- B. P1 #1: Standalone PE32+ load enforces 64KB (0x10000) rebase alignment ---
+        let pe_sess = std.path.join(dir.path(), "pe.json")
+        let pe_path = std.path.join(dir.path(), "demo.dll")
+        std.sys.Fs.write(pe_path, build_min_pe64())?
+        let l_pe = yastreb.cli.execute(["--session", pe_sess.clone(), "load", pe_path, "--name", "demo.dll"])
+        assert l_pe.exit_code == 0u8
+        let pe_bad = yastreb.cli.execute(["--session", pe_sess.clone(), "rebase", "--module", "demo.dll", "--slide", "0x4000"])
+        assert pe_bad.exit_code == 4u8
+        let peb_err: yastreb.ErrorResponse = yastreb.decode_json(pe_bad.stdout)?
+        assert peb_err.error.code == .AlignmentError
+        let pe_ok = yastreb.cli.execute(["--session", pe_sess.clone(), "rebase", "--module", "demo.dll", "--slide", "0x10000"])
+        assert pe_ok.exit_code == 0u8
+
+        // --- C. P1 #3: Standalone `kallsyms` load maps symbol range so `verify` succeeds in both runtime_va & static_va ---
+        let ks_sess = std.path.join(dir.path(), "ksym.json")
+        let ks_path = std.path.join(dir.path(), "sample.kallsyms")
+        std.sys.write_text(ks_path, "ffffffff81001230 T commit_creds\nffffffff81002400 T prepare_kernel_cred\n")?
+        let l_ks = yastreb.cli.execute(["--session", ks_sess.clone(), "load", ks_path])
+        assert l_ks.exit_code == 0u8
+
+        let v_ks_rt = yastreb.cli.execute(["--session", ks_sess.clone(), "verify", "0xffffffff81001230"])
+        assert v_ks_rt.exit_code == 0u8
+        let vk_rt: yastreb.VerifyReport = yastreb.decode_json(v_ks_rt.stdout)?
+        assert vk_rt.ok && vk_rt.context.symbol == .Some("commit_creds")
+
+        let v_ks_st = yastreb.cli.execute(["--session", ks_sess.clone(), "verify", "0xffffffff81001230", "--space", "static_va"])
+        assert v_ks_st.exit_code == 0u8
+        let vk_st: yastreb.VerifyReport = yastreb.decode_json(v_ks_st.stdout)?
+        assert vk_st.ok && vk_st.context.symbol == .Some("commit_creds")
+
+        // --- D. P2 #1: Auto-detected ELF ET_CORE (no `--format elf-core`) registers $pc, $sp, $fp, $lr & PAC masks ---
+        let core_sess = std.path.join(dir.path(), "core.json")
+        let core_path = std.path.join(dir.path(), "arm64.core")
+        std.sys.Fs.write(core_path, build_min_aarch64_elf_core())?
+        let l_core = yastreb.cli.execute(["--session", core_sess.clone(), "load", core_path])
+        assert l_core.exit_code == 0u8
+        let lc_resp: yastreb.cli.LoadResponse = yastreb.decode_json(l_core.stdout)?
+        assert lc_resp.ok && lc_resp.format == "elf-core" && lc_resp.ingested_handles.len() == 4u64
+
+        let sh_fp = yastreb.cli.execute(["--session", core_sess.clone(), "anchor", "show", r"$fp"])
+        assert sh_fp.exit_code == 0u8
+        let fp_resp: yastreb.cli.AnchorActionResponse = yastreb.decode_json(sh_fp.stdout)?
+        let fp_anc = match fp_resp.anchor {
+            .Some(a) => a,
+            .None => fail yastreb.YastrebError.not_found(r"expected $fp anchor"),
+        }
+        assert fp_resp.ok && fp_anc.canonical_value == 0x0000_ffff_e000_1200u64
+
+        let sh_lr = yastreb.cli.execute(["--session", core_sess.clone(), "anchor", "show", r"$lr"])
+        assert sh_lr.exit_code == 0u8
+        let lr_resp: yastreb.cli.AnchorActionResponse = yastreb.decode_json(sh_lr.stdout)?
+        let lr_anc = match lr_resp.anchor {
+            .Some(a) => a,
+            .None => fail yastreb.YastrebError.not_found(r"expected $lr anchor"),
+        }
+        assert lr_resp.ok && lr_anc.canonical_value == 0x0000_2aaa_0000_2040u64 && lr_anc.pointer_flags.has(.Arm64ePacStripped)
+
+        // Core's NT_ARM_PAC_MASK (`insn_mask = 0xff7f_8000_0000_0000`) is applied!
+        let core_norm = yastreb.cli.execute(["--session", core_sess.clone(), "calc", "0x42310000aaaa2010", "--mode", "normalize"])
+        assert core_norm.exit_code == 0u8
+        let cn_resp: yastreb.cli.CalcCommandResponse = yastreb.decode_json(core_norm.stdout)?
+        assert cn_resp.ok && cn_resp.value_u64 == 0xaaaa2010u64 && cn_resp.hex_value == "0x00000000aaaa2010" && cn_resp.pointer_flags.has(.Arm64ePacStripped)
+    }
+}

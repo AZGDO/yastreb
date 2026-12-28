@@ -304,7 +304,7 @@ pub fn extract_macho_uuid_from_memory(header_bytes: [u8]) -> Option<str> {
     .None
 }
 
-priv fn parse_macho64_slice(bytes: [u8], name: str, path: str) -> MachoInfo fails { yastreb.YastrebError } {
+priv fn parse_macho64_slice(bytes: [u8], name: str, path: str, slice_file_offset: u64) -> MachoInfo fails { yastreb.YastrebError } {
     let hdr = parse_macho64_header(bytes, path)?
     let cmds_end = match checked_end(32u64, hdr.sizeofcmds.to_u64(), bytes.len()) {
         .Some(e) => e,
@@ -345,11 +345,17 @@ priv fn parse_macho64_slice(bytes: [u8], name: str, path: str) -> MachoInfo fail
             let nsects = (rd_u32(bytes, pos + 64u64, hdr.endian) ?? 0u32).to_u64()
             let perms = vmprot_to_perms(initprot)
 
+            let abs_fileoff = if filesize > 0u64 {
+                fileoff.saturating_add(slice_file_offset)
+            } else {
+                fileoff
+            }
+
             segments.push(yastreb.SegmentInfo {
                 name: segname.clone(),
                 static_va: vmaddr,
                 mem_size: vmsize,
-                file_offset: fileoff,
+                file_offset: abs_fileoff,
                 file_size: filesize,
                 perms: perms.clone(),
             })
@@ -365,12 +371,20 @@ priv fn parse_macho64_slice(bytes: [u8], name: str, path: str) -> MachoInfo fail
                 let s_addr = rd_u64(bytes, soff + 32u64, hdr.endian) ?? 0u64
                 let s_size = rd_u64(bytes, soff + 40u64, hdr.endian) ?? 0u64
                 let s_offset = (rd_u32(bytes, soff + 48u64, hdr.endian) ?? 0u32).to_u64()
+                let s_flags = rd_u32(bytes, soff + 64u64, hdr.endian) ?? 0u32
+                let sec_type = s_flags & 0xffu32
+                let is_zerofill = sec_type == 0x1u32 || sec_type == 0xcu32 || sec_type == 0x12u32
+                let abs_sec_offset = if !is_zerofill && (s_offset > 0u64 || (filesize > 0u64 && s_size > 0u64)) {
+                    s_offset.saturating_add(slice_file_offset)
+                } else {
+                    s_offset
+                }
                 sections.push(yastreb.SectionInfo {
                     name: sectname,
                     segment: if sec_segname.is_empty() { segname.clone() } else { sec_segname },
                     static_va: s_addr,
                     size: s_size,
-                    file_offset: s_offset,
+                    file_offset: abs_sec_offset,
                     perms: perms.clone(),
                 })
             }
@@ -524,9 +538,9 @@ pub fn parse_macho_detailed(
             .Some(e) => e,
             .None => fail yastreb.YastrebError.parse("Fat Mach-O slice at offset ${chosen.offset} exceeds buffer size in $path"),
         }
-        return parse_macho64_slice(bytes[chosen.offset..slice_end], name, path)?
+        return parse_macho64_slice(bytes[chosen.offset..slice_end], name, path, chosen.offset)?
     }
-    parse_macho64_slice(bytes, name, path)?
+    parse_macho64_slice(bytes, name, path, 0u64)?
 }
 
 /// Parses a Mach-O (or Fat/Universal) binary buffer selecting `preferred_arch` when Fat.

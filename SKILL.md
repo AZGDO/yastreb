@@ -107,8 +107,8 @@ yastreb sync [--snapshot-save <name> [--note <text>] | --snapshot-load <name> | 
 Loads static binary metadata (`ELF32`/`ELF64`, `Mach-O 64`/Fat, `PE32`/`PE32+`), offline dumps (`.ips`, `/proc/<pid>/maps`, `vmmap`, `kallsyms`/`nm`, JSON module manifests), or raw UART/crash/telemetry logs (`--format log --run <N>`, auto-detected for `.log`/`.uart`/`.txt`), extracting segments, sections, symbols, build UUID / GNU build-ID / PDB GUID, or blackbox observations.
 
 ```sh
-yastreb load <path> [--format <auto|elf|macho|pe|ips|maps|vmmap|kallsyms|symbols|log|json>] \
-  [--name <mod>] [--slide <hex>] [--base <hex>] [--run <N>]
+yastreb load <path> [--format <auto|elf|elf-core|macho|pe|ips|maps|vmmap|kallsyms|symbols|log|json>] \
+  [--name <mod>] [--arch <arch>] [--slide <hex>] [--base <hex>] [--run <N>]
 ```
 
 ### 4. `anchor` — Create, Observe, Inspect & Manage `@handle` Anchors
@@ -142,7 +142,7 @@ yastreb rebase <@handle> [--slide <signed-hex>] [--page-size <N>] [--force-align
 Converts an address or `@handle` from one space to another (`file <-> rva <-> static_va <-> runtime_va`, `gva -> gpa -> hva`). `--from` is optional for `@handle` and required for raw hex literals. Automatically strips ARM64e PAC/TBI upper bits before lookup, uses QMP `gva2gpa` / `gpa2hva` on QEMU, and peeks live/static bytes for instruction preview.
 
 ```sh
-yastreb convert <@handle|hex> [--from <space>] --to <space> [--module <name>] [--live] [--len <N>]
+yastreb convert <@handle|hex> [--from <space>] --to <space> [--module <name>] [--live] [--len <N>] [--hypothesis]
 ```
 
 ### 7. `calc` — Dimensionally Safe Pointer Arithmetic & Normalization
