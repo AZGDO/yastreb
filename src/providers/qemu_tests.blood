@@ -257,6 +257,17 @@ test "QemuProvider dual-channel loopback: gva2gpa, gpa2hva, info mtree RAM/MMIO/
             let bad_gva_cls = q.classify_address(.Gva, 0x0000_0000_dead_0000u64)?
             assert !bad_gva_cls.mapped && bad_gva_cls.class == .Unmapped
 
+            // `.RuntimeVa` acts as an alias for `.Gva` in `classify_address` and `translate`
+            // so guest virtual register anchors (`$pc`/`$sp`) verify seamlessly on QEMU!
+            let rt_pc_cls = q.classify_address(.RuntimeVa, 0xffff_8000_0801_0000u64)?
+            assert rt_pc_cls.mapped && rt_pc_cls.class == .Kernel
+            let rt_mmio_cls = q.classify_address(.RuntimeVa, 0xffff_8000_0900_0000u64)?
+            assert rt_mmio_cls.mapped && rt_mmio_cls.class == .Mmio && rt_mmio_cls.module == .Some("pl011")
+            let rt_unmapped = q.classify_address(.RuntimeVa, 0x0000_0000_dead_0000u64)?
+            assert !rt_unmapped.mapped && rt_unmapped.class == .Unmapped
+            let rt_to_gpa = q.translate(.RuntimeVa, .Gpa, 0xffff_8000_0801_0000u64)?
+            assert rt_to_gpa.mapped && rt_to_gpa.output_value == 0x4020_1000u64
+
             // 3. Hardware ground-truth translations: GVA -> GPA, GPA -> HVA, chained GVA -> HVA
             let gva_to_gpa = q.translate(.Gva, .Gpa, 0xffff_8000_0801_0000u64)?
             assert gva_to_gpa.mapped && gva_to_gpa.output_value == 0x4020_1000u64

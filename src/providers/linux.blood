@@ -914,6 +914,14 @@ pub fn LinuxProvider.from_config(config: yastreb.ProviderConfig) -> LinuxProvide
         },
         _ => yastreb.ArchMeta.x86_64_linux(),
     }
+    if config.page_size_override is .Some(pg) {
+        if pg >= 4096u64 { arch.page_size = pg }
+    }
+    if config.pac_mask_override is .Some(pm) {
+        arch.has_pac = true
+        arch.pac_data_mask = .Some(pm)
+        arch.pac_insn_mask = .Some(pm)
+    }
     LinuxProvider { config: config.clone(), arch }
 }
 
@@ -959,6 +967,8 @@ priv fn LinuxProvider.probe_rsp_metadata(
                 let cm = (try conn.read_register_u64(cr)).ok() ?? 0u64
                 if dm != 0u64 || cm != 0u64 {
                     p.arch.has_pac = true
+                    if dm != 0u64 { p.arch.pac_data_mask = .Some(dm) }
+                    if cm != 0u64 { p.arch.pac_insn_mask = .Some(cm) }
                     p.pac_masks = .Some(ArmPacMasks { data_mask: dm, insn_mask: cm })
                 }
             }
@@ -966,7 +976,18 @@ priv fn LinuxProvider.probe_rsp_metadata(
                 let dm = (try conn.read_register_u64(dr)).ok() ?? 0u64
                 if dm != 0u64 {
                     p.arch.has_pac = true
+                    p.arch.pac_data_mask = .Some(dm)
+                    p.arch.pac_insn_mask = .Some(dm)
                     p.pac_masks = .Some(ArmPacMasks { data_mask: dm, insn_mask: dm })
+                }
+            }
+            (.None, .Some(cr)) => {
+                let cm = (try conn.read_register_u64(cr)).ok() ?? 0u64
+                if cm != 0u64 {
+                    p.arch.has_pac = true
+                    p.arch.pac_data_mask = .Some(cm)
+                    p.arch.pac_insn_mask = .Some(cm)
+                    p.pac_masks = .Some(ArmPacMasks { data_mask: cm, insn_mask: cm })
                 }
             }
             _ => {}
@@ -1165,6 +1186,100 @@ pub fn LinuxProvider.get_memory_map(mut p: LinuxProvider) -> Vec<yastreb.MemoryR
     fail yastreb.YastrebError.provider("LinuxProvider has neither GDB RSP endpoint nor /proc maps source for ${p.config.target}")
 }
 
+/// Collects target arch/PAC/auxv metadata, memory regions, and live ELF modules over a SINGLE
+/// already-open GDB RSP connection so single-shot `gdbserver` instances (without `--multi`) work.
+priv fn LinuxProvider.collect_rsp_regions_and_modules(
+    mut p: LinuxProvider,
+    mut conn: yastreb.transport.rsp.RspConn,
+) -> (Vec<yastreb.MemoryRegion>, Vec<yastreb.ModuleInfo>)
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    p.probe_rsp_metadata(mut conn)
+
+    let (regions, entries): (Vec<yastreb.MemoryRegion>, Vec<ProcMapEntry>) = match p.fetch_rsp_maps_entries(mut conn) {
+        .Some(ents) => (entries_to_memory_regions(ents), move ents),
+        .None => {
+            let xml_res = try conn.xfer_read_text("memory-map", "")
+            match xml_res {
+                .Ok(xml) => (parse_gdb_memory_map_xml(xml), []),
+                .Err(err) => fail err,
+            }
+        }
+    }
+    p.cached_regions = regions.clone()
+
+    let modules = group_modules_from_entries(entries, p.arch.arch)
+
+    if (try conn.xfer_read_text("libraries-svr4", "")) is .Ok(svr4_xml) {
+        let libs = parse_svr4_libraries_xml(svr4_xml)
+        merge_svr4_libraries(mut modules, libs, p.arch.arch)
+    }
+
+    // Ensure [vdso] from AT_SYSINFO_EHDR is represented if not already in maps.
+    if p.auxv is .Some(aux) {
+        if aux.at_sysinfo_ehdr is .Some(vdso_addr) {
+            if vdso_addr != 0u64 {
+                let has_vdso = for m in modules {
+                    if m.name == "[vdso]" || m.runtime_base == .Some(vdso_addr) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !has_vdso {
+                    modules.push(yastreb.ModuleInfo {
+                        name: "[vdso]",
+                        path: "[vdso]",
+                        build_uuid: "",
+                        format: "elf",
+                        arch: p.arch.arch,
+                        static_base: 0u64,
+                        runtime_base: .Some(vdso_addr),
+                        size: p.arch.page_size,
+                        slide: compute_signed_slide(vdso_addr, 0u64),
+                        confidence: .VerifiedLive,
+                    })
+                }
+            }
+        }
+    }
+
+    // Read live remote ELF headers & `.note.gnu.build-id` from each module's mapped base.
+    for m in mut modules {
+        if m.runtime_base is .Some(rb) {
+            if read_remote_elf_meta_via_rsp(mut conn, rb) is .Some(meta) {
+                apply_elf_meta_to_module(mut m, meta)
+            }
+        }
+    }
+    p.cached_modules = modules.clone()
+    (move regions, move modules)
+}
+
+priv fn LinuxProvider.build_identity(p: LinuxProvider, modules: Vec<yastreb.ModuleInfo>) -> yastreb.TargetIdentity {
+    let main_uuid: Option<str> = .None
+    let proc_name: Option<str> = .None
+    for m in modules {
+        if !m.name.starts_with("[") {
+            proc_name = .Some(m.name.clone())
+            if !m.build_uuid.is_empty() {
+                main_uuid = .Some(m.build_uuid.clone())
+            }
+            break
+        }
+    }
+    yastreb.TargetIdentity {
+        target: p.config.target.clone(),
+        provider_kind: "linux",
+        os: "linux",
+        arch: p.arch.arch,
+        pid: p.config.pid,
+        process_name: proc_name,
+        main_build_uuid: main_uuid,
+    }
+}
+
 pub fn LinuxProvider.get_modules(mut p: LinuxProvider) -> Vec<yastreb.ModuleInfo>
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
@@ -1172,57 +1287,7 @@ pub fn LinuxProvider.get_modules(mut p: LinuxProvider) -> Vec<yastreb.ModuleInfo
     if p.rsp_endpoint() is .Some(ep) {
         let conn = yastreb.transport.rsp.RspConn.connect(ep)?
         defer conn.close()
-
-        p.probe_rsp_metadata(mut conn)
-        let entries = p.fetch_rsp_maps_entries(mut conn) ?? []
-        if !entries.is_empty() {
-            p.cached_regions = entries_to_memory_regions(entries)
-        }
-        let modules = group_modules_from_entries(entries, p.arch.arch)
-
-        if (try conn.xfer_read_text("libraries-svr4", "")) is .Ok(svr4_xml) {
-            let libs = parse_svr4_libraries_xml(svr4_xml)
-            merge_svr4_libraries(mut modules, libs, p.arch.arch)
-        }
-
-        // Ensure [vdso] from AT_SYSINFO_EHDR is represented if not already in maps.
-        if p.auxv is .Some(aux) {
-            if aux.at_sysinfo_ehdr is .Some(vdso_addr) {
-                if vdso_addr != 0u64 {
-                    let has_vdso = for m in modules {
-                        if m.name == "[vdso]" || m.runtime_base == .Some(vdso_addr) {
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-                    if !has_vdso {
-                        modules.push(yastreb.ModuleInfo {
-                            name: "[vdso]",
-                            path: "[vdso]",
-                            build_uuid: "",
-                            format: "elf",
-                            arch: p.arch.arch,
-                            static_base: 0u64,
-                            runtime_base: .Some(vdso_addr),
-                            size: p.arch.page_size,
-                            slide: compute_signed_slide(vdso_addr, 0u64),
-                            confidence: .VerifiedLive,
-                        })
-                    }
-                }
-            }
-        }
-
-        // Read live remote ELF headers & `.note.gnu.build-id` from each module's mapped base.
-        for m in mut modules {
-            if m.runtime_base is .Some(rb) {
-                if read_remote_elf_meta_via_rsp(mut conn, rb) is .Some(meta) {
-                    apply_elf_meta_to_module(mut m, meta)
-                }
-            }
-        }
-        p.cached_modules = modules.clone()
+        let (_, modules) = p.collect_rsp_regions_and_modules(mut conn)?
         return move modules
     }
 
@@ -1447,37 +1512,24 @@ pub fn LinuxProvider.get_target_identity(mut p: LinuxProvider) -> yastreb.Target
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    let main_uuid: Option<str> = .None
-    let proc_name: Option<str> = .None
     let modules = if p.cached_modules.is_empty() {
         (try p.get_modules()).ok() ?? []
     } else {
         p.cached_modules.clone()
     }
-    for m in modules {
-        if !m.name.starts_with("[") {
-            proc_name = .Some(m.name.clone())
-            if !m.build_uuid.is_empty() {
-                main_uuid = .Some(m.build_uuid.clone())
-            }
-            break
-        }
-    }
-    yastreb.TargetIdentity {
-        target: p.config.target.clone(),
-        provider_kind: "linux",
-        os: "linux",
-        arch: p.arch.arch,
-        pid: p.config.pid,
-        process_name: proc_name,
-        main_build_uuid: main_uuid,
-    }
+    p.build_identity(modules)
 }
 
 pub fn LinuxProvider.classify_address(mut p: LinuxProvider, space: yastreb.AddressSpace, addr: u64) -> yastreb.AddressClassification
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
+    if p.rsp_endpoint() is .Some(ep) {
+        let conn = yastreb.transport.rsp.RspConn.connect(ep)?
+        defer conn.close()
+        let (regions, modules) = p.collect_rsp_regions_and_modules(mut conn)?
+        return yastreb.classify_address_from_data(space, addr, regions, modules)
+    }
     let regions = p.get_memory_map()?
     let modules = (try p.get_modules()).ok() ?? []
     yastreb.classify_address_from_data(space, addr, regions, modules)
@@ -1487,10 +1539,33 @@ pub fn LinuxProvider.capture_snapshot(mut p: LinuxProvider, epoch: u64) -> yastr
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
+    // Reuse a SINGLE GDB RSP connection so single-shot `gdbserver` (without `--multi`) works cleanly.
+    if p.rsp_endpoint() is .Some(ep) {
+        let conn = yastreb.transport.rsp.RspConn.connect(ep)?
+        defer conn.close()
+        let (regions, modules) = p.collect_rsp_regions_and_modules(mut conn)?
+        let regs: Option<yastreb.RegisterSet> = match try conn.read_registers_raw() {
+            .Ok(raw) => (try yastreb.transport.rsp.parse_registers_for_arch(p.arch.arch, raw)).ok(),
+            .Err(_) => .None,
+        }
+        let identity = p.build_identity(modules)
+        let arch = p.arch.clone()
+        return yastreb.SnapshotRecord {
+            epoch,
+            target: identity.target.clone(),
+            provider_kind: "linux",
+            arch,
+            identity,
+            regions,
+            modules,
+            registers: regs,
+        }
+    }
+
     let arch = p.get_arch_meta()?
     let regions = p.get_memory_map()?
     let modules = p.get_modules()?
-    let identity = p.get_target_identity()?
+    let identity = p.build_identity(modules)
     let regs: Option<yastreb.RegisterSet> = (try p.get_registers()).ok()
     yastreb.SnapshotRecord {
         epoch,

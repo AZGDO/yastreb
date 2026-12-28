@@ -38,6 +38,14 @@ pub fn QemuProvider.from_config(config: yastreb.ProviderConfig) -> QemuProvider
         },
         _ => yastreb.ArchMeta.aarch64_qemu(),
     }
+    if config.page_size_override is .Some(pg) {
+        if pg >= 4096u64 { arch.page_size = pg }
+    }
+    if config.pac_mask_override is .Some(pm) {
+        arch.has_pac = true
+        arch.pac_data_mask = .Some(pm)
+        arch.pac_insn_mask = .Some(pm)
+    }
     QemuProvider { config: config.clone(), arch }
 }
 
@@ -430,7 +438,7 @@ priv fn QemuProvider.translate_static_gva(
 
     // Direct KASLR slide fallback when slide is explicitly set without full vmlinux segments.
     if p.kaslr_slide is .Some(sl) {
-        if from_space == .StaticVa && to_space == .Gva {
+        if from_space == .StaticVa && (to_space == .Gva || to_space == .RuntimeVa) {
             let out = match apply_signed_slide(addr, sl) {
                 .Some(v) => v,
                 .None => fail yastreb.YastrebError.overflow("KASLR slide addition overflow"),
@@ -439,7 +447,7 @@ priv fn QemuProvider.translate_static_gva(
                 input_value: addr,
                 from_space: .StaticVa,
                 output_value: out,
-                to_space: .Gva,
+                to_space,
                 mapped: true,
                 perms: "r-x",
                 page_size: p.arch.page_size,
@@ -449,7 +457,7 @@ priv fn QemuProvider.translate_static_gva(
                 provenance: .Some("qemu:kaslr_slide"),
             }
         }
-        if from_space == .Gva && to_space == .StaticVa {
+        if (from_space == .Gva || from_space == .RuntimeVa) && to_space == .StaticVa {
             let neg_sl = if sl == std.i64.MIN {
                 fail yastreb.YastrebError.overflow("KASLR slide negation overflow")
             } else {
@@ -461,7 +469,7 @@ priv fn QemuProvider.translate_static_gva(
             }
             return yastreb.TranslationResult {
                 input_value: addr,
-                from_space: .Gva,
+                from_space,
                 output_value: out,
                 to_space: .StaticVa,
                 mapped: true,
@@ -735,11 +743,13 @@ pub fn QemuProvider.classify_address(mut p: QemuProvider, space: yastreb.Address
     }
     let modules = p.collect_modules()
 
-    if space == .Gpa {
+    let eff_space = if space == .RuntimeVa { yastreb.AddressSpace.Gva } else { space }
+
+    if eff_space == .Gpa {
         return classify_gpa_from_mtree(addr, regions)
     }
 
-    if space == .Gva {
+    if eff_space == .Gva {
         // Check live guest page table translation when QMP is configured so MMIO-mapped GVAs
         // (e.g. ioremap of `pl011` / `virtio-mmio`) are accurately classified as `.Mmio`!
         if p.qmp_endpoint() is .Some(qep) {
@@ -752,7 +762,7 @@ pub fn QemuProvider.classify_address(mut p: QemuProvider, space: yastreb.Address
                     if gpa_cls.class == .Mmio {
                         return yastreb.AddressClassification {
                             address: addr,
-                            space: .Gva,
+                            space,
                             class: .Mmio,
                             mapped: true,
                             perms: gpa_cls.perms,
@@ -764,6 +774,7 @@ pub fn QemuProvider.classify_address(mut p: QemuProvider, space: yastreb.Address
                     // Also check kernel GVA module regions for symbol/segment enrichment.
                     let kcls = yastreb.classify_address_from_data(.Gva, addr, regions, modules)
                     if kcls.mapped {
+                        kcls.space = space
                         return move kcls
                     }
                     let fallback_cls: yastreb.AddressClass = if addr >= p.arch.kernel_va_base {
@@ -773,7 +784,7 @@ pub fn QemuProvider.classify_address(mut p: QemuProvider, space: yastreb.Address
                     }
                     return yastreb.AddressClassification {
                         address: addr,
-                        space: .Gva,
+                        space,
                         class: fallback_cls,
                         mapped: true,
                         perms: if gpa_cls.perms.is_empty() { "rw-" } else { gpa_cls.perms },
@@ -786,7 +797,7 @@ pub fn QemuProvider.classify_address(mut p: QemuProvider, space: yastreb.Address
                     if err.code == .UnmappedAddressError {
                         return yastreb.AddressClassification {
                             address: addr,
-                            space: .Gva,
+                            space,
                             class: .Unmapped,
                             mapped: false,
                             perms: "",
@@ -796,6 +807,12 @@ pub fn QemuProvider.classify_address(mut p: QemuProvider, space: yastreb.Address
                     fail err
                 }
             }
+        }
+        // GDB-only fallback: classify `.RuntimeVa` against `.Gva` kernel regions as well.
+        let gva_cls = yastreb.classify_address_from_data(.Gva, addr, regions, modules)
+        if gva_cls.mapped {
+            gva_cls.space = space
+            return move gva_cls
         }
     }
 
