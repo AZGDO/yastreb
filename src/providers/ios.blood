@@ -97,19 +97,39 @@ pub fn validate_ios_slide(slide: i64) fails { yastreb.YastrebError } {
 }
 
 /// Bit-55 sign-extension-aware ARM64e PAC/TBI pointer normalizer.
+/// Honors non-zero `arch.pac_data_mask` / `arch.pac_insn_mask` when configured, falling back
+/// to the default `arch.va_bits` (48-bit) ARM64e mask otherwise.
 ///
 /// Examples:
 /// - `0x804200018a2144b0 -> 0x000000018a2144b0` (user pointer: bit 55 == 0, flags `arm64e_pac_stripped`)
 /// - `0x9c21000180042100 -> 0x0000000180042100` (user pointer: bit 55 == 0, flags `arm64e_pac_stripped`)
 /// - `0xa4c3fff007004000 -> 0xfffffff007004000` (kernel pointer: bit 55 == 1, sign-extended)
 pub fn normalize_arm64e_pointer(raw: u64, arch: yastreb.ArchMeta) -> Arm64eNormResult {
-    if !arch.has_pac && !arch.has_tbi {
+    let nz_data: Option<u64> = match arch.pac_data_mask {
+        .Some(m) => if m != 0u64 { .Some(m) } else { .None },
+        .None => .None,
+    }
+    let nz_insn: Option<u64> = match arch.pac_insn_mask {
+        .Some(m) => if m != 0u64 { .Some(m) } else { .None },
+        .None => .None,
+    }
+    let explicit_pac_mask: Option<u64> = match nz_data {
+        .Some(dm) => match nz_insn {
+            .Some(im) => .Some(dm | im),
+            .None => .Some(dm),
+        },
+        .None => nz_insn,
+    }
+
+    let has_pac = arch.has_pac || (explicit_pac_mask is .Some(_))
+    if !has_pac && !arch.has_tbi {
         return Arm64eNormResult {
             raw_value: raw,
             canonical_value: raw,
             flags: yastreb.PointerFlags.none(),
         }
     }
+
     let clamped_va_bits: u64 = if arch.va_bits < 32u8 {
         32u64
     } else if arch.va_bits > 55u8 {
@@ -118,20 +138,36 @@ pub fn normalize_arm64e_pointer(raw: u64, arch: yastreb.ArchMeta) -> Arm64eNormR
         arch.va_bits.to_u64()
     }
     let va_mask: u64 = (1u64 << clamped_va_bits) - 1u64
-    let upper_mask: u64 = ~va_mask
+    let default_upper: u64 = ~va_mask
     let tbi_mask: u64 = 0xff00_0000_0000_0000u64
     let bit55_mask: u64 = 1u64 << 55u64
-    let pac_mask: u64 = upper_mask & (~tbi_mask) & (~bit55_mask)
+
+    let strip_mask: u64 = match explicit_pac_mask {
+        .Some(cm) => {
+            let eff_pac = cm & (~bit55_mask)
+            let eff_tbi = if arch.has_tbi { tbi_mask } else { 0u64 }
+            eff_pac | eff_tbi
+        }
+        .None => {
+            if has_pac {
+                default_upper & (~bit55_mask)
+            } else {
+                tbi_mask
+            }
+        }
+    }
+    let pac_only_mask: u64 = match explicit_pac_mask {
+        .Some(cm) => cm & (~tbi_mask) & (~bit55_mask),
+        .None => default_upper & (~tbi_mask) & (~bit55_mask),
+    }
 
     let is_kernel = (raw & bit55_mask) != 0u64
-    let expected_upper = if is_kernel { upper_mask } else { 0u64 }
-
-    let strip_mask: u64 = if arch.has_pac {
-        upper_mask
+    let canonical: u64 = if is_kernel {
+        raw | strip_mask
     } else {
-        tbi_mask
+        raw & (~strip_mask)
     }
-    let diff = (raw ^ expected_upper) & strip_mask
+    let diff = raw ^ canonical
     if diff == 0u64 {
         return Arm64eNormResult {
             raw_value: raw,
@@ -140,23 +176,17 @@ pub fn normalize_arm64e_pointer(raw: u64, arch: yastreb.ArchMeta) -> Arm64eNormR
         }
     }
 
-    let canonical: u64 = if arch.has_pac {
-        if is_kernel { raw | upper_mask } else { raw & va_mask }
-    } else {
-        if is_kernel { raw | tbi_mask } else { raw & (~tbi_mask) }
-    }
-
     let flags = yastreb.PointerFlags.none()
-    let pac_changed = arch.has_pac && ((diff & pac_mask) != 0u64)
-    let tbi_changed = (diff & tbi_mask) != 0u64
+    let pac_changed = has_pac && ((diff & pac_only_mask) != 0u64)
+    let tbi_changed = arch.has_tbi && ((diff & tbi_mask) != 0u64)
     if pac_changed {
         flags = flags.with(.Arm64ePacStripped)
     }
     if tbi_changed {
         flags = flags.with(.Aarch64TbiStripped)
     }
-    // On ARM64e, signed pointers whose low PAC nibble happens to be 0 still stripped PAC/TBI.
-    if arch.has_pac && !pac_changed && tbi_changed {
+    // On ARM64e, signed pointers whose non-TBI PAC bits happen to be 0 still stripped PAC/TBI.
+    if has_pac && !pac_changed && ((diff & strip_mask) != 0u64) {
         flags = flags.with(.Arm64ePacStripped)
     }
     if is_kernel {
@@ -425,11 +455,11 @@ priv fn rsp_expand_rle(raw: str) -> str {
     let out = std.bytes.Bytes.with_capacity(bs.len())
     let i: u64 = 0u64
     while i < bs.len() {
-        if bs[i] == '*' && i > 0u64 && (i + 1u64) < bs.len() {
+        if bs[i] == '*' && out.len() > 0u64 && (i + 1u64) < bs.len() {
             let count_byte = bs[i + 1u64]
             if count_byte >= 32u8 && count_byte <= 126u8 {
                 let repeat = (count_byte - 29u8).to_u64()
-                let prev = bs[i - 1u64]
+                let prev = out.byte(out.len() - 1u64)
                 for _ in 0u64..repeat {
                     out.push_byte(prev)
                 }
@@ -1036,7 +1066,8 @@ priv fn query_arm64_regs_via_p(
     let regs = yastreb.RegisterSet.new(arch_kind)
     for idx in 0u64..34u64 {
         let hex_idx = std.text.fmt_hex_u64(idx, 0u64)
-        let reply = rsp_exchange(fd, mut st, "p$hex_idx")?
+        let raw_reply = rsp_exchange(fd, mut st, "p$hex_idx")?
+        let reply = rsp_expand_rle(raw_reply.trim())
         if reply.is_empty() || (reply.starts_with("E") && reply.len() == 3u64) {
             continue
         }
@@ -1772,6 +1803,16 @@ pub fn IosProvider.from_config(config: yastreb.ProviderConfig) -> IosProvider
         arch.arch = ao
         arch.has_pac = ao == .Arm64e
     }
+    if config.page_size_override is .Some(ps) {
+        if ps > 0u64 { arch.page_size = ps }
+    }
+    if config.pac_mask_override is .Some(pm) {
+        if pm != 0u64 {
+            arch.pac_data_mask = .Some(pm)
+            arch.pac_insn_mask = .Some(pm)
+            arch.has_pac = true
+        }
+    }
 
     if detect_ips_path(config) is .Some(ips_path) {
         let text = try { std.sys.Fs.read_text(ips_path)? } catch {
@@ -1783,6 +1824,16 @@ pub fn IosProvider.from_config(config: yastreb.ProviderConfig) -> IosProvider
         if config.arch_override is .Some(ao) {
             final_arch.arch = ao
             final_arch.has_pac = ao == .Arm64e
+        }
+        if config.page_size_override is .Some(ps) {
+            if ps > 0u64 { final_arch.page_size = ps }
+        }
+        if config.pac_mask_override is .Some(pm) {
+            if pm != 0u64 {
+                final_arch.pac_data_mask = .Some(pm)
+                final_arch.pac_insn_mask = .Some(pm)
+                final_arch.has_pac = true
+            }
         }
         return IosProvider {
             config: config.clone(),
@@ -1868,7 +1919,8 @@ pub fn IosProvider.read_bytes(mut p: IosProvider, space: yastreb.AddressSpace, a
         let chunk = std.num.min<u64>(remaining, RSP_READ_CHUNK_BYTES)
         let addr_hex = std.text.fmt_hex_u64(cur, 0u64)
         let len_hex = std.text.fmt_hex_u64(chunk, 0u64)
-        let reply = rsp_exchange(fd, mut st, "m$addr_hex,$len_hex")?
+        let raw_reply = rsp_exchange(fd, mut st, "m$addr_hex,$len_hex")?
+        let reply = rsp_expand_rle(raw_reply.trim())
         if reply.is_empty() || (reply.starts_with("E") && reply.len() == 3u64) {
             fail yastreb.YastrebError.unmapped_address(
                 yastreb.format_hex_u64(cur),

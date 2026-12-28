@@ -191,6 +191,12 @@ priv fn serve_debugserver_session(conn: std.os.Fd, escape_json: bool)
             "3f0000f16d010054"
         } else if cmd == "m104204000,4" {
             "fd7bbfa9"
+        } else if cmd == "m104280000,10" {
+            // RLE-compressed 16-byte block: `de ad` + 12 zero bytes (24 '0's = '0' + 23 via '*4', '4'=52=29+23) + `be ef`
+            "dead0*4beef"
+        } else if cmd == "m104280020,40" {
+            // Chained RLE-compressed 64 zero bytes (128 '0's = 1 + 97('*~') + 30('*;'))
+            "0*~*;"
         } else if cmd.starts_with("m") {
             "E08"
         } else {
@@ -623,4 +629,106 @@ test "offline .ips body-only JSON and header slice_uuid mismatch detection" {
         yastreb.YastrebError { code, .. } => code == .BinaryMismatchError,
     }
     assert uuid_err
+}
+
+// ---------------------------------------------------------------------------
+// Regression Tests (#29 P1 #8 RSP RLE on `m` & #29 P2 #4 Custom PAC Masks)
+// ---------------------------------------------------------------------------
+
+test "loopback mock debugserver decodes RLE-compressed and chained-RLE zero runs on m memory reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork {
+                for _ in 0u64..2u64 {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    serve_debugserver_session(conn, false)?
+                }
+            }
+            errdefer srv.cancel()
+
+            let cfg = yastreb.parse_target_uri("ios:gdb://127.0.0.1:$port")?
+            let ios = yastreb.providers.ios.IosProvider.from_config(cfg)?
+
+            // 1. Single RLE run (`dead0*4beef` -> 0xde, 0xad, 12x 0x00, 0xbe, 0xef).
+            let rle_bytes = ios.read_bytes(.RuntimeVa, 0x0000_0001_0428_0000u64, 16u64)?
+            assert rle_bytes.len() == 16u64
+            assert rle_bytes[0] == 0xdeu8 && rle_bytes[1] == 0xadu8
+            for i in 2u64..14u64 {
+                assert rle_bytes[i] == 0x00u8
+            }
+            assert rle_bytes[14] == 0xbeu8 && rle_bytes[15] == 0xefu8
+
+            // 2. Chained RLE zero page slice (`0*~*;` -> 64 zero bytes).
+            let zeros = ios.read_bytes(.RuntimeVa, 0x0000_0001_0428_0020u64, 64u64)?
+            assert zeros.len() == 64u64
+            for i in 0u64..64u64 {
+                assert zeros[i] == 0x00u8
+            }
+
+            assert srv.join() is .Ok(_)
+        }
+    }
+}
+
+test "normalize_arm64e_pointer honors non-zero arch.pac_data_mask and pac_insn_mask with default fallback" {
+    // 1. Explicit 39-bit VA pac_data_mask strips bits 39..54 & 56..63 (bit-55 sign-extension aware).
+    let arch_39 = yastreb.ArchMeta {
+        pac_data_mask: .Some(0xffff_ff80_0000_0000u64),
+        ..yastreb.ArchMeta.arm64e_ios()
+    }
+    let u39 = yastreb.providers.ios.normalize_arm64e_pointer(0x8042_ab81_8a21_44b0u64, arch_39)
+    assert u39.canonical_value == 0x0000_0001_8a21_44b0u64
+    assert u39.flags.has(.Arm64ePacStripped)
+    assert u39.flags.has(.Aarch64TbiStripped)
+    assert !u39.flags.has(.KernelSignExtended)
+
+    let k39 = yastreb.providers.ios.normalize_arm64e_pointer(0xa4c3_1280_0700_4000u64, arch_39)
+    assert k39.canonical_value == 0xffff_ff80_0700_4000u64
+    assert k39.flags.has(.Arm64ePacStripped)
+    assert k39.flags.has(.KernelSignExtended)
+
+    // 2. Explicit narrow pac_insn_mask (with TBI disabled) strips ONLY masked PAC bits.
+    let arch_narrow = yastreb.ArchMeta {
+        has_tbi: false,
+        pac_insn_mask: .Some(0x000f_0000_0000_0000u64),
+        ..yastreb.ArchMeta.arm64e_ios()
+    }
+    let narrow_hit = yastreb.providers.ios.normalize_arm64e_pointer(0x0007_0001_0420_4000u64, arch_narrow)
+    assert narrow_hit.canonical_value == 0x0000_0001_0420_4000u64
+    assert narrow_hit.flags.has(.Arm64ePacStripped)
+    assert !narrow_hit.flags.has(.Aarch64TbiStripped)
+
+    let narrow_miss = yastreb.providers.ios.normalize_arm64e_pointer(0x0030_0001_0420_4000u64, arch_narrow)
+    assert narrow_miss.canonical_value == 0x0030_0001_0420_4000u64
+    assert narrow_miss.flags.is_empty() && narrow_miss.nudge is .None
+
+    // 3. Explicit zero masks fall back cleanly to default 48-bit ARM64e mask.
+    let arch_zero = yastreb.ArchMeta {
+        pac_data_mask: .Some(0u64),
+        pac_insn_mask: .Some(0u64),
+        ..yastreb.ArchMeta.arm64e_ios()
+    }
+    let fb = yastreb.providers.ios.normalize_arm64e_pointer(0x8042_0001_8a21_44b0u64, arch_zero)
+    assert fb.canonical_value == 0x0000_0001_8a21_44b0u64
+    assert fb.flags.has(.Arm64ePacStripped)
+
+    // 4. ProviderConfig.pac_mask_override propagates into IosProvider.arch.
+    provide { std.sys.Host } {
+        let cfg = yastreb.ProviderConfig {
+            kind: .Ios,
+            target: "ios:gdb://127.0.0.1:1234",
+            pac_mask_override: .Some(0xffff_ff80_0000_0000u64),
+        }
+        let ios = yastreb.providers.ios.IosProvider.from_config(cfg)?
+        assert ios.arch.pac_data_mask == .Some(0xffff_ff80_0000_0000u64)
+        assert ios.arch.pac_insn_mask == .Some(0xffff_ff80_0000_0000u64)
+    }
 }
