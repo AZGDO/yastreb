@@ -1,10 +1,23 @@
-/// QEMU system/user runtime provider (GDB RSP + QMP JSON monitor for GVA/GPA/HVA translation).
-/// Wave 2 owner implements full RSP memory/register queries and QMP `human-monitor-command` / `gva2gpa`.
+/// QEMU dual-channel runtime provider combining:
+/// - GDB stub (TCP / Unix GDB RSP) for CPU register snapshots (`get_registers`), guest virtual
+///   memory reads (`read_bytes(.Gva, ...)`), and guest physical memory reads (`read_bytes(.Gpa, ...)`)
+///   via `Qqemu.PhyMemMode:1` with automatic `Qqemu.PhyMemMode:0` restoration.
+/// - QMP/HMP JSON monitor (Unix / TCP) for hardware ground truth: `gva2gpa`, `gpa2hva`, chained
+///   `gva -> gpa -> hva`, `info mtree` RAM vs MMIO vs ROM classification, vCPU architecture
+///   probing, and `savevm` / `loadvm` VM snapshot epoch binding.
+/// - Optional kernel `vmlinux`, KASLR slide, and loaded kernel module tracking.
 namespace yastreb.providers.qemu
 
+/// Dual-channel QEMU runtime provider (non-linear; sockets are opened per operation and closed via `defer`).
 pub struct QemuProvider {
     pub config: yastreb.ProviderConfig,
     pub arch: yastreb.ArchMeta,
+    pub kernel_vmlinux: Option<yastreb.ModuleInfo> = .None,
+    pub kaslr_slide: Option<i64> = .None,
+    pub kernel_modules: Vec<yastreb.ModuleInfo> = [],
+    pub last_snapshot_name: Option<str> = .None,
+    pub cached_regions: Vec<yastreb.MemoryRegion> = [],
+    pub machine_info: Option<str> = .None,
 }
 
 pub fn QemuProvider.from_config(config: yastreb.ProviderConfig) -> QemuProvider
@@ -13,48 +26,638 @@ pub fn QemuProvider.from_config(config: yastreb.ProviderConfig) -> QemuProvider
 {
     let arch = match config.arch_override {
         .Some(.X8664) => yastreb.ArchMeta.x86_64_linux(),
+        .Some(.Riscv64) => yastreb.ArchMeta {
+            arch: .Riscv64,
+            endian: .Little,
+            pointer_bits: 64u8,
+            va_bits: 48u8,
+            page_size: 4096u64,
+            insn_align: 2u64,
+            os: "qemu-guest",
+            abi: "riscv64",
+        },
         _ => yastreb.ArchMeta.aarch64_qemu(),
     }
     QemuProvider { config: config.clone(), arch }
 }
 
+// ---------------------------------------------------------------------------
+// Endpoint Resolution Helpers
+// ---------------------------------------------------------------------------
+
+priv fn QemuProvider.rsp_endpoint(p: QemuProvider) -> Option<yastreb.transport.rsp.RspEndpoint> {
+    match (p.config.host, p.config.port) {
+        (.Some(h), .Some(pt)) => return .Some(.Tcp { host: h.clone(), port: pt }),
+        _ => {}
+    }
+    // Only treat `socket_path` as GDB stub when QMP has its own explicit endpoint.
+    let has_explicit_qmp = p.config.qmp_socket is .Some(_)
+        || (p.config.qmp_host is .Some(_) && p.config.qmp_port is .Some(_))
+    if has_explicit_qmp {
+        if p.config.socket_path is .Some(sp) {
+            return .Some(.Unix { path: sp.clone() })
+        }
+    }
+    .None
+}
+
+priv fn QemuProvider.qmp_endpoint(p: QemuProvider) -> Option<yastreb.transport.qmp.QmpEndpoint> {
+    yastreb.transport.qmp.QmpEndpoint.from_config(p.config)
+}
+
+priv fn apply_signed_slide(base: u64, slide: i64) -> Option<u64> {
+    if slide >= 0i64 {
+        let add = slide.to_u64()
+        if add > std.u64.MAX - base { .None } else { .Some(base + add) }
+    } else {
+        let sub = if slide == std.i64.MIN { 9223372036854775808u64 } else { (0i64 - slide).to_u64() }
+        if sub > base { .None } else { .Some(base - sub) }
+    }
+}
+
+priv fn apply_slide_to_vmlinux(mut vm: yastreb.ModuleInfo, slide: i64) {
+    vm.slide = .Some(slide)
+    if apply_signed_slide(vm.static_base, slide) is .Some(rb) {
+        vm.runtime_base = .Some(rb)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel vmlinux, KASLR Slide, Kernel Modules & VM Snapshot Helpers
+// ---------------------------------------------------------------------------
+
+/// Registers the guest kernel `vmlinux` [[yastreb.ModuleInfo]], applying any active KASLR slide.
+pub fn QemuProvider.set_vmlinux(mut p: QemuProvider, move vmlinux: yastreb.ModuleInfo) {
+    if p.kaslr_slide is .Some(sl) {
+        apply_slide_to_vmlinux(mut vmlinux, sl)
+    } else if vmlinux.effective_slide() is .Some(sl) {
+        p.kaslr_slide = .Some(sl)
+    }
+    p.kernel_vmlinux = .Some(move vmlinux)
+}
+
+/// Loads ELF metadata (`PT_LOAD` segments, `static_base`, `.note.gnu.build-id`) from a local
+/// `vmlinux` ELF file and attaches it as the guest kernel module.
+pub fn QemuProvider.load_vmlinux_file(mut p: QemuProvider, path: str) -> yastreb.ModuleInfo
+    needs { std.sys.Fs }
+    fails { yastreb.YastrebError }
+{
+    let raw = try { std.sys.Fs.read_regular_bounded(path, 524288u64)? } catch {
+        e => fail yastreb.YastrebError.from_io(e, "read vmlinux '$path'"),
+    }
+    let meta = match yastreb.providers.linux.parse_elf64_image_bytes(raw.view_of()) {
+        .Some(m) => m,
+        .None => fail yastreb.YastrebError.parse("failed to parse ELF64 header from vmlinux '$path'"),
+    }
+    let max_end: u64 = meta.static_base
+    for seg in meta.segments {
+        let seg_end = seg.static_va.wrapping_add(seg.mem_size)
+        if seg_end > max_end { max_end = seg_end }
+    }
+    let size = if max_end > meta.static_base { max_end - meta.static_base } else { 0u64 }
+    let mod_info = yastreb.ModuleInfo {
+        name: "vmlinux",
+        path: path.clone(),
+        build_uuid: meta.build_id.clone(),
+        format: "elf",
+        arch: if meta.arch != .Unknown { meta.arch } else { p.arch.arch },
+        static_base: meta.static_base,
+        size,
+        segments: meta.segments.clone(),
+        confidence: .VerifiedStatic,
+    }
+    let ret = mod_info.clone()
+    p.set_vmlinux(move mod_info)
+    move ret
+}
+
+/// Sets or updates the guest kernel KASLR slide and rebases `kernel_vmlinux` accordingly.
+pub fn QemuProvider.set_kaslr_slide(mut p: QemuProvider, slide: i64) {
+    p.kaslr_slide = .Some(slide)
+    match move p.kernel_vmlinux {
+        .Some(vm) => {
+            apply_slide_to_vmlinux(mut vm, slide)
+            p.kernel_vmlinux = .Some(move vm)
+        }
+        .None => {
+            p.kernel_vmlinux = .None
+        }
+    }
+}
+
+/// Registers a loaded Linux/guest kernel module (`.ko`) for GVA symbol/slide resolution.
+pub fn QemuProvider.add_kernel_module(mut p: QemuProvider, move module: yastreb.ModuleInfo) {
+    // Replace existing module with same name if present.
+    for i in 0u64..p.kernel_modules.len() {
+        if p.kernel_modules[i].name == module.name {
+            p.kernel_modules[i] = move module
+            return
+        }
+    }
+    p.kernel_modules.push(move module)
+}
+
+/// Saves a named QEMU VM snapshot via QMP HMP `savevm <name>` for epoch binding.
+pub fn QemuProvider.save_vm_snapshot(mut p: QemuProvider, name: str) -> str
+    needs { std.sys.Net, std.sys.Unix }
+    fails { yastreb.YastrebError }
+{
+    let ep = match p.qmp_endpoint() {
+        .Some(e) => e,
+        .None => fail yastreb.YastrebError.provider("QemuProvider.save_vm_snapshot requires a QMP endpoint"),
+    }
+    let qmp = yastreb.transport.qmp.QmpConn.connect(ep)?
+    defer qmp.close()
+    let out = qmp.savevm(name)?
+    p.last_snapshot_name = .Some(name.clone())
+    out
+}
+
+/// Restores a named QEMU VM snapshot via QMP HMP `loadvm <name>` and invalidates cached maps.
+pub fn QemuProvider.load_vm_snapshot(mut p: QemuProvider, name: str) -> str
+    needs { std.sys.Net, std.sys.Unix }
+    fails { yastreb.YastrebError }
+{
+    let ep = match p.qmp_endpoint() {
+        .Some(e) => e,
+        .None => fail yastreb.YastrebError.provider("QemuProvider.load_vm_snapshot requires a QMP endpoint"),
+    }
+    let qmp = yastreb.transport.qmp.QmpConn.connect(ep)?
+    defer qmp.close()
+    let out = qmp.loadvm(name)?
+    p.cached_regions = []
+    p.last_snapshot_name = .Some(name.clone())
+    out
+}
+
+priv fn QemuProvider.collect_modules(mut p: QemuProvider) -> Vec<yastreb.ModuleInfo> needs { std.sys.Fs } {
+    if p.kernel_vmlinux is .None {
+        if p.config.binary_path is .Some(bp) {
+            if (try p.load_vmlinux_file(bp)) is .Err(_) {}
+        }
+    }
+    let out: Vec<yastreb.ModuleInfo> = []
+    if p.kernel_vmlinux is .Some(vm) {
+        out.push(vm.clone())
+    }
+    for km in p.kernel_modules {
+        out.push(km.clone())
+    }
+    move out
+}
+
+priv fn build_kernel_gva_regions(modules: Vec<yastreb.ModuleInfo>) -> Vec<yastreb.MemoryRegion> {
+    let out: Vec<yastreb.MemoryRegion> = []
+    for m in modules {
+        if m.runtime_base is .Some(rb) {
+            if !m.segments.is_empty() {
+                let slide = m.effective_slide() ?? 0i64
+                for seg in m.segments {
+                    if apply_signed_slide(seg.static_va, slide) is .Some(gva_start) {
+                        let gva_end = gva_start.wrapping_add(seg.mem_size)
+                        if gva_end > gva_start {
+                            out.push(yastreb.MemoryRegion {
+                                start: gva_start,
+                                end: gva_end,
+                                space: .Gva,
+                                perms: seg.perms.clone(),
+                                file_offset: seg.file_offset,
+                                module: .Some(m.name.clone()),
+                                segment: .Some(seg.name.clone()),
+                                tag: .Some("kernel"),
+                                confidence: m.confidence,
+                            })
+                        }
+                    }
+                }
+            } else if m.size > 0u64 {
+                out.push(yastreb.MemoryRegion {
+                    start: rb,
+                    end: rb.wrapping_add(m.size),
+                    space: .Gva,
+                    perms: "r-x",
+                    file_offset: 0u64,
+                    module: .Some(m.name.clone()),
+                    tag: .Some("kernel"),
+                    confidence: m.confidence,
+                })
+            }
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Core RuntimeProvider Methods (Exact Signatures Wired in `src/provider.blood`)
+// ---------------------------------------------------------------------------
+
 pub fn QemuProvider.get_memory_map(mut p: QemuProvider) -> Vec<yastreb.MemoryRegion>
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("QemuProvider.get_memory_map not yet implemented for ${p.config.target}")
+    let regions: Vec<yastreb.MemoryRegion> = []
+    let got_live = false
+
+    if p.qmp_endpoint() is .Some(qep) {
+        let qmp = yastreb.transport.qmp.QmpConn.connect(qep)?
+        defer qmp.close()
+        let g = qmp.greeting
+        if g.qemu_major > 0u64 || !g.package.is_empty() {
+            p.machine_info = .Some("qemu-${g.qemu_major}.${g.qemu_minor}.${g.qemu_micro}")
+        }
+        let mtree = qmp.info_mtree()?
+        for mem_reg in move mtree {
+            regions.push(move mem_reg)
+        }
+        got_live = true
+    } else if p.rsp_endpoint() is .Some(rep) {
+        let conn = yastreb.transport.rsp.RspConn.connect(rep)?
+        defer conn.close()
+        let xml = conn.xfer_read_text("memory-map", "")?
+        let parsed = yastreb.providers.linux.parse_gdb_memory_map_xml(xml)
+        for mem_reg in move parsed {
+            mem_reg.space = .Gpa
+            regions.push(move mem_reg)
+        }
+        got_live = true
+    }
+
+    let mods = p.collect_modules()
+    let k_regions = build_kernel_gva_regions(mods)
+    for kr in move k_regions {
+        regions.push(move kr)
+    }
+
+    if !got_live && regions.is_empty() {
+        fail yastreb.YastrebError.provider("QemuProvider has no QMP or GDB endpoint configured for ${p.config.target}")
+    }
+
+    p.cached_regions = regions.clone()
+    move regions
 }
 
 pub fn QemuProvider.get_modules(mut p: QemuProvider) -> Vec<yastreb.ModuleInfo>
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("QemuProvider.get_modules not yet implemented for ${p.config.target}")
+    p.collect_modules()
 }
 
-pub fn QemuProvider.read_bytes(mut p: QemuProvider, _space: yastreb.AddressSpace, _addr: u64, _len: u64) -> Vec<u8>
+/// Reads guest virtual (`.Gva`) or guest physical (`.Gpa`) bytes over QEMU's GDB stub.
+/// For `.Gpa`, enables `Qqemu.PhyMemMode:1` and ALWAYS restores `Qqemu.PhyMemMode:0` via `defer`
+/// before closing the connection.
+pub fn QemuProvider.read_bytes(mut p: QemuProvider, space: yastreb.AddressSpace, addr: u64, len: u64) -> Vec<u8>
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("QemuProvider.read_bytes not yet implemented for ${p.config.target}")
+    if len == 0u64 { return [] }
+
+    if space == .Hva {
+        fail yastreb.YastrebError.unsupported(
+            "QemuProvider cannot read host virtual addresses (hva) directly over guest GDB stub; read via gva or gpa",
+        )
+    }
+
+    if space == .File {
+        if p.config.binary_path is .Some(bp) {
+            let fd = try { std.sys.Fs.open(bp, .Read)? } catch {
+                e => fail yastreb.YastrebError.from_io(e, "open vmlinux '$bp'"),
+            }
+            defer std.sys.Fs.close_quiet(move fd)
+            return try { std.sys.Fs.read_exact_at(fd, addr, len)? } catch {
+                e => fail yastreb.YastrebError.from_io(e, "read file offset ${yastreb.format_hex_u64(addr)} in '$bp'"),
+            }
+        }
+    }
+
+    let rep = match p.rsp_endpoint() {
+        .Some(ep) => ep,
+        .None => fail yastreb.YastrebError.provider("QemuProvider.read_bytes requires a GDB stub endpoint (gdb://host:port)"),
+    }
+
+    if space == .Gpa {
+        let conn = yastreb.transport.rsp.RspConn.connect(rep)?
+        defer conn.close()
+        let _ = conn.set_qemu_phy_mem_mode(true)?
+        // Runs BEFORE `conn.close()` in LIFO `defer` order, even if `read_memory` fails!
+        defer {
+            let _ = try conn.set_qemu_phy_mem_mode(false)
+        }
+        let read_res: Result<Vec<u8>, yastreb.YastrebError> = try conn.read_memory(addr, len)
+        return match move read_res {
+            .Ok(bs) => move bs,
+            .Err(err) => {
+                if err.code == .UnmappedAddressError {
+                    fail yastreb.YastrebError.unmapped_address(
+                        yastreb.format_hex_u64(addr),
+                        "gpa",
+                        "QEMU GDB physical memory read failed",
+                    )
+                }
+                fail err
+            }
+        }
+    }
+
+    let target_gva: u64 = match space {
+        .Gva | .RuntimeVa => addr,
+        .StaticVa | .Rva | .File => {
+            let tr = p.translate(space, .Gva, addr)?
+            tr.output_value
+        }
+        .Gpa | .Hva => addr,
+    }
+
+    let conn = yastreb.transport.rsp.RspConn.connect(rep)?
+    defer conn.close()
+    let read_res: Result<Vec<u8>, yastreb.YastrebError> = try conn.read_memory(target_gva, len)
+    match move read_res {
+        .Ok(bs) => move bs,
+        .Err(err) => {
+            if err.code == .UnmappedAddressError {
+                fail yastreb.YastrebError.unmapped_address(
+                    yastreb.format_hex_u64(target_gva),
+                    "gva",
+                    "QEMU GDB guest virtual memory read failed",
+                )
+            }
+            fail err
+        }
+    }
+}
+
+priv fn QemuProvider.find_gpa_region(p: QemuProvider, gpa: u64) -> Option<yastreb.MemoryRegion> {
+    for mem_reg in p.cached_regions {
+        if mem_reg.space == .Gpa && mem_reg.contains(gpa) {
+            return .Some(mem_reg.clone())
+        }
+    }
+    .None
+}
+
+priv fn QemuProvider.translate_static_gva(
+    mut p: QemuProvider,
+    from_space: yastreb.AddressSpace,
+    to_space: yastreb.AddressSpace,
+    addr: u64,
+) -> yastreb.TranslationResult
+    needs { std.sys.Fs }
+    fails { yastreb.YastrebError }
+{
+    let modules = p.collect_modules()
+    let eff_from = if from_space == .Gva { yastreb.AddressSpace.RuntimeVa } else { from_space }
+    let eff_to = if to_space == .Gva { yastreb.AddressSpace.RuntimeVa } else { to_space }
+
+    if !modules.is_empty() {
+        let res = try yastreb.translate_address_from_data(eff_from, eff_to, addr, modules, [])
+        if res is .Ok(tr) {
+            return yastreb.TranslationResult {
+                input_value: addr,
+                from_space,
+                output_value: tr.output_value,
+                to_space,
+                mapped: tr.mapped,
+                perms: tr.perms,
+                page_size: p.arch.page_size,
+                confidence: tr.confidence,
+                module: tr.module,
+                segment: tr.segment,
+                slide: tr.slide,
+                provenance: tr.provenance,
+            }
+        }
+    }
+
+    // Direct KASLR slide fallback when slide is explicitly set without full vmlinux segments.
+    if p.kaslr_slide is .Some(sl) {
+        if from_space == .StaticVa && to_space == .Gva {
+            let out = match apply_signed_slide(addr, sl) {
+                .Some(v) => v,
+                .None => fail yastreb.YastrebError.overflow("KASLR slide addition overflow"),
+            }
+            return yastreb.TranslationResult {
+                input_value: addr,
+                from_space: .StaticVa,
+                output_value: out,
+                to_space: .Gva,
+                mapped: true,
+                perms: "r-x",
+                page_size: p.arch.page_size,
+                confidence: .VerifiedLive,
+                module: .Some("vmlinux"),
+                slide: .Some(sl),
+                provenance: .Some("qemu:kaslr_slide"),
+            }
+        }
+        if from_space == .Gva && to_space == .StaticVa {
+            let neg_sl = if sl == std.i64.MIN {
+                fail yastreb.YastrebError.overflow("KASLR slide negation overflow")
+            } else {
+                0i64 - sl
+            }
+            let out = match apply_signed_slide(addr, neg_sl) {
+                .Some(v) => v,
+                .None => fail yastreb.YastrebError.overflow("KASLR slide subtraction underflow"),
+            }
+            return yastreb.TranslationResult {
+                input_value: addr,
+                from_space: .Gva,
+                output_value: out,
+                to_space: .StaticVa,
+                mapped: true,
+                perms: "r-x",
+                page_size: p.arch.page_size,
+                confidence: .VerifiedLive,
+                module: .Some("vmlinux"),
+                slide: .Some(sl),
+                provenance: .Some("qemu:kaslr_slide"),
+            }
+        }
+    }
+
+    fail yastreb.YastrebError.unmapped_address(
+        yastreb.format_hex_u64(addr),
+        from_space.as_str(),
+        "no vmlinux/kernel module or KASLR slide translates ${from_space.as_str()} -> ${to_space.as_str()}",
+    )
 }
 
 pub fn QemuProvider.translate(
     mut p: QemuProvider,
-    _from_space: yastreb.AddressSpace,
-    _to_space: yastreb.AddressSpace,
-    _addr: u64,
+    from_space: yastreb.AddressSpace,
+    to_space: yastreb.AddressSpace,
+    addr: u64,
 ) -> yastreb.TranslationResult
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("QemuProvider.translate not yet implemented for ${p.config.target}")
+    if from_space == to_space {
+        let cls = (try p.classify_address(from_space, addr)).ok()
+        let (mapped, perms, mod_opt, seg_opt, conf): (bool, str, Option<str>, Option<str>, yastreb.Confidence) = match cls {
+            .Some(c) => (c.mapped, c.perms, c.module, c.segment, c.confidence),
+            .None => (true, "", .None, .None, .ObservedRaw),
+        }
+        return yastreb.TranslationResult {
+            input_value: addr,
+            from_space,
+            output_value: addr,
+            to_space,
+            mapped,
+            perms,
+            page_size: p.arch.page_size,
+            confidence: conf,
+            module: mod_opt,
+            segment: seg_opt,
+            provenance: .Some("identity"),
+        }
+    }
+
+    // QMP hardware ground-truth translations: `gva -> gpa`, `gpa -> hva`, chained `gva -> hva`.
+    let norm_from = if from_space == .RuntimeVa { yastreb.AddressSpace.Gva } else { from_space }
+    let norm_to = if to_space == .RuntimeVa { yastreb.AddressSpace.Gva } else { to_space }
+
+    if norm_from == .Gva && norm_to == .Gpa {
+        let qep = match p.qmp_endpoint() {
+            .Some(e) => e,
+            .None => fail yastreb.YastrebError.provider("gva -> gpa translation requires a QMP endpoint"),
+        }
+        let qmp = yastreb.transport.qmp.QmpConn.connect(qep)?
+        defer qmp.close()
+        let gpa = qmp.gva2gpa(addr)?
+        let (perms, mod_opt, seg_opt): (str, Option<str>, Option<str>) = match p.find_gpa_region(gpa) {
+            .Some(r) => (r.perms, r.module, r.segment),
+            .None => ("", .None, .None),
+        }
+        return yastreb.TranslationResult {
+            input_value: addr,
+            from_space,
+            output_value: gpa,
+            to_space,
+            mapped: true,
+            perms,
+            page_size: p.arch.page_size,
+            confidence: .VerifiedLive,
+            module: mod_opt,
+            segment: seg_opt,
+            provenance: .Some("qemu:hmp:gva2gpa"),
+        }
+    }
+
+    if norm_from == .Gpa && norm_to == .Hva {
+        let qep = match p.qmp_endpoint() {
+            .Some(e) => e,
+            .None => fail yastreb.YastrebError.provider("gpa -> hva translation requires a QMP endpoint"),
+        }
+        let qmp = yastreb.transport.qmp.QmpConn.connect(qep)?
+        defer qmp.close()
+        let hva = qmp.gpa2hva(addr)?
+        let (perms, mod_opt, seg_opt): (str, Option<str>, Option<str>) = match p.find_gpa_region(addr) {
+            .Some(r) => (r.perms, r.module, r.segment),
+            .None => ("rwx", .None, .Some("ram")),
+        }
+        return yastreb.TranslationResult {
+            input_value: addr,
+            from_space,
+            output_value: hva,
+            to_space,
+            mapped: true,
+            perms,
+            page_size: p.arch.page_size,
+            confidence: .VerifiedLive,
+            module: mod_opt,
+            segment: seg_opt,
+            provenance: .Some("qemu:hmp:gpa2hva"),
+        }
+    }
+
+    if norm_from == .Gva && norm_to == .Hva {
+        let qep = match p.qmp_endpoint() {
+            .Some(e) => e,
+            .None => fail yastreb.YastrebError.provider("gva -> hva translation requires a QMP endpoint"),
+        }
+        let qmp = yastreb.transport.qmp.QmpConn.connect(qep)?
+        defer qmp.close()
+        let gpa = qmp.gva2gpa(addr)?
+        let hva = qmp.gpa2hva(gpa)?
+        let (perms, mod_opt, seg_opt): (str, Option<str>, Option<str>) = match p.find_gpa_region(gpa) {
+            .Some(r) => (r.perms, r.module, r.segment),
+            .None => ("rwx", .None, .Some("ram")),
+        }
+        return yastreb.TranslationResult {
+            input_value: addr,
+            from_space,
+            output_value: hva,
+            to_space,
+            mapped: true,
+            perms,
+            page_size: p.arch.page_size,
+            confidence: .VerifiedLive,
+            module: mod_opt,
+            segment: seg_opt,
+            provenance: .Some("qemu:hmp:gva2gpa+gpa2hva"),
+        }
+    }
+
+    // Chained static/file/rva -> gpa or hva (via vmlinux/KASLR -> gva -> QMP).
+    if from_space.is_static() && (norm_to == .Gpa || norm_to == .Hva) {
+        let gva_tr = p.translate_static_gva(from_space, .Gva, addr)?
+        let hw_tr = p.translate(.Gva, norm_to, gva_tr.output_value)?
+        return yastreb.TranslationResult {
+            input_value: addr,
+            from_space,
+            output_value: hw_tr.output_value,
+            to_space,
+            mapped: hw_tr.mapped,
+            perms: hw_tr.perms,
+            page_size: hw_tr.page_size,
+            confidence: yastreb.Confidence.min(gva_tr.confidence, hw_tr.confidence),
+            module: gva_tr.module,
+            segment: hw_tr.segment,
+            slide: gva_tr.slide,
+            provenance: .Some("qemu:kaslr+hmp"),
+        }
+    }
+
+    // Static <-> GVA / File / RVA via vmlinux + KASLR slide + kernel modules.
+    if (from_space.is_static() || norm_from == .Gva) && (to_space.is_static() || norm_to == .Gva) {
+        return p.translate_static_gva(from_space, to_space, addr)?
+    }
+
+    fail yastreb.YastrebError.unsupported(
+        "QemuProvider does not support direct translation from ${from_space.as_str()} to ${to_space.as_str()}",
+    )
 }
 
 pub fn QemuProvider.get_arch_meta(mut p: QemuProvider) -> yastreb.ArchMeta
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
+    if p.config.arch_override is .None {
+        if p.qmp_endpoint() is .Some(qep) {
+            if (try yastreb.transport.qmp.QmpConn.connect(qep)) is .Ok(qmp) {
+                defer qmp.close()
+                let g = qmp.greeting
+                if g.qemu_major > 0u64 {
+                    p.machine_info = .Some("qemu-${g.qemu_major}.${g.qemu_minor}.${g.qemu_micro}")
+                }
+                if (try qmp.query_cpus()) is .Ok(cpus) {
+                    if !cpus.is_empty() {
+                        let target_s = std.text.ascii_lower_str(cpus[0u64].target)
+                        let arch_s = std.text.ascii_lower_str(cpus[0u64].arch)
+                        if target_s == "x86_64" || arch_s == "x86" {
+                            p.arch = yastreb.ArchMeta.x86_64_linux()
+                            p.arch.os = "qemu-guest"
+                        } else if target_s == "aarch64" || arch_s == "arm" {
+                            p.arch = yastreb.ArchMeta.aarch64_qemu()
+                        } else if target_s == "riscv64" || arch_s == "riscv" {
+                            p.arch.arch = .Riscv64
+                            p.arch.insn_align = 2u64
+                        }
+                    }
+                }
+            }
+        }
+    }
     p.arch.clone()
 }
 
@@ -62,18 +665,62 @@ pub fn QemuProvider.get_registers(mut p: QemuProvider) -> yastreb.RegisterSet
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("QemuProvider.get_registers not yet implemented for ${p.config.target}")
+    let rep = match p.rsp_endpoint() {
+        .Some(ep) => ep,
+        .None => fail yastreb.YastrebError.provider("QemuProvider.get_registers requires a GDB stub endpoint"),
+    }
+    let conn = yastreb.transport.rsp.RspConn.connect(rep)?
+    defer conn.close()
+    let raw = conn.read_registers_raw()?
+    yastreb.transport.rsp.parse_registers_for_arch(p.arch.arch, raw)?
 }
 
 pub fn QemuProvider.get_target_identity(mut p: QemuProvider) -> yastreb.TargetIdentity
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
+    let main_uuid: Option<str> = match p.kernel_vmlinux {
+        .Some(vm) => if vm.build_uuid.is_empty() { .None } else { .Some(vm.build_uuid.clone()) },
+        .None => .None,
+    }
     yastreb.TargetIdentity {
         target: p.config.target.clone(),
         provider_kind: "qemu",
         os: "qemu-guest",
         arch: p.arch.arch,
+        machine: p.machine_info.clone(),
+        main_build_uuid: main_uuid,
+    }
+}
+
+priv fn classify_gpa_from_mtree(addr: u64, regions: Vec<yastreb.MemoryRegion>) -> yastreb.AddressClassification {
+    for mem_reg in regions {
+        if mem_reg.space == .Gpa && mem_reg.contains(addr) {
+            let kind = yastreb.transport.qmp.classify_mtree_region(mem_reg)
+            let cls: yastreb.AddressClass = match kind {
+                .Mmio | .Io => .Mmio,
+                .Rom => .Rodata,
+                .Ram | .Alias => .Mapped,
+            }
+            return yastreb.AddressClassification {
+                address: addr,
+                space: .Gpa,
+                class: cls,
+                mapped: true,
+                perms: mem_reg.perms.clone(),
+                module: mem_reg.module.clone(),
+                segment: mem_reg.segment.clone(),
+                confidence: mem_reg.confidence,
+            }
+        }
+    }
+    yastreb.AddressClassification {
+        address: addr,
+        space: .Gpa,
+        class: .Unmapped,
+        mapped: false,
+        perms: "",
+        confidence: .VerifiedLive,
     }
 }
 
@@ -81,8 +728,77 @@ pub fn QemuProvider.classify_address(mut p: QemuProvider, space: yastreb.Address
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    let regions = p.get_memory_map()?
-    let modules = p.get_modules()?
+    let regions = if p.cached_regions.is_empty() {
+        p.get_memory_map()?
+    } else {
+        p.cached_regions.clone()
+    }
+    let modules = p.collect_modules()
+
+    if space == .Gpa {
+        return classify_gpa_from_mtree(addr, regions)
+    }
+
+    if space == .Gva {
+        // Check live guest page table translation when QMP is configured so MMIO-mapped GVAs
+        // (e.g. ioremap of `pl011` / `virtio-mmio`) are accurately classified as `.Mmio`!
+        if p.qmp_endpoint() is .Some(qep) {
+            let qmp = yastreb.transport.qmp.QmpConn.connect(qep)?
+            defer qmp.close()
+            let walk_res: Result<u64, yastreb.YastrebError> = try qmp.gva2gpa(addr)
+            match walk_res {
+                .Ok(gpa) => {
+                    let gpa_cls = classify_gpa_from_mtree(gpa, regions)
+                    if gpa_cls.class == .Mmio {
+                        return yastreb.AddressClassification {
+                            address: addr,
+                            space: .Gva,
+                            class: .Mmio,
+                            mapped: true,
+                            perms: gpa_cls.perms,
+                            module: gpa_cls.module,
+                            segment: .Some("mmio"),
+                            confidence: .VerifiedLive,
+                        }
+                    }
+                    // Also check kernel GVA module regions for symbol/segment enrichment.
+                    let kcls = yastreb.classify_address_from_data(.Gva, addr, regions, modules)
+                    if kcls.mapped {
+                        return move kcls
+                    }
+                    let fallback_cls: yastreb.AddressClass = if addr >= p.arch.kernel_va_base {
+                        .Kernel
+                    } else {
+                        gpa_cls.class
+                    }
+                    return yastreb.AddressClassification {
+                        address: addr,
+                        space: .Gva,
+                        class: fallback_cls,
+                        mapped: true,
+                        perms: if gpa_cls.perms.is_empty() { "rw-" } else { gpa_cls.perms },
+                        module: gpa_cls.module,
+                        segment: gpa_cls.segment,
+                        confidence: .VerifiedLive,
+                    }
+                }
+                .Err(err) => {
+                    if err.code == .UnmappedAddressError {
+                        return yastreb.AddressClassification {
+                            address: addr,
+                            space: .Gva,
+                            class: .Unmapped,
+                            mapped: false,
+                            perms: "",
+                            confidence: .VerifiedLive,
+                        }
+                    }
+                    fail err
+                }
+            }
+        }
+    }
+
     yastreb.classify_address_from_data(space, addr, regions, modules)
 }
 
@@ -90,10 +806,15 @@ pub fn QemuProvider.capture_snapshot(mut p: QemuProvider, epoch: u64) -> yastreb
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    let identity = p.get_target_identity()?
     let arch = p.get_arch_meta()?
     let regions = p.get_memory_map()?
     let modules = p.get_modules()?
+    let identity = p.get_target_identity()?
+    let regs: Option<yastreb.RegisterSet> = if p.rsp_endpoint() is .Some(_) {
+        (try p.get_registers()).ok()
+    } else {
+        .None
+    }
     yastreb.SnapshotRecord {
         epoch,
         target: identity.target.clone(),
@@ -102,5 +823,7 @@ pub fn QemuProvider.capture_snapshot(mut p: QemuProvider, epoch: u64) -> yastreb
         identity,
         regions,
         modules,
+        registers: regs,
+        note: p.last_snapshot_name.clone(),
     }
 }

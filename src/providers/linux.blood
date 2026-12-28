@@ -1,10 +1,899 @@
-/// Linux runtime provider (`/proc/<pid>/maps`, `/proc/<pid>/mem`, and GDB RSP fallback).
-/// Wave 2 owner implements live `/proc` parsing, ELF build-id discovery, and RSP transport integration.
+/// Linux runtime provider supporting BOTH:
+/// - `linux-gdb` (TCP / Unix GDB RSP against `gdbserver` / `lldb-server`): `vFile:/proc/<pid>/maps`,
+///   `qXfer:memory-map:read`, `qXfer:libraries-svr4:read`, `qXfer:auxv:read`, AArch64 `NT_ARM_PAC_MASK`
+///   / `pauth` detection, and remote live ELF `.note.gnu.build-id` extraction via `read_memory`.
+/// - `linux-proc` (local `/proc/<pid>/maps` + `/proc/<pid>/mem`, or offline maps/backing files via
+///   `config.evidence_dir` / `config.binary_path`): direct `/proc/maps` parsing, positional `pread`
+///   memory reads, and ELF build-ID verification.
 namespace yastreb.providers.linux
 
+// ---------------------------------------------------------------------------
+// Self-Contained Auxiliary Vector, PAC Mask, SVR4, Maps & ELF Structures
+// ---------------------------------------------------------------------------
+
+/// Parsed Linux ELF auxiliary vector (`qXfer:auxv:read` or `/proc/<pid>/auxv`).
+@derive(Eq, Show)
+pub struct LinuxAuxv {
+    pub at_phdr: Option<u64> = .None,
+    pub at_phent: Option<u64> = .None,
+    pub at_phnum: Option<u64> = .None,
+    pub at_pagesz: Option<u64> = .None,
+    pub at_base: Option<u64> = .None,
+    pub at_entry: Option<u64> = .None,
+    pub at_hwcap: Option<u64> = .None,
+    pub at_hwcap2: Option<u64> = .None,
+    pub at_sysinfo_ehdr: Option<u64> = .None,
+}
+
+/// AArch64 Pointer Authentication masks (`NT_ARM_PAC_MASK` / `pauth_dmask` + `pauth_cmask`).
+@derive(Copy, Eq, Show)
+pub struct ArmPacMasks {
+    pub data_mask: u64 = 0u64,
+    pub insn_mask: u64 = 0u64,
+}
+
+/// One shared library entry parsed from GDB `qXfer:libraries-svr4:read`.
+@derive(Eq, Show)
+pub struct Svr4Library {
+    pub name: str,
+    pub lm: u64 = 0u64,
+    pub l_addr: u64 = 0u64,
+    pub l_ld: u64 = 0u64,
+}
+
+/// Internal parsed line from Linux `/proc/<pid>/maps`.
+@derive(Eq, Show)
+pub struct ProcMapEntry {
+    pub start: u64,
+    pub end: u64,
+    pub perms: str,
+    pub file_offset: u64,
+    pub dev: str,
+    pub inode: u64,
+    pub pathname: str,
+}
+
+/// Self-contained parsed ELF64 header, `PT_LOAD` segments, and GNU build-ID metadata.
+@derive(Eq, Show)
+pub struct ParsedElfMeta {
+    pub arch: yastreb.ArchKind = .Unknown,
+    pub is_pie: bool = false,
+    pub static_base: u64 = 0u64,
+    pub build_id: str = "",
+    pub segments: Vec<yastreb.SegmentInfo> = [],
+}
+
+// ---------------------------------------------------------------------------
+// Self-Contained `/proc/<pid>/maps` Parser
+// ---------------------------------------------------------------------------
+
+priv fn path_basename(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return "" }
+    // Strip Linux `" (deleted)"` suffix when deriving display name.
+    let clean: str = if trimmed.ends_with(" (deleted)") && trimmed.len() > 10u64 {
+        let base_view: view str = trimmed[0u64..(trimmed.len() - 10u64)]
+        base_view.to_owned()
+    } else {
+        trimmed.clone()
+    }
+    if clean.starts_with("[") && clean.ends_with("]") {
+        return clean
+    }
+    match try std.text.rsplit_once(clean, "/") {
+        .Ok(p) => if p.after.is_empty() { clean } else { p.after },
+        .Err(_) => clean,
+    }
+}
+
+priv fn strip_deleted_suffix(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed.ends_with(" (deleted)") && trimmed.len() > 10u64 {
+        let base_view: view str = trimmed[0u64..(trimmed.len() - 10u64)]
+        base_view.to_owned()
+    } else {
+        trimmed.clone()
+    }
+}
+
+priv fn normalize_maps_perms(raw: str) -> str {
+    yastreb.Perms.parse(raw).to_rwx_str()
+}
+
+/// Parses raw Linux `/proc/<pid>/maps` text into structured [[ProcMapEntry]] rows.
+pub fn parse_proc_map_entries(text: str) -> Vec<ProcMapEntry> {
+    let entries: Vec<ProcMapEntry> = []
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+
+        // Columns: `<start>-<end> <perms> <offset> <dev> <inode> [pathname...]`
+        let p0 = match try std.text.split_once(line, " ") {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        let range_pair = match try std.text.split_once(p0.before.trim(), "-") {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        let start = match try yastreb.parse_hex_u64(range_pair.before) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let end = match try yastreb.parse_hex_u64(range_pair.after) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        if end <= start { continue }
+
+        let rest1 = p0.after.trim()
+        let p1 = match try std.text.split_once(rest1, " ") {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        let perms = normalize_maps_perms(p1.before)
+
+        let rest2 = p1.after.trim()
+        let p2 = match try std.text.split_once(rest2, " ") {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        let file_offset = match try yastreb.parse_hex_u64(p2.before) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+
+        let rest3 = p2.after.trim()
+        let p3 = match try std.text.split_once(rest3, " ") {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        let dev = p3.before.trim()
+
+        let rest4 = p3.after.trim()
+        let (inode_str, pathname): (str, str) = match try std.text.split_once(rest4, " ") {
+            .Ok(p) => (p.before.trim(), p.after.trim()),
+            .Err(_) => (rest4, ""),
+        }
+        let inode = (try yastreb.parse_u64_auto(inode_str)).ok() ?? 0u64
+
+        entries.push(ProcMapEntry {
+            start,
+            end,
+            perms,
+            file_offset,
+            dev,
+            inode,
+            pathname,
+        })
+    }
+    move entries
+}
+
+/// Converts Linux `/proc/<pid>/maps` text directly into Yastreb [[yastreb.MemoryRegion]] entries.
+pub fn parse_proc_maps(text: str) -> Vec<yastreb.MemoryRegion> {
+    let entries = parse_proc_map_entries(text)
+    entries_to_memory_regions(entries)
+}
+
+priv fn entries_to_memory_regions(entries: Vec<ProcMapEntry>) -> Vec<yastreb.MemoryRegion> {
+    let out: Vec<yastreb.MemoryRegion> = []
+    for ent in entries {
+        let p = ent.pathname.trim()
+        let (mod_opt, tag_opt): (Option<str>, Option<str>) = if p.is_empty() {
+            (.None, .Some("anonymous"))
+        } else if p == "[heap]" {
+            (.Some("[heap]"), .Some("heap"))
+        } else if p == "[stack]" || p.starts_with("[stack:") {
+            (.Some(p.clone()), .Some("stack"))
+        } else if p == "[vdso]" {
+            (.Some("[vdso]"), .Some("vdso"))
+        } else if p == "[vvar]" || p == "[vsyscall]" {
+            (.Some(p.clone()), .Some("kernel"))
+        } else {
+            let bname = path_basename(p)
+            (.Some(bname), .Some(strip_deleted_suffix(p)))
+        }
+        out.push(yastreb.MemoryRegion {
+            start: ent.start,
+            end: ent.end,
+            space: .RuntimeVa,
+            perms: ent.perms.clone(),
+            file_offset: ent.file_offset,
+            module: mod_opt,
+            tag: tag_opt,
+            confidence: .VerifiedLive,
+        })
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Self-Contained GDB XML Parsers (`memory-map`, `libraries-svr4`, `target.xml`)
+// ---------------------------------------------------------------------------
+
+priv fn xml_attr(tag: str, attr_name: str) -> Option<str> {
+    let dq = "$attr_name=\""
+    if (try tag.find(dq)) is .Ok(pos) {
+        let start = pos + dq.len()
+        if (try tag.find_from("\"", start)) is .Ok(end) {
+            let val: view str = tag[start..end]
+            return .Some(val.to_owned())
+        }
+    }
+    let sq = "$attr_name='"
+    if (try tag.find(sq)) is .Ok(pos) {
+        let start = pos + sq.len()
+        if (try tag.find_from("'", start)) is .Ok(end) {
+            let val: view str = tag[start..end]
+            return .Some(val.to_owned())
+        }
+    }
+    .None
+}
+
+/// Parses GDB `qXfer:memory-map:read` XML into [[yastreb.MemoryRegion]] entries.
+pub fn parse_gdb_memory_map_xml(xml: str) -> Vec<yastreb.MemoryRegion> {
+    let out: Vec<yastreb.MemoryRegion> = []
+    let cur: u64 = 0u64
+    let n = xml.len()
+    while cur < n {
+        let open = match try xml.find_from("<memory", cur) {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        let close = match try xml.find_from(">", open) {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        let tag_view: view str = xml[open..(close + 1u64)]
+        let tag = tag_view.to_owned()
+        cur = close + 1u64
+
+        // Avoid matching `<memory-map>` root element.
+        if tag.starts_with("<memory-map") { continue }
+
+        let start_s = match xml_attr(tag, "start") {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let len_s = match xml_attr(tag, "length") {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let start = match try yastreb.parse_u64_auto(start_s) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let length = match try yastreb.parse_u64_auto(len_s) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        if length == 0u64 { continue }
+        let kind = xml_attr(tag, "type") ?? "ram"
+        let perms = if kind == "rom" || kind == "flash" { "r-x" } else { "rwx" }
+        let end = if length > std.u64.MAX - start { std.u64.MAX } else { start + length }
+        out.push(yastreb.MemoryRegion {
+            start,
+            end,
+            space: .RuntimeVa,
+            perms,
+            file_offset: 0u64,
+            segment: .Some(kind.clone()),
+            tag: .Some(kind),
+            confidence: .VerifiedLive,
+        })
+    }
+    move out
+}
+
+/// Parses GDB `qXfer:libraries-svr4:read` XML into [[Svr4Library]] records.
+pub fn parse_svr4_libraries_xml(xml: str) -> Vec<Svr4Library> {
+    let out: Vec<Svr4Library> = []
+    let cur: u64 = 0u64
+    let n = xml.len()
+    while cur < n {
+        let open = match try xml.find_from("<library", cur) {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        let close = match try xml.find_from(">", open) {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        let tag_view: view str = xml[open..(close + 1u64)]
+        let tag = tag_view.to_owned()
+        cur = close + 1u64
+
+        if tag.starts_with("<library-list") { continue }
+
+        let name = xml_attr(tag, "name") ?? ""
+        let lm = match xml_attr(tag, "lm") {
+            .Some(s) => (try yastreb.parse_u64_auto(s)).ok() ?? 0u64,
+            .None => 0u64,
+        }
+        let l_addr = match xml_attr(tag, "l_addr") {
+            .Some(s) => (try yastreb.parse_u64_auto(s)).ok() ?? 0u64,
+            .None => 0u64,
+        }
+        let l_ld = match xml_attr(tag, "l_ld") {
+            .Some(s) => (try yastreb.parse_u64_auto(s)).ok() ?? 0u64,
+            .None => 0u64,
+        }
+        if !name.is_empty() || l_addr != 0u64 {
+            out.push(Svr4Library { name, lm, l_addr, l_ld })
+        }
+    }
+    move out
+}
+
+/// Extracts `<architecture>...</architecture>` and optional AArch64 `pauth_dmask` / `pauth_cmask`
+/// GDB register numbers from `qXfer:features:read:target.xml`.
+priv fn parse_target_xml_hints(xml: str) -> (Option<yastreb.ArchKind>, Option<u64>, Option<u64>) {
+    let arch_opt: Option<yastreb.ArchKind> = .None
+    if (try xml.find("<architecture>")) is .Ok(a_start) {
+        let body_start = a_start + 14u64
+        if (try xml.find_from("</architecture>", body_start)) is .Ok(a_end) {
+            let av: view str = xml[body_start..a_end]
+            let low = std.text.ascii_lower_str(av.trim())
+            if low.contains("aarch64") || low.contains("arm64") {
+                arch_opt = .Some(.Arm64)
+            } else if low.contains("x86-64") || low.contains("x86_64") || low.contains("amd64") {
+                arch_opt = .Some(.X8664)
+            } else if low.contains("riscv:rv64") || low.contains("riscv64") {
+                arch_opt = .Some(.Riscv64)
+            }
+        }
+    }
+
+    let dmask_reg: Option<u64> = .None
+    let cmask_reg: Option<u64> = .None
+    let cur: u64 = 0u64
+    let next_regno: u64 = 0u64
+    while cur < xml.len() {
+        let open = match try xml.find_from("<reg ", cur) {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        let close = match try xml.find_from(">", open) {
+            .Ok(i) => i,
+            .Err(_) => break,
+        }
+        let tag_view: view str = xml[open..(close + 1u64)]
+        let tag = tag_view.to_owned()
+        cur = close + 1u64
+
+        let regno = match xml_attr(tag, "regnum") {
+            .Some(rs) => (try yastreb.parse_u64_auto(rs)).ok() ?? next_regno,
+            .None => next_regno,
+        }
+        next_regno = regno + 1u64
+
+        if xml_attr(tag, "name") is .Some(rname) {
+            if rname == "pauth_dmask" {
+                dmask_reg = .Some(regno)
+            } else if rname == "pauth_cmask" {
+                cmask_reg = .Some(regno)
+            }
+        }
+    }
+    (arch_opt, dmask_reg, cmask_reg)
+}
+
+// ---------------------------------------------------------------------------
+// Self-Contained Auxiliary Vector & AArch64 `NT_ARM_PAC_MASK` Parsers
+// ---------------------------------------------------------------------------
+
+/// Parses raw binary Linux 64-bit auxiliary vector (`qXfer:auxv:read` or `/proc/<pid>/auxv`).
+pub fn parse_auxv(bytes: [u8]) -> LinuxAuxv {
+    let aux = LinuxAuxv {}
+    let off: u64 = 0u64
+    while off + 16u64 <= bytes.len() {
+        let key = std.bytes.load_u64_le(bytes, off)
+        let val = std.bytes.load_u64_le(bytes, off + 8u64)
+        off += 16u64
+        if key == 0u64 { break } // AT_NULL
+        if key == 3u64 { aux.at_phdr = .Some(val) }
+        else if key == 4u64 { aux.at_phent = .Some(val) }
+        else if key == 5u64 { aux.at_phnum = .Some(val) }
+        else if key == 6u64 { aux.at_pagesz = .Some(val) }
+        else if key == 7u64 { aux.at_base = .Some(val) }
+        else if key == 9u64 { aux.at_entry = .Some(val) }
+        else if key == 16u64 { aux.at_hwcap = .Some(val) }
+        else if key == 26u64 { aux.at_hwcap2 = .Some(val) }
+        else if key == 33u64 { aux.at_sysinfo_ehdr = .Some(val) }
+    }
+    move aux
+}
+
+/// Parses a 16-byte Linux `NT_ARM_PAC_MASK` note payload (`struct user_pac_mask { u64 data_mask; u64 insn_mask; }`).
+pub fn parse_nt_arm_pac_mask(bytes: [u8]) -> ArmPacMasks fails { yastreb.YastrebError } {
+    if bytes.len() < 16u64 {
+        fail yastreb.YastrebError.parse("NT_ARM_PAC_MASK payload too short: got ${bytes.len()} bytes, need 16")
+    }
+    ArmPacMasks {
+        data_mask: std.bytes.load_u64_le(bytes, 0u64),
+        insn_mask: std.bytes.load_u64_le(bytes, 8u64),
+    }
+}
+
+priv fn auxv_has_aarch64_pac(aux: LinuxAuxv) -> bool {
+    // Linux arch/arm64/include/uapi/asm/hwcap.h:
+    // HWCAP_PACA = (1 << 30), HWCAP_PACG = (1 << 31)
+    match aux.at_hwcap {
+        .Some(hw) => (hw & 0xc000_0000u64) != 0u64,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Self-Contained ELF64 Header, `PT_LOAD`, and `.note.gnu.build-id` Parser
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Elf64HeaderInfo {
+    pub is_pie: bool,
+    pub arch: yastreb.ArchKind,
+    pub e_phoff: u64,
+    pub e_phentsize: u64,
+    pub e_phnum: u64,
+}
+
+@derive(Copy)
+priv struct Elf64PhdrInfo {
+    pub p_type: u32,
+    pub p_flags: u32,
+    pub p_offset: u64,
+    pub p_vaddr: u64,
+    pub p_filesz: u64,
+    pub p_memsz: u64,
+}
+
+priv fn elf_align4(n: u64) -> u64 {
+    (n + 3u64) & ~3u64
+}
+
+priv fn elf_pflags_to_perms(flags: u32) -> str {
+    let r = if (flags & 4u32) != 0u32 { "r" } else { "-" }
+    let w = if (flags & 2u32) != 0u32 { "w" } else { "-" }
+    let x = if (flags & 1u32) != 0u32 { "x" } else { "-" }
+    "$r$w$x"
+}
+
+priv fn parse_elf64_header(bytes: [u8]) -> Option<Elf64HeaderInfo> {
+    if bytes.len() < 64u64 { return .None }
+    if bytes[0u64] != 0x7fu8 || bytes[1u64] != 'E' || bytes[2u64] != 'L' || bytes[3u64] != 'F' {
+        return .None
+    }
+    // ELFCLASS64 = 2, ELFDATA2LSB = 1
+    if bytes[4u64] != 2u8 || bytes[5u64] != 1u8 {
+        return .None
+    }
+    let e_type = std.bytes.load_u16_le(bytes, 16u64)
+    let e_machine = std.bytes.load_u16_le(bytes, 18u64)
+    let e_phoff = std.bytes.load_u64_le(bytes, 32u64)
+    let e_phentsize = std.bytes.load_u16_le(bytes, 54u64).to_u64()
+    let e_phnum = std.bytes.load_u16_le(bytes, 56u64).to_u64()
+    if e_phentsize < 56u64 || e_phnum > 512u64 {
+        return .None
+    }
+    let arch: yastreb.ArchKind = if e_machine == 62u16 {
+        .X8664
+    } else if e_machine == 183u16 {
+        .Arm64
+    } else if e_machine == 243u16 {
+        .Riscv64
+    } else if e_machine == 3u16 {
+        .X86
+    } else if e_machine == 40u16 {
+        .Arm32
+    } else {
+        .Unknown
+    }
+    .Some(Elf64HeaderInfo {
+        is_pie: e_type == 3u16, // ET_DYN
+        arch,
+        e_phoff,
+        e_phentsize,
+        e_phnum,
+    })
+}
+
+priv fn parse_elf64_phdrs(phdr_bytes: [u8], phentsize: u64, phnum: u64) -> Vec<Elf64PhdrInfo> {
+    let out: Vec<Elf64PhdrInfo> = []
+    for i in 0u64..phnum {
+        let base = i * phentsize
+        if base + 56u64 > phdr_bytes.len() { break }
+        out.push(Elf64PhdrInfo {
+            p_type: std.bytes.load_u32_le(phdr_bytes, base),
+            p_flags: std.bytes.load_u32_le(phdr_bytes, base + 4u64),
+            p_offset: std.bytes.load_u64_le(phdr_bytes, base + 8u64),
+            p_vaddr: std.bytes.load_u64_le(phdr_bytes, base + 16u64),
+            p_filesz: std.bytes.load_u64_le(phdr_bytes, base + 32u64),
+            p_memsz: std.bytes.load_u64_le(phdr_bytes, base + 40u64),
+        })
+    }
+    move out
+}
+
+/// Scans an ELF `PT_NOTE` / `.note.gnu.build-id` byte slice for `NT_GNU_BUILD_ID` (`type == 3`, name `"GNU"`).
+/// Returns the lowercase hex build-ID string when found.
+pub fn parse_elf_notes_build_id(note_bytes: [u8]) -> Option<str> {
+    let off: u64 = 0u64
+    let total = note_bytes.len()
+    while off + 12u64 <= total {
+        let namesz = std.bytes.load_u32_le(note_bytes, off).to_u64()
+        let descsz = std.bytes.load_u32_le(note_bytes, off + 4u64).to_u64()
+        let ntype = std.bytes.load_u32_le(note_bytes, off + 8u64)
+        let name_off = off + 12u64
+        let aligned_name = elf_align4(namesz)
+        let desc_off = name_off + aligned_name
+        let aligned_desc = elf_align4(descsz)
+        if desc_off > total || descsz > total - desc_off {
+            break
+        }
+        // NT_GNU_BUILD_ID = 3, owner name = "GNU\0" (4 bytes) or "GNU" (3 bytes).
+        if ntype == 3u32 && namesz >= 3u64 && namesz <= 4u64 && descsz > 0u64 {
+            let is_gnu = note_bytes[name_off] == 'G'
+                && note_bytes[name_off + 1u64] == 'N'
+                && note_bytes[name_off + 2u64] == 'U'
+            if is_gnu {
+                let desc: Vec<u8> = Vec.with_capacity<u8>(descsz)
+                for j in 0u64..descsz {
+                    desc.push(note_bytes[desc_off + j])
+                }
+                return .Some(std.enc.hex_str(desc))
+            }
+        }
+        let next = desc_off + aligned_desc
+        if next <= off { break }
+        off = next
+    }
+    .None
+}
+
+/// Parses ELF64 metadata (`PT_LOAD` segments, `static_base`, `arch`, `.note.gnu.build-id`)
+/// from an in-memory or file-backed ELF byte buffer.
+pub fn parse_elf64_image_bytes(image: [u8]) -> Option<ParsedElfMeta> {
+    let hdr = match parse_elf64_header(image) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    let table_size = hdr.e_phnum * hdr.e_phentsize
+    if hdr.e_phoff > image.len() || table_size > image.len() - hdr.e_phoff {
+        return .None
+    }
+    let phdr_slice: Vec<u8> = Vec.with_capacity<u8>(table_size)
+    for i in 0u64..table_size {
+        phdr_slice.push(image[hdr.e_phoff + i])
+    }
+    let phdrs = parse_elf64_phdrs(phdr_slice, hdr.e_phentsize, hdr.e_phnum)
+
+    let meta = ParsedElfMeta { arch: hdr.arch, is_pie: hdr.is_pie }
+    let min_vaddr: Option<u64> = .None
+    let load_idx: u64 = 0u64
+    for ph in phdrs {
+        if ph.p_type == 1u32 {
+            // PT_LOAD
+            let aligned_va = ph.p_vaddr & ~0xfffu64
+            min_vaddr = match min_vaddr {
+                .None => .Some(aligned_va),
+                .Some(cur) => if aligned_va < cur { .Some(aligned_va) } else { .Some(cur) },
+            }
+            meta.segments.push(yastreb.SegmentInfo {
+                name: "PT_LOAD[$load_idx]",
+                static_va: ph.p_vaddr,
+                mem_size: ph.p_memsz,
+                file_offset: ph.p_offset,
+                file_size: ph.p_filesz,
+                perms: elf_pflags_to_perms(ph.p_flags),
+            })
+            load_idx += 1u64
+        }
+    }
+    meta.static_base = min_vaddr ?? 0u64
+
+    for ph in phdrs {
+        if ph.p_type == 4u32 && ph.p_filesz > 0u64 && ph.p_filesz <= 65536u64 {
+            // PT_NOTE
+            if ph.p_offset <= image.len() && ph.p_filesz <= image.len() - ph.p_offset {
+                let nb: Vec<u8> = Vec.with_capacity<u8>(ph.p_filesz)
+                for i in 0u64..ph.p_filesz {
+                    nb.push(image[ph.p_offset + i])
+                }
+                if parse_elf_notes_build_id(nb) is .Some(bid) {
+                    meta.build_id = bid
+                    break
+                }
+            }
+        }
+    }
+    .Some(move meta)
+}
+
+/// Reads live ELF64 headers, `PT_LOAD` segments, and `.note.gnu.build-id` from a remote process
+/// at `runtime_base` over GDB RSP `m` memory reads.
+priv fn read_remote_elf_meta_via_rsp(
+    mut conn: yastreb.transport.rsp.RspConn,
+    runtime_base: u64,
+) -> Option<ParsedElfMeta> needs { std.sys.Net } {
+    let hdr_bytes = match try conn.read_memory(runtime_base, 64u64) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let hdr = match parse_elf64_header(hdr_bytes) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    let table_size = hdr.e_phnum * hdr.e_phentsize
+    if table_size == 0u64 || table_size > 16384u64 {
+        return .Some(ParsedElfMeta { arch: hdr.arch, is_pie: hdr.is_pie })
+    }
+    let phdr_bytes = match try conn.read_memory(runtime_base.wrapping_add(hdr.e_phoff), table_size) {
+        .Ok(b) => b,
+        .Err(_) => return .Some(ParsedElfMeta { arch: hdr.arch, is_pie: hdr.is_pie }),
+    }
+    let phdrs = parse_elf64_phdrs(phdr_bytes, hdr.e_phentsize, hdr.e_phnum)
+
+    let meta = ParsedElfMeta { arch: hdr.arch, is_pie: hdr.is_pie }
+    let min_vaddr: Option<u64> = .None
+    let load_idx: u64 = 0u64
+    for ph in phdrs {
+        if ph.p_type == 1u32 {
+            let aligned_va = ph.p_vaddr & ~0xfffu64
+            min_vaddr = match min_vaddr {
+                .None => .Some(aligned_va),
+                .Some(cur) => if aligned_va < cur { .Some(aligned_va) } else { .Some(cur) },
+            }
+            meta.segments.push(yastreb.SegmentInfo {
+                name: "PT_LOAD[$load_idx]",
+                static_va: ph.p_vaddr,
+                mem_size: ph.p_memsz,
+                file_offset: ph.p_offset,
+                file_size: ph.p_filesz,
+                perms: elf_pflags_to_perms(ph.p_flags),
+            })
+            load_idx += 1u64
+        }
+    }
+    let static_base = min_vaddr ?? 0u64
+    meta.static_base = static_base
+
+    // Read each PT_NOTE segment in live memory to extract `.note.gnu.build-id`.
+    for ph in phdrs {
+        if ph.p_type == 4u32 && ph.p_filesz > 0u64 && ph.p_filesz <= 8192u64 {
+            let note_va = if hdr.is_pie || runtime_base != static_base {
+                runtime_base.wrapping_add(ph.p_vaddr.wrapping_sub(static_base))
+            } else {
+                ph.p_vaddr
+            }
+            let note_bytes = match try conn.read_memory(note_va, ph.p_filesz) {
+                .Ok(b) => b,
+                .Err(_) => {
+                    // Fallback to offset-based read relative to ELF header base.
+                    match try conn.read_memory(runtime_base.wrapping_add(ph.p_offset), ph.p_filesz) {
+                        .Ok(b2) => b2,
+                        .Err(_) => continue,
+                    }
+                }
+            }
+            if parse_elf_notes_build_id(note_bytes) is .Some(bid) {
+                meta.build_id = bid
+                break
+            }
+        }
+    }
+    .Some(move meta)
+}
+
+/// Reads an ELF64 image's metadata from a local file path (up to 64KB header/notes prefix).
+priv fn read_local_elf_meta(path: str) -> Option<ParsedElfMeta> needs { std.sys.Fs } {
+    let bytes = match try std.sys.Fs.read_regular_bounded(path, 262144u64) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    parse_elf64_image_bytes(bytes.view_of())
+}
+
+/// Reads live ELF64 metadata via positional `pread` on `/proc/<pid>/mem` (or an offline mem image).
+priv fn read_elf_meta_from_mem_fd(fd: std.os.Fd, runtime_base: u64) -> Option<ParsedElfMeta> needs { std.sys.Fs } {
+    let hdr_bytes = match try std.sys.Fs.read_exact_at(fd, runtime_base, 64u64) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let hdr = match parse_elf64_header(hdr_bytes) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    let table_size = hdr.e_phnum * hdr.e_phentsize
+    if table_size == 0u64 || table_size > 16384u64 {
+        return .Some(ParsedElfMeta { arch: hdr.arch, is_pie: hdr.is_pie })
+    }
+    let phdr_bytes = match try std.sys.Fs.read_exact_at(fd, runtime_base.wrapping_add(hdr.e_phoff), table_size) {
+        .Ok(b) => b,
+        .Err(_) => return .Some(ParsedElfMeta { arch: hdr.arch, is_pie: hdr.is_pie }),
+    }
+    let phdrs = parse_elf64_phdrs(phdr_bytes, hdr.e_phentsize, hdr.e_phnum)
+
+    let meta = ParsedElfMeta { arch: hdr.arch, is_pie: hdr.is_pie }
+    let min_vaddr: Option<u64> = .None
+    let load_idx: u64 = 0u64
+    for ph in phdrs {
+        if ph.p_type == 1u32 {
+            let aligned_va = ph.p_vaddr & ~0xfffu64
+            min_vaddr = match min_vaddr {
+                .None => .Some(aligned_va),
+                .Some(cur) => if aligned_va < cur { .Some(aligned_va) } else { .Some(cur) },
+            }
+            meta.segments.push(yastreb.SegmentInfo {
+                name: "PT_LOAD[$load_idx]",
+                static_va: ph.p_vaddr,
+                mem_size: ph.p_memsz,
+                file_offset: ph.p_offset,
+                file_size: ph.p_filesz,
+                perms: elf_pflags_to_perms(ph.p_flags),
+            })
+            load_idx += 1u64
+        }
+    }
+    let static_base = min_vaddr ?? 0u64
+    meta.static_base = static_base
+
+    for ph in phdrs {
+        if ph.p_type == 4u32 && ph.p_filesz > 0u64 && ph.p_filesz <= 8192u64 {
+            let note_va = if hdr.is_pie || runtime_base != static_base {
+                runtime_base.wrapping_add(ph.p_vaddr.wrapping_sub(static_base))
+            } else {
+                ph.p_vaddr
+            }
+            if (try std.sys.Fs.read_exact_at(fd, note_va, ph.p_filesz)) is .Ok(nb) {
+                if parse_elf_notes_build_id(nb) is .Some(bid) {
+                    meta.build_id = bid
+                    break
+                }
+            }
+        }
+    }
+    .Some(move meta)
+}
+
+/// Verifies that a local binary's build-ID matches the live remote build-ID, failing with
+/// `BINARY_MISMATCH_ERROR` when both are non-empty and disagree.
+pub fn verify_binary_build_id(
+    module: str,
+    local_build_id: str,
+    live_build_id: str,
+) fails { yastreb.YastrebError } {
+    let exp = std.text.ascii_lower_str(local_build_id.trim())
+    let act = std.text.ascii_lower_str(live_build_id.trim())
+    if !exp.is_empty() && !act.is_empty() && exp != act {
+        fail yastreb.YastrebError.binary_mismatch(module, exp, act)
+    }
+}
+
+priv fn compute_signed_slide(runtime_base: u64, static_base: u64) -> Option<i64> {
+    if runtime_base >= static_base {
+        let diff = runtime_base - static_base
+        if diff <= 9223372036854775807u64 { .Some(diff.to_i64()) } else { .None }
+    } else {
+        let diff = static_base - runtime_base
+        if diff <= 9223372036854775807u64 { .Some(0i64 - diff.to_i64()) } else { .None }
+    }
+}
+
+/// Groups `/proc/<pid>/maps` entries into per-module [[yastreb.ModuleInfo]] records
+/// (covering executables, shared libraries, and `[vdso]`, excluding `[heap]`/`[stack]`/anonymous).
+priv fn group_modules_from_entries(
+    entries: Vec<ProcMapEntry>,
+    default_arch: yastreb.ArchKind,
+) -> Vec<yastreb.ModuleInfo> {
+    let modules: Vec<yastreb.ModuleInfo> = []
+    for ent in entries {
+        let p = strip_deleted_suffix(ent.pathname)
+        if p.is_empty() || p == "[heap]" || p == "[stack]" || p.starts_with("[stack:") || p == "[vvar]" || p == "[vsyscall]" {
+            continue
+        }
+        let found_idx: Option<u64> = .None
+        for i in 0u64..modules.len() {
+            if modules[i].path == p {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        match found_idx {
+            .Some(idx) => {
+                let cur_base = modules[idx].runtime_base ?? ent.start
+                let new_base = if ent.start < cur_base { ent.start } else { cur_base }
+                let cur_end = cur_base.wrapping_add(modules[idx].size)
+                let new_end = if ent.end > cur_end { ent.end } else { cur_end }
+                modules[idx].runtime_base = .Some(new_base)
+                modules[idx].size = new_end - new_base
+                modules[idx].slide = compute_signed_slide(new_base, modules[idx].static_base)
+            }
+            .None => {
+                let name = path_basename(p)
+                let seg_size = ent.end - ent.start
+                modules.push(yastreb.ModuleInfo {
+                    name,
+                    path: p,
+                    build_uuid: "",
+                    format: "elf",
+                    arch: default_arch,
+                    static_base: 0u64,
+                    runtime_base: .Some(ent.start),
+                    size: seg_size,
+                    slide: compute_signed_slide(ent.start, 0u64),
+                    confidence: .VerifiedLive,
+                })
+            }
+        }
+    }
+    move modules
+}
+
+priv fn apply_elf_meta_to_module(mut m: yastreb.ModuleInfo, meta: ParsedElfMeta) {
+    if meta.arch != .Unknown {
+        m.arch = meta.arch
+    }
+    if !meta.build_id.is_empty() {
+        m.build_uuid = meta.build_id.clone()
+    }
+    m.static_base = meta.static_base
+    if !meta.segments.is_empty() {
+        m.segments = meta.segments.clone()
+    }
+    if m.runtime_base is .Some(rb) {
+        m.slide = compute_signed_slide(rb, m.static_base)
+    }
+}
+
+priv fn merge_svr4_libraries(
+    mut modules: Vec<yastreb.ModuleInfo>,
+    libs: Vec<Svr4Library>,
+    default_arch: yastreb.ArchKind,
+) {
+    for lib in libs {
+        if lib.name.is_empty() { continue }
+        let matched = for m in mut modules {
+            if m.path == lib.name || m.name == path_basename(lib.name) {
+                if lib.l_addr != 0u64 && m.runtime_base is .None {
+                    m.runtime_base = .Some(lib.l_addr)
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched && lib.l_addr != 0u64 {
+            modules.push(yastreb.ModuleInfo {
+                name: path_basename(lib.name),
+                path: lib.name.clone(),
+                build_uuid: "",
+                format: "elf",
+                arch: default_arch,
+                static_base: 0u64,
+                runtime_base: .Some(lib.l_addr),
+                size: 0x1000u64,
+                slide: compute_signed_slide(lib.l_addr, 0u64),
+                confidence: .VerifiedLive,
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LinuxProvider Implementation
+// ---------------------------------------------------------------------------
+
+/// Linux runtime provider supporting `linux-gdb` (GDB RSP over TCP/Unix) and `linux-proc`
+/// (`/proc/<pid>/maps` + `/proc/<pid>/mem` or offline maps/backing evidence).
 pub struct LinuxProvider {
     pub config: yastreb.ProviderConfig,
     pub arch: yastreb.ArchMeta,
+    pub auxv: Option<LinuxAuxv> = .None,
+    pub pac_masks: Option<ArmPacMasks> = .None,
+    pub cached_regions: Vec<yastreb.MemoryRegion> = [],
+    pub cached_modules: Vec<yastreb.ModuleInfo> = [],
 }
 
 pub fn LinuxProvider.from_config(config: yastreb.ProviderConfig) -> LinuxProvider
@@ -13,48 +902,517 @@ pub fn LinuxProvider.from_config(config: yastreb.ProviderConfig) -> LinuxProvide
 {
     let arch = match config.arch_override {
         .Some(.Arm64) | .Some(.Arm64e) => yastreb.ArchMeta.arm64_linux(),
+        .Some(.Riscv64) => yastreb.ArchMeta {
+            arch: .Riscv64,
+            endian: .Little,
+            pointer_bits: 64u8,
+            va_bits: 48u8,
+            page_size: 4096u64,
+            insn_align: 2u64,
+            os: "linux",
+            abi: "sysv-riscv64",
+        },
         _ => yastreb.ArchMeta.x86_64_linux(),
     }
     LinuxProvider { config: config.clone(), arch }
+}
+
+priv fn LinuxProvider.rsp_endpoint(p: LinuxProvider) -> Option<yastreb.transport.rsp.RspEndpoint> {
+    yastreb.transport.rsp.RspEndpoint.from_config(p.config)
+}
+
+priv fn LinuxProvider.apply_auxv(mut p: LinuxProvider, aux: LinuxAuxv) {
+    if aux.at_pagesz is .Some(pg) {
+        if pg >= 4096u64 {
+            p.arch.page_size = pg
+        }
+    }
+    if (p.arch.arch == .Arm64 || p.arch.arch == .Arm64e) && auxv_has_aarch64_pac(aux) {
+        p.arch.has_pac = true
+    }
+    p.auxv = .Some(aux.clone())
+}
+
+/// Probes `qXfer:auxv:read` and `qXfer:features:read:target.xml` (plus AArch64 `pauth` masks)
+/// over an active GDB RSP connection.
+priv fn LinuxProvider.probe_rsp_metadata(
+    mut p: LinuxProvider,
+    mut conn: yastreb.transport.rsp.RspConn,
+) needs { std.sys.Net } {
+    if (try conn.xfer_read_text("features", "target.xml")) is .Ok(xml) {
+        let (arch_opt, dmask_reg, cmask_reg) = parse_target_xml_hints(xml)
+        if p.config.arch_override is .None {
+            if arch_opt is .Some(detected) {
+                if detected == .Arm64 {
+                    p.arch = yastreb.ArchMeta.arm64_linux()
+                } else if detected == .X8664 {
+                    p.arch = yastreb.ArchMeta.x86_64_linux()
+                } else {
+                    p.arch.arch = detected
+                }
+            }
+        }
+        // Query AArch64 pointer authentication masks (`pauth_dmask`/`pauth_cmask`) when exposed.
+        match (dmask_reg, cmask_reg) {
+            (.Some(dr), .Some(cr)) => {
+                let dm = (try conn.read_register_u64(dr)).ok() ?? 0u64
+                let cm = (try conn.read_register_u64(cr)).ok() ?? 0u64
+                if dm != 0u64 || cm != 0u64 {
+                    p.arch.has_pac = true
+                    p.pac_masks = .Some(ArmPacMasks { data_mask: dm, insn_mask: cm })
+                }
+            }
+            (.Some(dr), .None) => {
+                let dm = (try conn.read_register_u64(dr)).ok() ?? 0u64
+                if dm != 0u64 {
+                    p.arch.has_pac = true
+                    p.pac_masks = .Some(ArmPacMasks { data_mask: dm, insn_mask: dm })
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if (try conn.xfer_read("auxv", "")) is .Ok(aux_bytes) {
+        let aux = parse_auxv(aux_bytes)
+        p.apply_auxv(aux)
+    }
+}
+
+priv fn LinuxProvider.fetch_rsp_maps_entries(
+    p: LinuxProvider,
+    mut conn: yastreb.transport.rsp.RspConn,
+) -> Option<Vec<ProcMapEntry>> needs { std.sys.Net } {
+    if p.config.pid is .Some(pid) {
+        if (try conn.vfile_read_all("/proc/$pid/maps")) is .Ok(bs) {
+            let txt = std.text.from_utf8_lossy(bs)
+            let entries = parse_proc_map_entries(txt)
+            if !entries.is_empty() { return .Some(move entries) }
+        }
+    }
+    if (try conn.vfile_read_all("/proc/self/maps")) is .Ok(bs) {
+        let txt = std.text.from_utf8_lossy(bs)
+        let entries = parse_proc_map_entries(txt)
+        if !entries.is_empty() { return .Some(move entries) }
+    }
+    .None
+}
+
+priv fn LinuxProvider.resolve_proc_maps_text(p: LinuxProvider) -> Option<str>
+    needs { std.sys.Fs }
+    fails { yastreb.YastrebError }
+{
+    if p.config.evidence_dir is .Some(dir) {
+        if (try std.sys.Fs.stat(dir)) is .Ok(st) {
+            if st.kind == .File {
+                let txt = try { std.sys.Fs.read_text(dir)? } catch {
+                    std.sys.IoError { kind, path } => fail yastreb.YastrebError.io("failed reading maps file '$path': $kind"),
+                    std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in maps file '$dir' at byte $at"),
+                }
+                return .Some(txt)
+            }
+        }
+        let cand1 = std.path.join(dir, "maps")
+        if (try std.sys.Fs.exists(cand1)).ok() ?? false {
+            let txt = try { std.sys.Fs.read_text(cand1)? } catch {
+                std.sys.IoError { kind, path } => fail yastreb.YastrebError.io("failed reading '$path': $kind"),
+                std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in '$cand1' at byte $at"),
+            }
+            return .Some(txt)
+        }
+        let cand2 = std.path.join(dir, "proc_maps")
+        if (try std.sys.Fs.exists(cand2)).ok() ?? false {
+            let txt = try { std.sys.Fs.read_text(cand2)? } catch {
+                std.sys.IoError { kind, path } => fail yastreb.YastrebError.io("failed reading '$path': $kind"),
+                std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in '$cand2' at byte $at"),
+            }
+            return .Some(txt)
+        }
+    }
+    if p.config.pid is .Some(pid) {
+        let proc_maps = "/proc/$pid/maps"
+        let txt = try { std.sys.Fs.read_text(proc_maps)? } catch {
+            std.sys.IoError { kind, path } => fail yastreb.YastrebError.io("failed reading '$path': $kind"),
+            std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in '$proc_maps' at byte $at"),
+        }
+        return .Some(txt)
+    }
+    if p.config.binary_path is .Some(bp) {
+        if bp.ends_with("maps") || bp.ends_with(".maps") {
+            let txt = try { std.sys.Fs.read_text(bp)? } catch {
+                std.sys.IoError { kind, path } => fail yastreb.YastrebError.io("failed reading '$path': $kind"),
+                std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in '$bp' at byte $at"),
+            }
+            return .Some(txt)
+        }
+    }
+    .None
+}
+
+priv fn LinuxProvider.resolve_proc_mem_path(p: LinuxProvider) -> Option<str> needs { std.sys.Fs } {
+    if p.config.evidence_dir is .Some(dir) {
+        let mem_file = std.path.join(dir, "mem")
+        if (try std.sys.Fs.exists(mem_file)).ok() ?? false {
+            return .Some(mem_file)
+        }
+    }
+    if p.config.pid is .Some(pid) {
+        let proc_mem = "/proc/$pid/mem"
+        if (try std.sys.Fs.exists(proc_mem)).ok() ?? false {
+            return .Some(proc_mem)
+        }
+    }
+    .None
+}
+
+priv fn LinuxProvider.resolve_backing_file_for_module(p: LinuxProvider, mod_path: str) -> Option<str> needs { std.sys.Fs } {
+    if !mod_path.is_empty() && !mod_path.starts_with("[") {
+        if (try std.sys.Fs.exists(mod_path)).ok() ?? false {
+            return .Some(mod_path.clone())
+        }
+    }
+    let bname = path_basename(mod_path)
+    if p.config.evidence_dir is .Some(dir) {
+        let cand = std.path.join(dir, bname)
+        if (try std.sys.Fs.exists(cand)).ok() ?? false {
+            return .Some(cand)
+        }
+    }
+    if p.config.binary_path is .Some(bp) {
+        if (try std.sys.Fs.exists(bp)).ok() ?? false {
+            if path_basename(bp) == bname || mod_path.is_empty() {
+                return .Some(bp.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Checks if `p.config.binary_path` (when configured as a local ELF binary) agrees with the live
+/// remote ELF build-ID for the matching module; fails with `BINARY_MISMATCH_ERROR` if they differ.
+pub fn LinuxProvider.verify_local_binary_match(mut p: LinuxProvider, local_path: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    let local_meta = match read_local_elf_meta(local_path) {
+        .Some(m) => m,
+        .None => fail yastreb.YastrebError.parse("failed to parse local ELF binary '$local_path'"),
+    }
+    if local_meta.build_id.is_empty() {
+        return
+    }
+    let modules = if p.cached_modules.is_empty() { p.get_modules()? } else { p.cached_modules.clone() }
+    let target_name = path_basename(local_path)
+    for m in modules {
+        if m.name == target_name || m.path == local_path {
+            verify_binary_build_id(m.name, local_meta.build_id, m.build_uuid)?
+            return
+        }
+    }
+    // If no exact name match, check against the first file-backed module (main executable).
+    if !modules.is_empty() {
+        verify_binary_build_id(modules[0u64].name, local_meta.build_id, modules[0u64].build_uuid)?
+    }
 }
 
 pub fn LinuxProvider.get_memory_map(mut p: LinuxProvider) -> Vec<yastreb.MemoryRegion>
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("LinuxProvider.get_memory_map not yet implemented for ${p.config.target}")
+    if p.rsp_endpoint() is .Some(ep) {
+        let conn = yastreb.transport.rsp.RspConn.connect(ep)?
+        defer conn.close()
+        let regions: Vec<yastreb.MemoryRegion> = match p.fetch_rsp_maps_entries(mut conn) {
+            .Some(entries) => entries_to_memory_regions(entries),
+            .None => {
+                let xml = conn.xfer_read_text("memory-map", "")?
+                parse_gdb_memory_map_xml(xml)
+            }
+        }
+        p.cached_regions = regions.clone()
+        return move regions
+    }
+
+    if p.resolve_proc_maps_text()? is .Some(maps_txt) {
+        let regions = parse_proc_maps(maps_txt)
+        p.cached_regions = regions.clone()
+        return move regions
+    }
+
+    // Standalone local ELF binary fallback (exposes PT_LOAD segments as static_va regions).
+    if p.config.binary_path is .Some(bp) {
+        if read_local_elf_meta(bp) is .Some(meta) {
+            let regions: Vec<yastreb.MemoryRegion> = []
+            let bname = path_basename(bp)
+            for seg in meta.segments {
+                regions.push(yastreb.MemoryRegion {
+                    start: seg.static_va,
+                    end: seg.static_va.wrapping_add(seg.mem_size),
+                    space: .StaticVa,
+                    perms: seg.perms.clone(),
+                    file_offset: seg.file_offset,
+                    module: .Some(bname.clone()),
+                    segment: .Some(seg.name.clone()),
+                    tag: .Some(bp.clone()),
+                    confidence: .VerifiedStatic,
+                })
+            }
+            p.cached_regions = regions.clone()
+            return move regions
+        }
+    }
+
+    fail yastreb.YastrebError.provider("LinuxProvider has neither GDB RSP endpoint nor /proc maps source for ${p.config.target}")
 }
 
 pub fn LinuxProvider.get_modules(mut p: LinuxProvider) -> Vec<yastreb.ModuleInfo>
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("LinuxProvider.get_modules not yet implemented for ${p.config.target}")
+    if p.rsp_endpoint() is .Some(ep) {
+        let conn = yastreb.transport.rsp.RspConn.connect(ep)?
+        defer conn.close()
+
+        p.probe_rsp_metadata(mut conn)
+        let entries = p.fetch_rsp_maps_entries(mut conn) ?? []
+        if !entries.is_empty() {
+            p.cached_regions = entries_to_memory_regions(entries)
+        }
+        let modules = group_modules_from_entries(entries, p.arch.arch)
+
+        if (try conn.xfer_read_text("libraries-svr4", "")) is .Ok(svr4_xml) {
+            let libs = parse_svr4_libraries_xml(svr4_xml)
+            merge_svr4_libraries(mut modules, libs, p.arch.arch)
+        }
+
+        // Ensure [vdso] from AT_SYSINFO_EHDR is represented if not already in maps.
+        if p.auxv is .Some(aux) {
+            if aux.at_sysinfo_ehdr is .Some(vdso_addr) {
+                if vdso_addr != 0u64 {
+                    let has_vdso = for m in modules {
+                        if m.name == "[vdso]" || m.runtime_base == .Some(vdso_addr) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !has_vdso {
+                        modules.push(yastreb.ModuleInfo {
+                            name: "[vdso]",
+                            path: "[vdso]",
+                            build_uuid: "",
+                            format: "elf",
+                            arch: p.arch.arch,
+                            static_base: 0u64,
+                            runtime_base: .Some(vdso_addr),
+                            size: p.arch.page_size,
+                            slide: compute_signed_slide(vdso_addr, 0u64),
+                            confidence: .VerifiedLive,
+                        })
+                    }
+                }
+            }
+        }
+
+        // Read live remote ELF headers & `.note.gnu.build-id` from each module's mapped base.
+        for m in mut modules {
+            if m.runtime_base is .Some(rb) {
+                if read_remote_elf_meta_via_rsp(mut conn, rb) is .Some(meta) {
+                    apply_elf_meta_to_module(mut m, meta)
+                }
+            }
+        }
+        p.cached_modules = modules.clone()
+        return move modules
+    }
+
+    // Local `/proc/<pid>/maps` or offline evidence mode.
+    if p.resolve_proc_maps_text()? is .Some(maps_txt) {
+        let entries = parse_proc_map_entries(maps_txt)
+        p.cached_regions = entries_to_memory_regions(entries)
+        let modules = group_modules_from_entries(entries, p.arch.arch)
+
+        // Probe `/proc/<pid>/auxv` or `<evidence_dir>/auxv` when available.
+        let aux_path_opt: Option<str> = match p.config.evidence_dir {
+            .Some(dir) => .Some(std.path.join(dir, "auxv")),
+            .None => match p.config.pid {
+                .Some(pid) => .Some("/proc/$pid/auxv"),
+                .None => .None,
+            },
+        }
+        if aux_path_opt is .Some(ap) {
+            if (try std.sys.Fs.read(ap)) is .Ok(aux_bytes) {
+                p.apply_auxv(parse_auxv(aux_bytes))
+            }
+        }
+
+        // Enrich each module with ELF build-ID & segments from `/proc/<pid>/mem` or backing files.
+        let mem_path_opt = p.resolve_proc_mem_path()
+        for m in mut modules {
+            let enriched = false
+            if mem_path_opt is .Some(mp) {
+                if m.runtime_base is .Some(rb) {
+                    if (try std.sys.Fs.open(mp, .Read)) is .Ok(fd) {
+                        defer std.sys.Fs.close_quiet(move fd)
+                        if read_elf_meta_from_mem_fd(fd, rb) is .Some(meta) {
+                            apply_elf_meta_to_module(mut m, meta)
+                            enriched = true
+                        }
+                    }
+                }
+            }
+            if !enriched {
+                if p.resolve_backing_file_for_module(m.path) is .Some(bf) {
+                    if read_local_elf_meta(bf) is .Some(meta) {
+                        apply_elf_meta_to_module(mut m, meta)
+                    }
+                }
+            }
+        }
+        p.cached_modules = modules.clone()
+        return move modules
+    }
+
+    if p.config.binary_path is .Some(bp) {
+        if read_local_elf_meta(bp) is .Some(meta) {
+            let mod_info = yastreb.ModuleInfo {
+                name: path_basename(bp),
+                path: bp.clone(),
+                build_uuid: meta.build_id.clone(),
+                format: "elf",
+                arch: if meta.arch != .Unknown { meta.arch } else { p.arch.arch },
+                static_base: meta.static_base,
+                segments: meta.segments.clone(),
+                confidence: .VerifiedStatic,
+            }
+            let modules: Vec<yastreb.ModuleInfo> = [move mod_info]
+            p.cached_modules = modules.clone()
+            return move modules
+        }
+    }
+
+    fail yastreb.YastrebError.provider("LinuxProvider cannot resolve modules for ${p.config.target}")
 }
 
-pub fn LinuxProvider.read_bytes(mut p: LinuxProvider, _space: yastreb.AddressSpace, _addr: u64, _len: u64) -> Vec<u8>
+pub fn LinuxProvider.read_bytes(mut p: LinuxProvider, space: yastreb.AddressSpace, addr: u64, len: u64) -> Vec<u8>
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("LinuxProvider.read_bytes not yet implemented for ${p.config.target}")
+    if len == 0u64 { return [] }
+
+    // Direct local file read for `.File` when binary_path is known and no live mapping is requested.
+    if space == .File {
+        if p.config.binary_path is .Some(bp) {
+            let fd = try { std.sys.Fs.open(bp, .Read)? } catch {
+                e => fail yastreb.YastrebError.from_io(e, "open binary '$bp'"),
+            }
+            defer std.sys.Fs.close_quiet(move fd)
+            return try { std.sys.Fs.read_exact_at(fd, addr, len)? } catch {
+                e => fail yastreb.YastrebError.from_io(e, "read file offset ${yastreb.format_hex_u64(addr)} in '$bp'"),
+            }
+        }
+    }
+
+    let target_va: u64 = match space {
+        .RuntimeVa | .Gva => addr,
+        .StaticVa | .Rva | .File => {
+            let tr = p.translate(space, .RuntimeVa, addr)?
+            tr.output_value
+        }
+        .Gpa | .Hva => fail yastreb.YastrebError.space_mismatch(
+            "runtime_va",
+            space.as_str(),
+            "LinuxProvider does not directly access hypervisor physical/host spaces",
+        ),
+    }
+
+    if p.rsp_endpoint() is .Some(ep) {
+        let conn = yastreb.transport.rsp.RspConn.connect(ep)?
+        defer conn.close()
+        return conn.read_memory(target_va, len)?
+    }
+
+    // Local `/proc/<pid>/mem` or `<evidence_dir>/mem` positional read.
+    if p.resolve_proc_mem_path() is .Some(mp) {
+        if (try std.sys.Fs.open(mp, .Read)) is .Ok(fd) {
+            defer std.sys.Fs.close_quiet(move fd)
+            if (try std.sys.Fs.read_exact_at(fd, target_va, len)) is .Ok(bs) {
+                return move bs
+            }
+        }
+    }
+
+    // Offline backing-file fallback using parsed `/proc/<pid>/maps` regions.
+    let regions = if p.cached_regions.is_empty() { p.get_memory_map()? } else { p.cached_regions.clone() }
+    for mem_reg in regions {
+        if mem_reg.space == .RuntimeVa && mem_reg.contains_range(target_va, len) {
+            if mem_reg.tag is .Some(backing_hint) {
+                if p.resolve_backing_file_for_module(backing_hint) is .Some(bf) {
+                    let file_off = mem_reg.file_offset + (target_va - mem_reg.start)
+                    let fd = try { std.sys.Fs.open(bf, .Read)? } catch {
+                        e => fail yastreb.YastrebError.from_io(e, "open backing file '$bf'"),
+                    }
+                    defer std.sys.Fs.close_quiet(move fd)
+                    return try { std.sys.Fs.read_exact_at(fd, file_off, len)? } catch {
+                        e => fail yastreb.YastrebError.from_io(e, "read backing file '$bf' at ${yastreb.format_hex_u64(file_off)}"),
+                    }
+                }
+            }
+        }
+    }
+
+    fail yastreb.YastrebError.unmapped_address(
+        yastreb.format_hex_u64(target_va),
+        space.as_str(),
+        "unable to read $len bytes from Linux target ${p.config.target}",
+    )
 }
 
 pub fn LinuxProvider.translate(
     mut p: LinuxProvider,
-    _from_space: yastreb.AddressSpace,
-    _to_space: yastreb.AddressSpace,
-    _addr: u64,
+    from_space: yastreb.AddressSpace,
+    to_space: yastreb.AddressSpace,
+    addr: u64,
 ) -> yastreb.TranslationResult
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("LinuxProvider.translate not yet implemented for ${p.config.target}")
+    let modules = if p.cached_modules.is_empty() { p.get_modules()? } else { p.cached_modules.clone() }
+    let regions = if p.cached_regions.is_empty() {
+        (try p.get_memory_map()).ok() ?? []
+    } else {
+        p.cached_regions.clone()
+    }
+    let tr = yastreb.translate_address_from_data(from_space, to_space, addr, modules, regions)?
+    tr.page_size = p.arch.page_size
+    move tr
 }
 
 pub fn LinuxProvider.get_arch_meta(mut p: LinuxProvider) -> yastreb.ArchMeta
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
+    if p.auxv is .None {
+        if p.rsp_endpoint() is .Some(ep) {
+            if (try yastreb.transport.rsp.RspConn.connect(ep)) is .Ok(conn) {
+                defer conn.close()
+                p.probe_rsp_metadata(mut conn)
+            }
+        } else {
+            let aux_path_opt: Option<str> = match p.config.evidence_dir {
+                .Some(dir) => .Some(std.path.join(dir, "auxv")),
+                .None => match p.config.pid {
+                    .Some(pid) => .Some("/proc/$pid/auxv"),
+                    .None => .None,
+                },
+            }
+            if aux_path_opt is .Some(ap) {
+                if (try std.sys.Fs.read(ap)) is .Ok(aux_bytes) {
+                    p.apply_auxv(parse_auxv(aux_bytes))
+                }
+            }
+        }
+    }
     p.arch.clone()
 }
 
@@ -62,19 +1420,57 @@ pub fn LinuxProvider.get_registers(mut p: LinuxProvider) -> yastreb.RegisterSet
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("LinuxProvider.get_registers not yet implemented for ${p.config.target}")
+    if p.rsp_endpoint() is .Some(ep) {
+        let conn = yastreb.transport.rsp.RspConn.connect(ep)?
+        defer conn.close()
+        if p.auxv is .None && p.config.arch_override is .None {
+            p.probe_rsp_metadata(mut conn)
+        }
+        let raw = conn.read_registers_raw()?
+        return yastreb.transport.rsp.parse_registers_for_arch(p.arch.arch, raw)?
+    }
+
+    if p.config.evidence_dir is .Some(dir) {
+        let reg_path = std.path.join(dir, "registers.json")
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(reg_path)
+        if txt_opt is .Some(txt) {
+            return yastreb.decode_json<yastreb.RegisterSet>(txt)?
+        }
+    }
+
+    fail yastreb.YastrebError.unsupported(
+        "live register reads in LinuxProvider require a GDB RSP endpoint (linux:gdb://...) or offline registers.json",
+    )
 }
 
 pub fn LinuxProvider.get_target_identity(mut p: LinuxProvider) -> yastreb.TargetIdentity
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
+    let main_uuid: Option<str> = .None
+    let proc_name: Option<str> = .None
+    let modules = if p.cached_modules.is_empty() {
+        (try p.get_modules()).ok() ?? []
+    } else {
+        p.cached_modules.clone()
+    }
+    for m in modules {
+        if !m.name.starts_with("[") {
+            proc_name = .Some(m.name.clone())
+            if !m.build_uuid.is_empty() {
+                main_uuid = .Some(m.build_uuid.clone())
+            }
+            break
+        }
+    }
     yastreb.TargetIdentity {
         target: p.config.target.clone(),
         provider_kind: "linux",
         os: "linux",
         arch: p.arch.arch,
         pid: p.config.pid,
+        process_name: proc_name,
+        main_build_uuid: main_uuid,
     }
 }
 
@@ -83,7 +1479,7 @@ pub fn LinuxProvider.classify_address(mut p: LinuxProvider, space: yastreb.Addre
     fails { yastreb.YastrebError }
 {
     let regions = p.get_memory_map()?
-    let modules = p.get_modules()?
+    let modules = (try p.get_modules()).ok() ?? []
     yastreb.classify_address_from_data(space, addr, regions, modules)
 }
 
@@ -91,10 +1487,11 @@ pub fn LinuxProvider.capture_snapshot(mut p: LinuxProvider, epoch: u64) -> yastr
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    let identity = p.get_target_identity()?
     let arch = p.get_arch_meta()?
     let regions = p.get_memory_map()?
     let modules = p.get_modules()?
+    let identity = p.get_target_identity()?
+    let regs: Option<yastreb.RegisterSet> = (try p.get_registers()).ok()
     yastreb.SnapshotRecord {
         epoch,
         target: identity.target.clone(),
@@ -103,5 +1500,6 @@ pub fn LinuxProvider.capture_snapshot(mut p: LinuxProvider, epoch: u64) -> yastr
         identity,
         regions,
         modules,
+        registers: regs,
     }
 }

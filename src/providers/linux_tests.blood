@@ -1,0 +1,463 @@
+/// Unit and loopback integration tests for `LinuxProvider` (`linux-gdb` & `linux-proc`),
+/// including `/proc/<pid>/maps`, `qXfer:auxv`, `qXfer:libraries-svr4`, AArch64 PAC masks,
+/// and live remote ELF `.note.gnu.build-id` extraction & `BINARY_MISMATCH_ERROR` detection.
+namespace yastreb.providers.linux_tests
+
+// ---------------------------------------------------------------------------
+// Synthetic Spec-Valid ELF64 Builder (with PT_LOAD + PT_NOTE NT_GNU_BUILD_ID)
+// ---------------------------------------------------------------------------
+
+priv fn build_synthetic_elf64(
+    e_type: u16,
+    e_machine: u16,
+    static_base: u64,
+    build_id_bytes: [u8],
+    code_bytes: [u8],
+) -> Vec<u8> {
+    // Layout:
+    // 0x000..0x040: Elf64_Ehdr (64 bytes)
+    // 0x040..0x0b0: 2 x Elf64_Phdr (PT_LOAD at +0x40, PT_NOTE at +0x78) = 112 bytes
+    // 0x100..0x140: PT_NOTE section (`NT_GNU_BUILD_ID`: 12B hdr + "GNU\0" + build_id)
+    // 0x200..0x240: code bytes inside PT_LOAD
+    let img = std.bytes.Bytes.zeroed(0x400u64)
+
+    // Elf64_Ehdr
+    img.set(0u64, 0x7fu8)
+    img.set(1u64, 'E')
+    img.set(2u64, 'L')
+    img.set(3u64, 'F')
+    img.set(4u64, 2u8) // ELFCLASS64
+    img.set(5u64, 1u8) // ELFDATA2LSB
+    img.set(6u64, 1u8) // EV_CURRENT
+    img.put_u16_le(16u64, e_type) // 2 = ET_EXEC, 3 = ET_DYN (PIE)
+    img.put_u16_le(18u64, e_machine) // 62 = x86_64, 183 = aarch64
+    img.put_u32_le(20u64, 1u32)
+    img.put_u64_le(32u64, 0x40u64) // e_phoff
+    img.put_u16_le(52u64, 64u16) // e_ehsize
+    img.put_u16_le(54u64, 56u16) // e_phentsize
+    img.put_u16_le(56u64, 2u16) // e_phnum
+
+    // Phdr[0]: PT_LOAD (covers 0x0..0x400, memsz 0x2000, r-x)
+    let p0: u64 = 0x40u64
+    img.put_u32_le(p0 + 0u64, 1u32) // PT_LOAD
+    img.put_u32_le(p0 + 4u64, 5u32) // PF_R | PF_X
+    img.put_u64_le(p0 + 8u64, 0u64) // p_offset
+    img.put_u64_le(p0 + 16u64, static_base) // p_vaddr
+    img.put_u64_le(p0 + 24u64, static_base) // p_paddr
+    img.put_u64_le(p0 + 32u64, 0x400u64) // p_filesz
+    img.put_u64_le(p0 + 40u64, 0x2000u64) // p_memsz
+    img.put_u64_le(p0 + 48u64, 0x1000u64) // p_align
+
+    // Phdr[1]: PT_NOTE at offset/vaddr +0x100
+    let note_len: u64 = 16u64 + build_id_bytes.len()
+    let p1: u64 = 0x78u64
+    img.put_u32_le(p1 + 0u64, 4u32) // PT_NOTE
+    img.put_u32_le(p1 + 4u64, 4u32) // PF_R
+    img.put_u64_le(p1 + 8u64, 0x100u64) // p_offset
+    img.put_u64_le(p1 + 16u64, static_base + 0x100u64) // p_vaddr
+    img.put_u64_le(p1 + 24u64, static_base + 0x100u64) // p_paddr
+    img.put_u64_le(p1 + 32u64, note_len) // p_filesz
+    img.put_u64_le(p1 + 40u64, note_len) // p_memsz
+    img.put_u64_le(p1 + 48u64, 4u64) // p_align
+
+    // PT_NOTE contents: Elf64_Nhdr (namesz=4, descsz=len, type=3 NT_GNU_BUILD_ID) + "GNU\0" + build_id
+    let noff: u64 = 0x100u64
+    img.put_u32_le(noff + 0u64, 4u32)
+    img.put_u32_le(noff + 4u64, build_id_bytes.len().to_u32())
+    img.put_u32_le(noff + 8u64, 3u32) // NT_GNU_BUILD_ID
+    img.set(noff + 12u64, 'G')
+    img.set(noff + 13u64, 'N')
+    img.set(noff + 14u64, 'U')
+    img.set(noff + 15u64, 0u8)
+    for i in 0u64..build_id_bytes.len() {
+        img.set(noff + 16u64 + i, build_id_bytes[i])
+    }
+
+    // Code payload at +0x200
+    for i in 0u64..code_bytes.len() {
+        img.set(0x200u64 + i, code_bytes[i])
+    }
+
+    std.bytes.Bytes.into_vec(move img)
+}
+
+// ---------------------------------------------------------------------------
+// Mock GDB RSP Server Wire Helpers (test-only)
+// ---------------------------------------------------------------------------
+
+priv fn gdb_read_byte(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<u8> needs { std.sys.Net } {
+    while rx.is_empty() {
+        let n = match try std.sys.Net.recv_upto(fd, mut rx, 4096u64) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if n == 0u64 { return .None }
+    }
+    let bs: [u8] = rx.view_of()
+    let b = bs[0u64]
+    rx.consume(1u64)
+    .Some(b)
+}
+
+priv fn gdb_read_packet(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    loop {
+        let b = match gdb_read_byte(fd, mut rx) {
+            .Some(ch) => ch,
+            .None => return .None,
+        }
+        if b != 0x24u8 { continue }
+        let payload: Vec<u8> = []
+        loop {
+            let nb = match gdb_read_byte(fd, mut rx) {
+                .Some(ch) => ch,
+                .None => return .None,
+            }
+            if nb == 0x23u8 { break }
+            payload.push(nb)
+        }
+        let _ = gdb_read_byte(fd, mut rx)
+        let _ = gdb_read_byte(fd, mut rx)
+        return .Some(std.text.from_utf8_lossy(payload))
+    }
+}
+
+priv fn gdb_send_packet(fd: std.os.Fd, payload: [u8], ack_mode: bool, mut rx: std.bytes.Bytes) needs { std.sys.Net } {
+    let frame = yastreb.transport.rsp.frame_packet(payload)
+    let _ = try std.sys.Net.send(fd, frame)
+    if ack_mode {
+        let _ = gdb_read_byte(fd, mut rx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Unit Tests
+// ---------------------------------------------------------------------------
+
+test "Linux /proc/maps parser handles PIE, shared libs with spaces, heap, stack, vdso, anonymous" {
+    let sample = "555555554000-555555556000 r-xp 00000000 08:01 1001 /usr/local/bin/demo\n"
+    sample.push("555555556000-555555557000 rw-p 00002000 08:01 1001 /usr/local/bin/demo\n")
+    sample.push("555555570000-555555591000 rw-p 00000000 00:00 0 [heap]\n")
+    sample.push("7ffff7dd0000-7ffff7df0000 r-xp 00000000 08:01 2002 /opt/my libs/libfoo.so (deleted)\n")
+    sample.push("7ffff7a00000-7ffff7a10000 rw-p 00000000 00:00 0\n")
+    sample.push("7ffff7fc3000-7ffff7fc5000 r-xp 00000000 00:00 0 [vdso]\n")
+    sample.push("7ffffffde000-7ffffffff000 rw-p 00000000 00:00 0 [stack]\n")
+
+    let regions = yastreb.providers.linux.parse_proc_maps(sample)
+    assert regions.len() == 7u64
+    assert regions[0u64].start == 0x5555_5555_4000u64 && regions[0u64].perms == "r-x"
+    assert regions[0u64].module == .Some("demo")
+    assert regions[2u64].tag == .Some("heap") && regions[2u64].module == .Some("[heap]")
+    assert regions[3u64].module == .Some("libfoo.so")
+    assert regions[3u64].tag == .Some("/opt/my libs/libfoo.so")
+    assert regions[4u64].module is .None && regions[4u64].tag == .Some("anonymous")
+    assert regions[5u64].tag == .Some("vdso")
+    assert regions[6u64].tag == .Some("stack")
+}
+
+test "Linux auxv, NT_ARM_PAC_MASK, SVR4 XML, GDB memory-map XML, and ELF build-ID mismatch detection" {
+    // Auxv binary: AT_PAGESZ=16384, AT_BASE=0x7f0000000000, AT_PHDR=0xaaaa00000040, AT_HWCAP=HWCAP_PACA, AT_SYSINFO_EHDR=0x7fff0000
+    let aux_buf = std.bytes.Bytes.new()
+    aux_buf.push_u64_le(6u64); aux_buf.push_u64_le(16384u64)
+    aux_buf.push_u64_le(7u64); aux_buf.push_u64_le(0x7f00_0000_0000u64)
+    aux_buf.push_u64_le(3u64); aux_buf.push_u64_le(0xaaaa_0000_0040u64)
+    aux_buf.push_u64_le(16u64); aux_buf.push_u64_le(0x4000_0000u64)
+    aux_buf.push_u64_le(33u64); aux_buf.push_u64_le(0x7fff_0000u64)
+    aux_buf.push_u64_le(0u64); aux_buf.push_u64_le(0u64)
+    let aux = yastreb.providers.linux.parse_auxv(aux_buf.view_of())
+    assert aux.at_pagesz == .Some(16384u64)
+    assert aux.at_base == .Some(0x7f00_0000_0000u64)
+    assert aux.at_phdr == .Some(0xaaaa_0000_0040u64)
+    assert aux.at_sysinfo_ehdr == .Some(0x7fff_0000u64)
+
+    // NT_ARM_PAC_MASK
+    let pac_buf = std.bytes.Bytes.new()
+    pac_buf.push_u64_le(0xff7f_0000_0000_0000u64)
+    pac_buf.push_u64_le(0xff7f_0000_0000_0000u64)
+    let masks = yastreb.providers.linux.parse_nt_arm_pac_mask(pac_buf.view_of())?
+    assert masks.data_mask == 0xff7f_0000_0000_0000u64
+    assert masks.insn_mask == 0xff7f_0000_0000_0000u64
+
+    // SVR4 XML & GDB memory-map XML
+    let svr4 = yastreb.providers.linux.parse_svr4_libraries_xml(
+        "<library-list-svr4 version=\"1.0\"><library name=\"/lib/libc.so.6\" lm=\"0x1\" l_addr=\"0x7ffff7dd0000\" l_ld=\"0x7ffff7df0000\"/></library-list-svr4>",
+    )
+    assert svr4.len() == 1u64 && svr4[0u64].name == "/lib/libc.so.6" && svr4[0u64].l_addr == 0x7fff_f7dd_0000u64
+
+    let mmap_xml = yastreb.providers.linux.parse_gdb_memory_map_xml(
+        "<memory-map><memory type=\"ram\" start=\"0x400000\" length=\"0x4000\"/></memory-map>",
+    )
+    assert mmap_xml.len() == 1u64 && mmap_xml[0u64].start == 0x40_0000u64 && mmap_xml[0u64].end == 0x40_4000u64
+
+    // Synthetic ELF64 with NT_GNU_BUILD_ID + mismatch detection
+    let bid_a: Vec<u8> = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let elf_a = build_synthetic_elf64(3u16, 183u16, 0u64, bid_a, [0xfdu8, 0x7bu8, 0xbfu8, 0xa9u8])
+    let meta = match yastreb.providers.linux.parse_elf64_image_bytes(elf_a) {
+        .Some(m) => m,
+        .None => fail yastreb.YastrebError.parse("expected synthetic ELF64 to parse"),
+    }
+    assert meta.arch == .Arm64 && meta.is_pie
+    assert meta.build_id == "deadbeef01020304"
+    assert meta.segments.len() == 1u64
+
+    // Matching build-ID succeeds; mismatched build-ID fails with BINARY_MISMATCH_ERROR!
+    yastreb.providers.linux.verify_binary_build_id("demo", "deadbeef01020304", meta.build_id)?
+    let mismatched = try {
+        yastreb.providers.linux.verify_binary_build_id("demo", "1111222233334444", meta.build_id)?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .BinaryMismatchError,
+    }
+    assert mismatched
+}
+
+// ---------------------------------------------------------------------------
+// Real Loopback `linux-gdb` Integration Test (Mock AArch64 gdbserver + Remote ELF Build-ID)
+// ---------------------------------------------------------------------------
+
+test "LinuxProvider linux-gdb loopback: vFile maps, auxv, PAC masks, remote ELF build-ID & BINARY_MISMATCH_ERROR" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "ylnx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let remote_bid: Vec<u8> = [0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9au8, 0xbcu8, 0xdeu8, 0xf0u8]
+        let wrong_bid: Vec<u8> = [0xffu8, 0xeeu8, 0xddu8, 0xccu8, 0xbbu8, 0xaau8, 0x99u8, 0x88u8]
+        let arm_code: Vec<u8> = [0xfdu8, 0x7bu8, 0xbfu8, 0xa9u8, 0xc0u8, 0x03u8, 0x5fu8, 0xd6u8]
+
+        let remote_elf = build_synthetic_elf64(3u16, 183u16, 0u64, remote_bid, arm_code)
+        let local_good_elf = build_synthetic_elf64(3u16, 183u16, 0u64, remote_bid, arm_code)
+        let local_bad_elf = build_synthetic_elf64(3u16, 183u16, 0u64, wrong_bid, arm_code)
+
+        let good_path = std.path.join(tmp.path(), "app_good")
+        let bad_path = std.path.join(tmp.path(), "app_bad")
+        std.sys.Fs.write(good_path, local_good_elf)?
+        std.sys.Fs.write(bad_path, local_bad_elf)?
+
+        let base_va: u64 = 0x0000_aaaa_0000_0000u64
+        let maps_text = "aaaa00000000-aaaa00002000 r-xp 00000000 08:01 101 /usr/bin/app_good\n"
+        maps_text.push("aaaa00010000-aaaa00020000 rw-p 00000000 00:00 0 [heap]\n")
+        maps_text.push("fffff7ff0000-fffff7ff4000 r-xp 00000000 00:00 0 [vdso]\n")
+        maps_text.push("ffffffff0000-fffffffff000 rw-p 00000000 00:00 0 [stack]\n")
+
+        let target_xml = "<target version=\"1.0\"><architecture>aarch64</architecture>"
+        target_xml.push("<feature name=\"org.gnu.gdb.aarch64.pauth\">")
+        target_xml.push("<reg name=\"pauth_dmask\" bitsize=\"64\" regnum=\"68\"/>")
+        target_xml.push("<reg name=\"pauth_cmask\" bitsize=\"64\" regnum=\"69\"/>")
+        target_xml.push("</feature></target>")
+
+        let aux_buf = std.bytes.Bytes.new()
+        aux_buf.push_u64_le(6u64); aux_buf.push_u64_le(16384u64) // AT_PAGESZ = 16KB
+        aux_buf.push_u64_le(16u64); aux_buf.push_u64_le(0x4000_0000u64) // AT_HWCAP: HWCAP_PACA
+        aux_buf.push_u64_le(33u64); aux_buf.push_u64_le(0x0000_ffff_f7ff_0000u64) // AT_SYSINFO_EHDR
+        aux_buf.push_u64_le(0u64); aux_buf.push_u64_le(0u64)
+        let aux_bytes = std.bytes.Bytes.into_vec(move aux_buf)
+
+        // Build AArch64 `g` register payload (31 x-regs + sp + pc + cpsr)
+        let reg_buf = std.bytes.Bytes.with_capacity(268u64)
+        for i in 0u64..31u64 {
+            let v: u64 = if i == 29u64 { 0x0000_ffff_ffff_e000u64 }
+                else if i == 30u64 { base_va + 0x204u64 }
+                else { i }
+            reg_buf.push_u64_le(v)
+        }
+        reg_buf.push_u64_le(0x0000_ffff_ffff_df00u64) // sp
+        reg_buf.push_u64_le(base_va + 0x200u64) // pc
+        reg_buf.push_u32_le(0x2000_0000u32) // cpsr
+        let reg_hex = std.enc.hex_str(reg_buf.view_of())
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 8i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork {
+                loop {
+                    let conn = match try std.sys.Net.accept(listener) {
+                        .Ok(c) => c,
+                        .Err(_) => break,
+                    }
+                    defer std.sys.Net.close_quiet(move conn)
+                    let rx = std.bytes.Bytes.new()
+                    let no_ack = false
+                    loop {
+                        let pkt = match gdb_read_packet(conn, mut rx) {
+                            .Some(p) => p,
+                            .None => break,
+                        }
+                        if !no_ack {
+                            let _ = try std.sys.Net.send(conn, b"+")
+                        }
+                        if pkt.starts_with("qSupported") {
+                            gdb_send_packet(
+                                conn,
+                                b"PacketSize=4000;QStartNoAckMode+;qXfer:auxv:read+;qXfer:features:read+;qXfer:libraries-svr4:read+",
+                                !no_ack,
+                                mut rx,
+                            )
+                        } else if pkt == "QStartNoAckMode" {
+                            gdb_send_packet(conn, b"OK", !no_ack, mut rx)
+                            no_ack = true
+                        } else if pkt.starts_with("qXfer:features:read:target.xml:0,") {
+                            let resp = "l$target_xml"
+                            gdb_send_packet(conn, resp, !no_ack, mut rx)
+                        } else if pkt.starts_with("qXfer:auxv:read::0,") {
+                            let esc = yastreb.transport.rsp.escape_binary(aux_bytes)
+                            let rbuf = std.bytes.Bytes.new()
+                            rbuf.push_byte('l')
+                            rbuf.push_bytes(esc)
+                            gdb_send_packet(conn, rbuf.view_of(), !no_ack, mut rx)
+                        } else if pkt.starts_with("qXfer:libraries-svr4:read::0,") {
+                            gdb_send_packet(conn, b"l<library-list-svr4 version=\"1.0\"/>", !no_ack, mut rx)
+                        } else if pkt.starts_with("vFile:open:") {
+                            gdb_send_packet(conn, b"F3", !no_ack, mut rx)
+                        } else if pkt.starts_with("vFile:pread:3,1000,0") {
+                            let maps_len_hex = std.text.fmt_hex_u64(maps_text.len(), 0u64)
+                            let resp = "F$maps_len_hex;$maps_text"
+                            gdb_send_packet(conn, resp, !no_ack, mut rx)
+                        } else if pkt.starts_with("vFile:pread:3,") {
+                            gdb_send_packet(conn, b"F0;", !no_ack, mut rx)
+                        } else if pkt == "vFile:close:3" {
+                            gdb_send_packet(conn, b"F0", !no_ack, mut rx)
+                        } else if pkt == "p44" || pkt == "p45" {
+                            // pauth_dmask (reg 68 = 0x44) and pauth_cmask (reg 69 = 0x45)
+                            gdb_send_packet(conn, b"0000000000007fff", !no_ack, mut rx)
+                        } else if pkt == "g" {
+                            gdb_send_packet(conn, reg_hex, !no_ack, mut rx)
+                        } else if pkt.starts_with("m") {
+                            let body: view str = pkt[1u64..pkt.len()]
+                            match try std.text.split_once(body.to_owned(), ",") {
+                                .Ok(pair) => {
+                                    let req_addr = (try yastreb.parse_hex_u64(pair.before)).ok() ?? 0u64
+                                    let req_len = (try yastreb.parse_hex_u64(pair.after)).ok() ?? 0u64
+                                    if req_addr >= base_va && (req_addr - base_va) + req_len <= remote_elf.len() {
+                                        let off = req_addr - base_va
+                                        let slice: Vec<u8> = Vec.with_capacity<u8>(req_len)
+                                        for i in 0u64..req_len {
+                                            slice.push(remote_elf[off + i])
+                                        }
+                                        gdb_send_packet(conn, std.enc.hex_str(slice), !no_ack, mut rx)
+                                    } else {
+                                        gdb_send_packet(conn, b"E14", !no_ack, mut rx)
+                                    }
+                                }
+                                .Err(_) => gdb_send_packet(conn, b"E01", !no_ack, mut rx),
+                            }
+                        } else {
+                            gdb_send_packet(conn, b"", !no_ack, mut rx)
+                        }
+                    }
+                }
+            }
+            errdefer srv.cancel()
+
+            let cfg = yastreb.parse_target_uri("linux:gdb://127.0.0.1:$port")?
+            cfg.pid = .Some(4242u64)
+            let prov = yastreb.providers.linux.LinuxProvider.from_config(cfg)?
+
+            // Probe arch metadata via target.xml + auxv + AArch64 pauth masks
+            let arch = prov.get_arch_meta()?
+            assert arch.arch == .Arm64
+            assert arch.page_size == 16384u64
+            assert arch.has_pac
+            assert prov.pac_masks is .Some(_)
+
+            // Read modules -> extracts live `.note.gnu.build-id` from remote ELF header via `m`!
+            let mods = prov.get_modules()?
+            assert mods.len() >= 2u64
+            assert mods[0u64].name == "app_good"
+            assert mods[0u64].build_uuid == "123456789abcdef0"
+            assert mods[0u64].runtime_base == .Some(base_va)
+            assert mods[0u64].slide == .Some(base_va.to_i64())
+
+            // Verify matching local binary passes, and mismatched local binary triggers BINARY_MISMATCH_ERROR!
+            prov.verify_local_binary_match(good_path)?
+            let caught_mismatch = try {
+                prov.verify_local_binary_match(bad_path)?
+                false
+            } catch {
+                yastreb.YastrebError { code, .. } => code == .BinaryMismatchError,
+            }
+            assert caught_mismatch
+
+            // Live memory read, register read, coordinate translation, and snapshot capture
+            let live_code = prov.read_bytes(.RuntimeVa, base_va + 0x200u64, 8u64)?
+            assert live_code == arm_code
+
+            let regs = prov.get_registers()?
+            assert regs.pc() == .Some(base_va + 0x200u64)
+            assert regs.lr() == .Some(base_va + 0x204u64)
+
+            let to_static = prov.translate(.RuntimeVa, .StaticVa, base_va + 0x200u64)?
+            assert to_static.output_value == 0x200u64
+
+            let heap_cls = prov.classify_address(.RuntimeVa, 0x0000_aaaa_0001_0080u64)?
+            assert heap_cls.class == .Heap
+
+            let snap = prov.capture_snapshot(1u64)?
+            assert snap.epoch == 1u64
+            assert snap.identity.main_build_uuid == .Some("123456789abcdef0")
+            assert snap.registers is .Some(_)
+
+            srv.cancel()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offline `linux-proc` Integration Test (Maps + Backing ELF + Auxv + Registers)
+// ---------------------------------------------------------------------------
+
+test "LinuxProvider linux-proc offline evidence: maps, backing ELF build-ID, read_bytes, translate" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "yproc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let bid: Vec<u8> = [0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x00u8, 0x11u8]
+        let x86_code: Vec<u8> = [0xf3u8, 0x0fu8, 0x1eu8, 0xfau8, 0x55u8, 0x48u8, 0x89u8, 0xe5u8]
+        let elf_bytes = build_synthetic_elf64(2u16, 62u16, 0x0040_0000u64, bid, x86_code)
+
+        let bin_path = std.path.join(tmp.path(), "server_bin")
+        std.sys.Fs.write(bin_path, elf_bytes)?
+
+        let maps_path = std.path.join(tmp.path(), "maps")
+        let maps_txt = "00400000-00402000 r-xp 00000000 08:01 55 $bin_path\n"
+        maps_txt.push("00600000-00621000 rw-p 00000000 00:00 0 [heap]\n")
+        maps_txt.push("7ffffffde000-7ffffffff000 rw-p 00000000 00:00 0 [stack]\n")
+        std.sys.write_text(maps_path, maps_txt)?
+
+        let cfg = yastreb.ProviderConfig {
+            kind: .Linux,
+            target: "linux:proc-offline",
+            evidence_dir: .Some(tmp.path()),
+            binary_path: .Some(bin_path.clone()),
+        }
+        let prov = yastreb.open_provider(cfg)?
+        assert prov.kind() == .Linux
+
+        let regs_map = prov.get_memory_map()?
+        assert regs_map.len() == 3u64
+
+        let mods = prov.get_modules()?
+        assert mods.len() == 1u64
+        assert mods[0u64].name == "server_bin"
+        assert mods[0u64].build_uuid == "aabbccddeeff0011"
+        assert mods[0u64].static_base == 0x0040_0000u64
+        assert mods[0u64].slide == .Some(0i64) // non-PIE ET_EXEC at static_base
+
+        // Read code bytes via backing file fallback for RuntimeVa AND direct File space
+        let live_bytes = prov.read_bytes(.RuntimeVa, 0x0040_0200u64, 8u64)?
+        assert live_bytes == x86_code
+        let file_bytes = prov.read_bytes(.File, 0x200u64, 8u64)?
+        assert file_bytes == x86_code
+
+        let tr = prov.translate(.RuntimeVa, .File, 0x0040_0200u64)?
+        assert tr.output_value == 0x200u64
+
+        let cls_code = prov.classify_address(.RuntimeVa, 0x0040_0200u64)?
+        assert cls_code.class == .Code && cls_code.module == .Some("server_bin")
+        let cls_stack = prov.classify_address(.RuntimeVa, 0x7fff_ffff_0000u64)?
+        assert cls_stack.class == .Stack
+    }
+}

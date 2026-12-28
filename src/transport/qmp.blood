@@ -1,11 +1,743 @@
-/// QEMU Machine Protocol (QMP) JSON client over TCP or Unix domain sockets.
-/// Wave 2 owner implements QMP greeting handshake, `qmp_capabilities`, `human-monitor-command`, and page-table queries.
+/// QEMU Machine Protocol (QMP) + Human Monitor Protocol (HMP) pure-Blood JSON client
+/// over Unix domain sockets and TCP.
+///
+/// Implements the QMP greeting + `qmp_capabilities` handshake, asynchronous event skipping,
+/// `execute`, `human-monitor-command`, `query-status`, `query-cpus-fast` / `query-cpus`,
+/// `savevm` / `loadvm` snapshot control, and pure-Blood HMP parsers for `gva2gpa`,
+/// `gpa2hva`, and `info mtree` (RAM vs MMIO vs ROM classification).
 namespace yastreb.transport.qmp
 
-/// Encodes a QMP execute command JSON line.
+// ---------------------------------------------------------------------------
+// Endpoint Configuration & JSON Command Encoders
+// ---------------------------------------------------------------------------
+
+/// Transport endpoint for a QEMU QMP monitor (`host:port` TCP or Unix domain socket).
+@derive(Eq, Show)
+pub enum QmpEndpoint {
+    Tcp { host: str, port: u16 },
+    Unix { path: str },
+}
+
+/// Parses a QMP endpoint specification (`unix:///path`, `unix:/path`, `/path`, or `host:port`).
+pub fn QmpEndpoint.parse(spec: str) -> QmpEndpoint fails { yastreb.YastrebError } {
+    let s = spec.trim()
+    if s.is_empty() {
+        fail yastreb.YastrebError.parse("empty QMP endpoint specification")
+    }
+    if s.starts_with("unix://") {
+        let path: view str = s[7u64..s.len()]
+        if path.is_empty() {
+            fail yastreb.YastrebError.parse("empty QMP Unix socket path in '$spec'")
+        }
+        return .Unix { path: path.to_owned() }
+    }
+    if s.starts_with("unix:") {
+        let path: view str = s[5u64..s.len()]
+        if path.is_empty() {
+            fail yastreb.YastrebError.parse("empty QMP Unix socket path in '$spec'")
+        }
+        return .Unix { path: path.to_owned() }
+    }
+    if s.starts_with("/") {
+        return .Unix { path: s.clone() }
+    }
+    let body: str = if s.starts_with("tcp://") {
+        let tail: view str = s[6u64..s.len()]
+        tail.to_owned()
+    } else if s.starts_with("qmp://") {
+        let tail: view str = s[6u64..s.len()]
+        tail.to_owned()
+    } else {
+        s.clone()
+    }
+    let (host, port) = split_qmp_host_port(body)?
+    .Tcp { host, port }
+}
+
+/// Extracts a QMP endpoint from [[yastreb.ProviderConfig]] when configured.
+pub fn QmpEndpoint.from_config(config: yastreb.ProviderConfig) -> Option<QmpEndpoint> {
+    if config.qmp_socket is .Some(sp) {
+        return .Some(.Unix { path: sp.clone() })
+    }
+    match (config.qmp_host, config.qmp_port) {
+        (.Some(h), .Some(pt)) => return .Some(.Tcp { host: h.clone(), port: pt }),
+        _ => {}
+    }
+    // `qemu:unix:///tmp/qmp.sock` sets `socket_path` without `host`/`port`.
+    if config.host is .None && config.port is .None {
+        if config.socket_path is .Some(sp) {
+            return .Some(.Unix { path: sp.clone() })
+        }
+    }
+    .None
+}
+
+priv fn split_qmp_host_port(spec: str) -> (str, u16) fails { yastreb.YastrebError } {
+    let s = spec.trim()
+    if s.starts_with("[") {
+        let close_idx = try { s.find("]")? } catch {
+            NotFound { .. } => fail yastreb.YastrebError.parse("unterminated IPv6 bracket in '$spec'"),
+        }
+        let host_view: view str = s[1u64..close_idx]
+        if close_idx + 2u64 > s.len() || s.byte(close_idx + 1u64) != ':' {
+            fail yastreb.YastrebError.parse("expected ':port' after IPv6 host in '$spec'")
+        }
+        let port_view: view str = s[(close_idx + 2u64)..s.len()]
+        let port_u64 = yastreb.parse_u64_auto(port_view.to_owned())?
+        if port_u64 > 65535u64 {
+            fail yastreb.YastrebError.parse("QMP TCP port out of range in '$spec'")
+        }
+        return (host_view.to_owned(), port_u64.to_u16())
+    }
+    let pair = try { std.text.rsplit_once(s, ":")? } catch {
+        NotFound { .. } => fail yastreb.YastrebError.parse("expected host:port in '$spec'"),
+    }
+    let port_u64 = yastreb.parse_u64_auto(pair.after)?
+    if port_u64 > 65535u64 {
+        fail yastreb.YastrebError.parse("QMP TCP port out of range in '$spec'")
+    }
+    (pair.before.clone(), port_u64.to_u16())
+}
+
+priv fn resolve_qmp_socket_addr(host: str, port: u16) -> std.sys.SocketAddr fails { yastreb.YastrebError } {
+    let h = host.trim()
+    if h.is_empty() || h == "localhost" || h == "127.0.0.1" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    if h == "::1" || h == "[::1]" {
+        return std.sys.SocketAddr.localhost_v6(port)
+    }
+    let stripped: str = if h.starts_with("[") && h.ends_with("]") && h.len() >= 2u64 {
+        let inner: view str = h[1u64..(h.len() - 1u64)]
+        inner.to_owned()
+    } else {
+        h.clone()
+    }
+    try { std.sys.SocketAddr.parse_ip(stripped, port)? } catch {
+        std.Malformed { .. } => fail yastreb.YastrebError.transport("unsupported non-IP QMP TCP host '$host'"),
+    }
+}
+
+/// Encodes a QMP execute command JSON line without arguments.
 pub fn encode_qmp_command(execute: str) -> str {
     let obj = yastreb.JsonObj.new()
     obj.field_str("execute", execute)
     let line = yastreb.encode_compact(obj.finish())
     "$line\n"
+}
+
+/// Encodes a QMP execute command JSON line with a JSON `arguments` object.
+pub fn encode_qmp_command_with_args(execute: str, move args: std.json.Value) -> str {
+    let obj = yastreb.JsonObj.new()
+    obj.field_str("execute", execute)
+    obj.field_value("arguments", move args)
+    let line = yastreb.encode_compact(obj.finish())
+    "$line\n"
+}
+
+// ---------------------------------------------------------------------------
+// Structured QMP & HMP Data Types
+// ---------------------------------------------------------------------------
+
+/// Parsed QMP initial server greeting (`{"QMP": {"version": ..., "capabilities": ...}}`).
+@derive(Eq, Show)
+pub struct QmpGreeting {
+    pub qemu_major: u64 = 0u64,
+    pub qemu_minor: u64 = 0u64,
+    pub qemu_micro: u64 = 0u64,
+    pub package: str = "",
+    pub capabilities: Vec<str> = [],
+}
+
+/// Parsed response from QMP `query-status`.
+@derive(Eq, Show)
+pub struct QmpStatus {
+    pub running: bool = false,
+    pub singlestep: bool = false,
+    pub status: str = "",
+}
+
+/// Parsed vCPU entry from QMP `query-cpus-fast` / `query-cpus`.
+@derive(Eq, Show)
+pub struct QmpCpuInfo {
+    pub cpu_index: u64 = 0u64,
+    pub thread_id: u64 = 0u64,
+    pub arch: str = "",
+    pub target: str = "",
+    pub qom_path: str = "",
+}
+
+/// Physical memory tree region classification derived from QEMU HMP `info mtree`.
+@derive(Copy, Eq, Hash, Show)
+pub enum MtreeRegionKind {
+    Ram,
+    Mmio,
+    Rom,
+    Alias,
+    Io,
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood HMP Output Parsers (`gva2gpa`, `gpa2hva`, `info mtree`, `savevm`/`loadvm`)
+// ---------------------------------------------------------------------------
+
+/// Parses QEMU HMP `gva2gpa <addr>` output into the resolved guest physical address (`u64`).
+/// Fails with `UNMAPPED_ADDRESS_ERROR` when the guest page-table walk reports unmapped.
+pub fn parse_gva2gpa(gva: u64, output: str) -> u64 fails { yastreb.YastrebError } {
+    let lower = std.text.ascii_lower_str(output.trim())
+    if lower.is_empty() || lower.contains("unmapped") || lower.contains("not mapped") || lower.contains("invalid") {
+        fail yastreb.YastrebError.unmapped_address(
+            yastreb.format_hex_u64(gva),
+            "gva",
+            "QEMU HMP gva2gpa reported unmapped: '${output.trim()}'",
+        )
+    }
+    if lower.contains("error") || lower.contains("unknown command") {
+        fail yastreb.YastrebError.provider("QEMU HMP gva2gpa error: '${output.trim()}'")
+    }
+    for raw_line in output.lines() {
+        let line = raw_line.trim()
+        let line_low = std.text.ascii_lower_str(line)
+        if line_low.starts_with("gpa:") {
+            let tail: view str = line[4u64..line.len()]
+            let tok = first_whitespace_token(tail.to_owned())
+            return yastreb.parse_hex_u64(tok)?
+        }
+        if (try line_low.find("gpa:")) is .Ok(pos) {
+            let tail: view str = line[(pos + 4u64)..line.len()]
+            let tok = first_whitespace_token(tail.to_owned())
+            return yastreb.parse_hex_u64(tok)?
+        }
+    }
+    fail yastreb.YastrebError.parse("could not parse GPA from QEMU HMP gva2gpa output: '${output.trim()}'")
+}
+
+/// Parses QEMU HMP `gpa2hva <addr>` output into the resolved host virtual address (`u64`).
+/// Fails with `UNMAPPED_ADDRESS_ERROR` when the GPA is unmapped or points to non-RAM MMIO.
+pub fn parse_gpa2hva(gpa: u64, output: str) -> u64 fails { yastreb.YastrebError } {
+    let lower = std.text.ascii_lower_str(output.trim())
+    if lower.is_empty()
+        || lower.contains("no memory is mapped")
+        || lower.contains("is not ram")
+        || lower.contains("unmapped")
+        || lower.contains("not mapped")
+    {
+        fail yastreb.YastrebError.unmapped_address(
+            yastreb.format_hex_u64(gpa),
+            "gpa",
+            "QEMU HMP gpa2hva reported non-RAM or unmapped: '${output.trim()}'",
+        )
+    }
+    if lower.contains("error") || lower.contains("unknown command") {
+        fail yastreb.YastrebError.provider("QEMU HMP gpa2hva error: '${output.trim()}'")
+    }
+    for raw_line in output.lines() {
+        let line = raw_line.trim()
+        let line_low = std.text.ascii_lower_str(line)
+        if (try line_low.find(" is ")) is .Ok(pos) {
+            let tail: view str = line[(pos + 4u64)..line.len()]
+            let tok = first_whitespace_token(tail.to_owned())
+            return yastreb.parse_hex_u64(tok)?
+        }
+        if (try line_low.find("hva:")) is .Ok(pos) {
+            let tail: view str = line[(pos + 4u64)..line.len()]
+            let tok = first_whitespace_token(tail.to_owned())
+            return yastreb.parse_hex_u64(tok)?
+        }
+    }
+    fail yastreb.YastrebError.parse("could not parse HVA from QEMU HMP gpa2hva output: '${output.trim()}'")
+}
+
+priv fn first_whitespace_token(s: str) -> str {
+    let t = s.trim()
+    let toks = std.text.split_whitespace(t)
+    if toks.is_empty() {
+        ""
+    } else {
+        toks[0u64].clone()
+    }
+}
+
+/// Classifies a QEMU `info mtree` [[yastreb.MemoryRegion]] into [[MtreeRegionKind]].
+pub fn classify_mtree_region(mem_reg: yastreb.MemoryRegion) -> MtreeRegionKind {
+    if mem_reg.tag is .Some(t) {
+        let tl = std.text.ascii_lower_str(t)
+        if tl == "ram" || tl.starts_with("ram:") { return .Ram }
+        if tl == "rom" || tl.starts_with("rom:") { return .Rom }
+        if tl == "io" || tl == "mmio:io" { return .Io }
+        if tl.contains("mmio") { return .Mmio }
+    }
+    if mem_reg.segment is .Some(seg) {
+        let sl = std.text.ascii_lower_str(seg)
+        if sl == "ram" { return .Ram }
+        if sl == "rom" || sl == "romd" { return .Rom }
+        if sl == "alias" { return .Alias }
+    }
+    .Mmio
+}
+
+priv fn classify_mtree_raw(raw_type: str, name: str) -> (MtreeRegionKind, str, str) {
+    let rt = std.text.ascii_lower_str(raw_type.trim())
+    let nl = std.text.ascii_lower_str(name.trim())
+
+    // RAM regions and RAM aliases (e.g. `pc.ram`, `mach-virt.ram`, `alias ram-below-4g @pc.ram`).
+    if rt == "ram" {
+        return (.Ram, "rwx", "ram")
+    }
+    if nl.starts_with("alias ") {
+        if nl.contains("@pc.ram")
+            || nl.contains("@mach-virt.ram")
+            || nl.contains(".ram")
+            || nl.contains("ram-below")
+            || nl.contains("ram-above")
+            || nl.contains("alias ram")
+        {
+            return (.Ram, "rwx", "ram")
+        }
+        if nl.contains("rom") || nl.contains("flash") || nl.contains("bios") {
+            return (.Rom, "r-x", "rom")
+        }
+        return (.Mmio, "rw-", "mmio")
+    }
+    if rt == "rom" || rt == "romd" || nl.contains("flash") || nl.contains("bios") || nl.contains(".rom") {
+        return (.Rom, "r-x", "rom")
+    }
+    if nl == "io" || nl.starts_with("io ") {
+        return (.Io, "rw-", "mmio")
+    }
+    // `i/o` MMIO devices: `virtio-mmio`, `pl011`, `gic_dist`, `gic_cpu`, `ioapic`, `pci`, etc.
+    (.Mmio, "rw-", "mmio")
+}
+
+priv fn is_root_container(start: u64, end_incl: u64, name: str) -> bool {
+    if start == 0u64 && end_incl == std.u64.MAX {
+        let nl = std.text.ascii_lower_str(name.trim())
+        if nl == "system" || nl == "memory" || nl.starts_with("cpu-memory") || nl == "bus master container" {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses QEMU HMP `info mtree` output into structured GPA [[yastreb.MemoryRegion]] entries,
+/// distinguishing RAM (`tag = "ram"`), MMIO (`tag = "mmio"`), and ROM (`tag = "rom"`).
+pub fn parse_info_mtree(output: str) -> Vec<yastreb.MemoryRegion> {
+    let regions: Vec<yastreb.MemoryRegion> = []
+    let current_as: str = ""
+    let saw_memory_as = false
+    let skip_section = false
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+
+        if line.starts_with("address-space:") {
+            let as_tail: view str = line[14u64..line.len()]
+            let as_name = as_tail.trim()
+            let as_low = std.text.ascii_lower_str(as_name)
+            current_as = as_name
+            if as_low == "memory" || as_low.starts_with("cpu-memory") {
+                saw_memory_as = true
+                skip_section = false
+            } else if as_low == "i/o" || as_low == "io" {
+                // Skip x86 port-I/O address space when system memory space is present
+                // so 16-bit I/O port numbers do not shadow low physical RAM/ROM GPAs.
+                skip_section = saw_memory_as
+            } else {
+                // Secondary bus address spaces (e.g. PCI DMA) — skip if memory already parsed.
+                skip_section = saw_memory_as
+            }
+            continue
+        }
+        if line.starts_with("memory-region:") {
+            // Un-flattened raw memory-region tree follows address-space sections; stop duplicating.
+            if !regions.is_empty() {
+                skip_section = true
+            } else {
+                skip_section = false
+            }
+            continue
+        }
+        if skip_section { continue }
+
+        // Expected region line format:
+        // `0000000040000000-000000007fffffff (prio 0, ram): mach-virt.ram`
+        let paren_open = match try line.find("(") {
+            .Ok(i) => i,
+            .Err(_) => continue,
+        }
+        let paren_close = match try line.find_from(")", paren_open) {
+            .Ok(i) => i,
+            .Err(_) => continue,
+        }
+        let range_view: view str = line[0u64..paren_open]
+        let range_str = range_view.trim()
+        let range_pair = match try std.text.split_once(range_str, "-") {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        let start = match try yastreb.parse_hex_u64(range_pair.before) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let end_incl = match try yastreb.parse_hex_u64(range_pair.after) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let meta_view: view str = line[(paren_open + 1u64)..paren_close]
+        let meta_str = meta_view.to_owned()
+        let raw_type: str = match try std.text.rsplit_once(meta_str, ",") {
+            .Ok(p) => p.after.trim(),
+            .Err(_) => meta_str.trim(),
+        }
+
+        let name: str = if paren_close + 1u64 < line.len() {
+            let after_paren: view str = line[(paren_close + 1u64)..line.len()]
+            let after_str = after_paren.trim()
+            if after_str.starts_with(":") {
+                let nv: view str = after_str[1u64..after_str.len()]
+                nv.trim()
+            } else {
+                after_str
+            }
+        } else {
+            ""
+        }
+
+        if is_root_container(start, end_incl, name) {
+            continue
+        }
+        let end_excl = if end_incl < std.u64.MAX { end_incl + 1u64 } else { std.u64.MAX }
+        if end_excl <= start { continue }
+
+        let (kind, perms, base_tag) = classify_mtree_raw(raw_type, name)
+        let tag_str: str = if kind == .Io || (current_as == "I/O" && base_tag == "mmio") {
+            "mmio:io"
+        } else {
+            base_tag
+        }
+        let seg_str: str = if name.starts_with("alias ") {
+            "alias"
+        } else {
+            match kind {
+                .Ram => "ram",
+                .Rom => "rom",
+                .Mmio => "mmio",
+                .Alias => "alias",
+                .Io => "io",
+            }
+        }
+        regions.push(yastreb.MemoryRegion {
+            start,
+            end: end_excl,
+            space: .Gpa,
+            perms,
+            file_offset: 0u64,
+            module: if name.is_empty() { .None } else { .Some(name) },
+            segment: .Some(seg_str),
+            tag: .Some(tag_str),
+            confidence: .VerifiedLive,
+        })
+    }
+    move regions
+}
+
+/// Validates HMP `savevm` / `loadvm` textual output for QEMU monitor error messages.
+pub fn check_hmp_snapshot_output(cmd: str, name: str, output: str) fails { yastreb.YastrebError } {
+    let trimmed = output.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let low = std.text.ascii_lower_str(trimmed)
+    if low.contains("error")
+        || low.contains("could not")
+        || low.contains("failed")
+        || low.contains("not found")
+        || low.contains("does not support snapshots")
+        || low.contains("no block device")
+    {
+        fail yastreb.YastrebError.provider("QEMU HMP '$cmd $name' failed: $trimmed")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Linear QMP Client Connection
+// ---------------------------------------------------------------------------
+
+/// Linear QEMU Machine Protocol (QMP) client owning its underlying socket descriptor.
+/// Always close with `defer qmp.close()` immediately after connecting.
+pub linear struct QmpConn {
+    priv fd: std.os.Fd,
+    priv rx_buf: std.bytes.Bytes,
+    pub greeting: QmpGreeting,
+}
+
+/// Connects to a QMP monitor over Unix domain socket or TCP and completes `qmp_capabilities`.
+pub fn QmpConn.connect(endpoint: QmpEndpoint) -> QmpConn
+    needs { std.sys.Net, std.sys.Unix }
+    fails { yastreb.YastrebError }
+{
+    let fd = match endpoint {
+        .Tcp { host, port } => {
+            let addr = resolve_qmp_socket_addr(host, port)?
+            let timeout = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+            try { std.sys.Net.connect(addr, .Some(timeout))? } catch {
+                e => fail yastreb.YastrebError.transport("QMP TCP connect to $host:$port failed: $e"),
+            }
+        }
+        .Unix { path } => {
+            try { std.sys.Unix.connect(path)? } catch {
+                e => fail yastreb.YastrebError.transport("QMP Unix connect to '$path' failed: $e"),
+            }
+        }
+    }
+    QmpConn.from_fd_handshake(move fd)?
+}
+
+/// Performs the QMP greeting + `qmp_capabilities` handshake on an already-connected socket.
+pub fn QmpConn.from_fd_handshake(move fd: std.os.Fd) -> QmpConn
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let conn = QmpConn {
+        fd: move fd,
+        rx_buf: std.bytes.Bytes.with_capacity(4096u64),
+        greeting: QmpGreeting {},
+    }
+    let hs_res: Result<(), yastreb.YastrebError> = try {
+        let greet_val = conn.read_json_line()?
+        let qmp_obj = match greet_val.get_view("QMP") {
+            .Some(v) => v,
+            .None => fail yastreb.YastrebError.transport("missing 'QMP' greeting object from QEMU monitor"),
+        }
+        let g = QmpGreeting {}
+        if qmp_obj.get_view("version") is .Some(ver) {
+            if ver.get_view("package") is .Some(pkg) {
+                if pkg.as_str() is .Some(ps) { g.package = ps }
+            }
+            if ver.get_view("qemu") is .Some(qv) {
+                if qv.get_view("major") is .Some(mj) {
+                    if mj.as_u64() is .Some(n) { g.qemu_major = n }
+                }
+                if qv.get_view("minor") is .Some(mn) {
+                    if mn.as_u64() is .Some(n) { g.qemu_minor = n }
+                }
+                if qv.get_view("micro") is .Some(mc) {
+                    if mc.as_u64() is .Some(n) { g.qemu_micro = n }
+                }
+            }
+        }
+        if qmp_obj.get_view("capabilities") is .Some(caps) {
+            if caps is .List { items } {
+                for i in 0u64..items.len() {
+                    if items.get(i).as_str() is .Some(cs) {
+                        g.capabilities.push(cs)
+                    }
+                }
+            }
+        }
+        conn.greeting = move g
+
+        // Enter QMP command mode via `qmp_capabilities`.
+        let _ = conn.execute("qmp_capabilities", .None)?
+    }
+    match hs_res {
+        .Ok(_) => move conn,
+        .Err(err) => {
+            conn.close()
+            fail err
+        }
+    }
+}
+
+/// Closes the QMP socket cleanly.
+pub fn QmpConn.close(move conn: QmpConn) needs { std.sys.Net } {
+    let QmpConn { fd, .. } = move conn
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn QmpConn.read_json_line(mut conn: QmpConn) -> std.json.Value
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    loop {
+        let nl_pos: Option<u64> = .None
+        let buf_view: [u8] = conn.rx_buf.view_of()
+        for i in 0u64..buf_view.len() {
+            if buf_view[i] == '\n' {
+                nl_pos = .Some(i)
+                break
+            }
+        }
+        if nl_pos is .Some(idx) {
+            let line_str = try { conn.rx_buf.to_str_range(0u64, idx)? } catch {
+                std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in QMP line at byte $at"),
+            }
+            conn.rx_buf.consume(idx + 1u64)
+            let trimmed = line_str.trim()
+            if trimmed.is_empty() { continue }
+            return yastreb.parse_json(trimmed)?
+        }
+        let n = try { std.sys.Net.recv_upto(conn.fd, mut conn.rx_buf, 4096u64)? } catch {
+            e => fail yastreb.YastrebError.transport("QMP recv failed: $e"),
+        }
+        if n == 0u64 {
+            if !conn.rx_buf.is_empty() {
+                let tail = try { conn.rx_buf.to_str()? } catch {
+                    std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in trailing QMP frame at byte $at"),
+                }
+                conn.rx_buf.clear()
+                let trimmed = tail.trim()
+                if !trimmed.is_empty() {
+                    return yastreb.parse_json(trimmed)?
+                }
+            }
+            fail yastreb.YastrebError.transport("QMP peer closed connection unexpectedly")
+        }
+    }
+}
+
+/// Executes a QMP command with optional JSON `arguments` and returns the `"return"` value.
+/// Automatically skips asynchronous QMP `{"event": ...}` messages while waiting for the reply.
+pub fn QmpConn.execute(
+    mut conn: QmpConn,
+    cmd: str,
+    move args: Option<std.json.Value>,
+) -> std.json.Value
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let line = match move args {
+        .Some(a) => encode_qmp_command_with_args(cmd, move a),
+        .None => encode_qmp_command(cmd),
+    }
+    try { std.sys.Net.send(conn.fd, line)? } catch {
+        e => fail yastreb.YastrebError.transport("QMP send '$cmd' failed: $e"),
+    }
+
+    let skipped: u64 = 0u64
+    while skipped < 256u64 {
+        let msg = conn.read_json_line()?
+        if msg.get_view("event") is .Some(_) {
+            skipped += 1u64
+            continue
+        }
+        if msg.get_view("error") is .Some(err_v) {
+            let err_obj = err_v.to_owned()
+            let cls = yastreb.json_opt_str(err_obj, "class") ?? "GenericError"
+            let desc = yastreb.json_opt_str(err_obj, "desc") ?? "unknown QMP error"
+            fail yastreb.YastrebError.provider("QMP '$cmd' failed ($cls): $desc")
+        }
+        if msg.get_view("return") is .Some(ret_v) {
+            return ret_v.to_owned()
+        }
+        fail yastreb.YastrebError.parse("unexpected QMP message without 'return', 'error', or 'event'")
+    }
+    fail yastreb.YastrebError.transport("QMP '$cmd' exceeded maximum skipped async event count")
+}
+
+/// Runs a Human Monitor Protocol command via QMP `human-monitor-command` and returns its text output.
+pub fn QmpConn.hmp(mut conn: QmpConn, command_line: str) -> str
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let args = yastreb.JsonObj.new()
+    args.field_str("command-line", command_line)
+    let ret = conn.execute("human-monitor-command", .Some(args.finish()))?
+    match ret.as_str() {
+        .Some(s) => s,
+        .None => fail yastreb.YastrebError.parse("QMP human-monitor-command returned non-string result"),
+    }
+}
+
+/// Queries VM execution state via QMP `query-status`.
+pub fn QmpConn.query_status(mut conn: QmpConn) -> QmpStatus
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let ret = conn.execute("query-status", .None)?
+    QmpStatus {
+        running: yastreb.json_opt_bool(ret, "running") ?? false,
+        singlestep: yastreb.json_opt_bool(ret, "singlestep") ?? false,
+        status: yastreb.json_opt_str(ret, "status") ?? "",
+    }
+}
+
+/// Queries guest vCPUs via QMP `query-cpus-fast` (with automatic fallback to legacy `query-cpus`).
+pub fn QmpConn.query_cpus(mut conn: QmpConn) -> Vec<QmpCpuInfo>
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let ret: std.json.Value = match try conn.execute("query-cpus-fast", .None) {
+        .Ok(v) => v,
+        .Err(_) => conn.execute("query-cpus", .None)?,
+    }
+    let out: Vec<QmpCpuInfo> = []
+    if ret is .List { items } {
+        for i in 0u64..items.len() {
+            let item = items.get(i)
+            let cpu_index = yastreb.json_opt_u64(item, "cpu-index")
+                ?? (yastreb.json_opt_u64(item, "CPU") ?? i)
+            let thread_id = yastreb.json_opt_u64(item, "thread-id")
+                ?? (yastreb.json_opt_u64(item, "thread_id") ?? 0u64)
+            let arch = yastreb.json_opt_str(item, "arch") ?? ""
+            let target = yastreb.json_opt_str(item, "target") ?? ""
+            let qom_path = yastreb.json_opt_str(item, "qom-path") ?? ""
+            out.push(QmpCpuInfo { cpu_index, thread_id, arch, target, qom_path })
+        }
+    }
+    move out
+}
+
+/// Translates a guest virtual address to guest physical address via HMP `gva2gpa`.
+pub fn QmpConn.gva2gpa(mut conn: QmpConn, gva: u64) -> u64
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let out = conn.hmp("gva2gpa ${yastreb.format_hex_u64(gva)}")?
+    parse_gva2gpa(gva, out)?
+}
+
+/// Translates a guest physical address to host virtual address via HMP `gpa2hva`.
+pub fn QmpConn.gpa2hva(mut conn: QmpConn, gpa: u64) -> u64
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let out = conn.hmp("gpa2hva ${yastreb.format_hex_u64(gpa)}")?
+    parse_gpa2hva(gpa, out)?
+}
+
+/// Queries QEMU's physical memory tree via HMP `info mtree`.
+pub fn QmpConn.info_mtree(mut conn: QmpConn) -> Vec<yastreb.MemoryRegion>
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let out = conn.hmp("info mtree")?
+    parse_info_mtree(out)
+}
+
+/// Saves a named VM snapshot via HMP `savevm <name>`.
+pub fn QmpConn.savevm(mut conn: QmpConn, name: str) -> str
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    if name.trim().is_empty() {
+        fail yastreb.YastrebError.invalid_argument("VM snapshot name must not be empty")
+    }
+    let out = conn.hmp("savevm $name")?
+    check_hmp_snapshot_output("savevm", name, out)?
+    out
+}
+
+/// Restores a named VM snapshot via HMP `loadvm <name>`.
+pub fn QmpConn.loadvm(mut conn: QmpConn, name: str) -> str
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    if name.trim().is_empty() {
+        fail yastreb.YastrebError.invalid_argument("VM snapshot name must not be empty")
+    }
+    let out = conn.hmp("loadvm $name")?
+    check_hmp_snapshot_output("loadvm", name, out)?
+    out
 }
