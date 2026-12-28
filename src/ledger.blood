@@ -1,8 +1,68 @@
-/// Yastreb session ledger: monotonic epoch tracking, anchor registry, snapshot history,
-/// binary build-UUID verification, and deterministic JSON disk persistence.
-/// Wave 2 owner implements full ledger operations and rebase workflows.
+/// Core Yastreb Session Ledger:
+/// - Monotonic epoch tracking across restarts, PID changes, and ASLR base shifts
+/// - Hard `STALE_EPOCH_ERROR` enforcement on stale dynamic anchors
+/// - Anchor CRUD + automatic live register anchor registration (`$pc`, `$sp`, `$fp`/`$rbp`, `$lr`)
+/// - Module pairing with ELF build-ID / Mach-O `LC_UUID` verification (`BINARY_MISMATCH_ERROR`)
+/// - `rebase` engine with auto-selected platform alignment guards (`0x1000`, `0x4000`, `0x10000`)
+/// - VM snapshot epoch binding (`save_named_snapshot` / `load_named_snapshot`)
+/// - Deterministic canonical JSON disk persistence (`save_to_file` / `load_from_file`)
 namespace yastreb.ledger
 
+/// Captured ledger state bound to a named VM/session snapshot (e.g. QEMU `savevm`/`loadvm`).
+@derive(Eq, Show, std.Json)
+pub struct NamedSnapshot {
+    pub name: str,
+    pub epoch: u64,
+    pub target: str,
+    pub arch: yastreb.ArchMeta,
+    @std.Json(omit_empty: true) pub identity: Option<yastreb.TargetIdentity> = .None,
+    pub anchors: Vec<yastreb.Anchor> = [],
+    pub modules: Vec<yastreb.ModuleInfo> = [],
+    pub regions: Vec<yastreb.MemoryRegion> = [],
+    @std.Json(omit_empty: true) pub registers: Option<yastreb.RegisterSet> = .None,
+    @std.Json(omit_empty: true) pub active_run: Option<str> = .None,
+    @std.Json(omit_empty: true) pub note: Option<str> = .None,
+}
+
+/// Summary returned by [[Ledger.apply_snapshot]] / [[Ledger.sync_provider]].
+@derive(Eq, Show, std.Json)
+pub struct SyncOutcome {
+    pub epoch: u64,
+    pub bumped: bool,
+    pub reason: str,
+    pub region_count: u64,
+    pub module_count: u64,
+    pub registered_anchors: Vec<str> = [],
+    pub nudges: Vec<str> = [],
+}
+
+/// Parameters for [[Ledger.rebase_module]].
+@derive(Eq, Show, std.Json)
+pub struct RebaseRequest {
+    pub module_name: str,
+    @std.Json(omit_empty: true) pub slide: Option<i64> = .None,
+    @std.Json(omit_empty: true) pub runtime_base: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub static_base: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub expected_build_uuid: Option<str> = .None,
+    @std.Json(omit_empty: true) pub page_size_override: Option<u64> = .None,
+    pub bump_epoch: bool = true,
+    pub rebase_anchors: bool = true,
+}
+
+/// Summary returned by [[Ledger.rebase_module]].
+@derive(Eq, Show, std.Json)
+pub struct RebaseOutcome {
+    pub module: str,
+    pub static_base: u64,
+    pub runtime_base: u64,
+    pub slide: i64,
+    pub alignment_checked: u64,
+    pub epoch: u64,
+    pub rebased_handles: Vec<str> = [],
+    pub nudges: Vec<str> = [],
+}
+
+/// Persistent session ledger holding current epoch, anchors, modules, regions, and snapshots.
 @derive(Eq, Show, std.Json)
 pub struct Ledger {
     pub schema_version: u64 = yastreb.YASTREB_SCHEMA_VERSION,
@@ -12,8 +72,860 @@ pub struct Ledger {
     pub anchors: Vec<yastreb.Anchor> = [],
     pub modules: Vec<yastreb.ModuleInfo> = [],
     pub snapshots: Vec<yastreb.SnapshotRecord> = [],
+    pub arch: yastreb.ArchMeta = yastreb.ArchMeta.x86_64_linux(),
+    @std.Json(omit_empty: true) pub identity: Option<yastreb.TargetIdentity> = .None,
+    pub regions: Vec<yastreb.MemoryRegion> = [],
+    @std.Json(omit_empty: true) pub registers: Option<yastreb.RegisterSet> = .None,
+    pub named_snapshots: Vec<NamedSnapshot> = [],
+    @std.Json(omit_empty: true) pub active_run: Option<str> = .None,
+    pub blackbox_mode: bool = false,
 }
 
 pub fn Ledger.new(target: str) -> Ledger {
     Ledger { target: target.clone() }
+}
+
+/// Initializes a new ledger configured for `cfg` (auto-configuring blackbox mode and arch defaults).
+pub fn Ledger.for_provider(cfg: yastreb.ProviderConfig) -> Ledger {
+    let arch = match cfg.arch_override {
+        .Some(.Arm64e) => yastreb.ArchMeta.arm64e_ios(),
+        .Some(.Arm64) => if cfg.kind == .Qemu { yastreb.ArchMeta.aarch64_qemu() } else { yastreb.ArchMeta.arm64_linux() },
+        .Some(.X8664) => yastreb.ArchMeta.x86_64_linux(),
+        _ => match cfg.kind {
+            .Ios => yastreb.ArchMeta.arm64e_ios(),
+            .Qemu => yastreb.ArchMeta.aarch64_qemu(),
+            .Mock | .Linux | .Blackbox => yastreb.ArchMeta.x86_64_linux(),
+        },
+    }
+    let adjusted_arch = yastreb.ArchMeta {
+        page_size: match cfg.page_size_override {
+            .Some(ps) => ps,
+            .None => arch.page_size,
+        },
+        pac_data_mask: match cfg.pac_mask_override {
+            .Some(pm) => .Some(pm),
+            .None => arch.pac_data_mask,
+        },
+        pac_insn_mask: match cfg.pac_mask_override {
+            .Some(pm) => .Some(pm),
+            .None => arch.pac_insn_mask,
+        },
+        ..arch
+    }
+    let is_bb = cfg.kind == .Blackbox || cfg.provider_alias == .Some("ios-ips")
+    Ledger {
+        target: cfg.target.clone(),
+        provider: .Some(cfg.clone()),
+        arch: adjusted_arch,
+        blackbox_mode: is_bb,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers (UUID normalization, checked signed pointer math)
+// ---------------------------------------------------------------------------
+
+priv fn normalize_uuid(raw: str) -> str {
+    let s = raw.trim()
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let bytes: [u8] = s
+    for i in 0u64..bytes.len() {
+        let c = bytes[i]
+        if c == '-' || c == ' ' || c == '\t' { continue }
+        let lower = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        b.push_byte(lower)
+    }
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => s,
+    }
+}
+
+/// Verifies two build UUIDs / GNU build-ids match when both are present, failing `BINARY_MISMATCH_ERROR` otherwise.
+pub fn verify_build_uuid_match(module_name: str, expected_uuid: str, actual_uuid: str) -> () fails { yastreb.YastrebError } {
+    let e = normalize_uuid(expected_uuid)
+    let a = normalize_uuid(actual_uuid)
+    if !e.is_empty() && !a.is_empty() && e != a {
+        fail yastreb.YastrebError.binary_mismatch(module_name, expected_uuid, actual_uuid)
+    }
+}
+
+priv fn checked_add_signed(base: u64, delta: i64, context: str) -> u64 fails { yastreb.YastrebError } {
+    if delta >= 0i64 {
+        let add = delta.to_u64()
+        if add > std.u64.MAX - base {
+            fail yastreb.YastrebError.overflow("$context: addition overflow")
+        }
+        base + add
+    } else {
+        let sub = if delta == std.i64.MIN { 9223372036854775808u64 } else { (0i64 - delta).to_u64() }
+        if sub > base {
+            fail yastreb.YastrebError.overflow("$context: subtraction underflow")
+        }
+        base - sub
+    }
+}
+
+priv fn checked_sub_to_i64(a: u64, b: u64, context: str) -> i64 fails { yastreb.YastrebError } {
+    if a >= b {
+        let diff = a - b
+        if diff > 9223372036854775807u64 {
+            fail yastreb.YastrebError.overflow("$context: positive slide exceeds i64.MAX")
+        }
+        diff.to_i64()
+    } else {
+        let diff = b - a
+        if diff > 9223372036854775808u64 {
+            fail yastreb.YastrebError.overflow("$context: negative slide exceeds i64.MIN")
+        }
+        if diff == 9223372036854775808u64 {
+            std.i64.MIN
+        } else {
+            0i64 - diff.to_i64()
+        }
+    }
+}
+
+priv fn provider_page_size_override(l: Ledger) -> Option<u64> {
+    match l.provider {
+        .Some(cfg) => cfg.page_size_override,
+        .None => .None,
+    }
+}
+
+priv fn provider_pac_mask_override(l: Ledger) -> Option<u64> {
+    match l.provider {
+        .Some(cfg) => cfg.pac_mask_override,
+        .None => .None,
+    }
+}
+
+/// Computes the effective normalization options for `l` (respecting `provider.pac_mask_override`).
+pub fn Ledger.normalize_options(l: Ledger, purpose: yastreb.normalize.PointerPurpose) -> yastreb.normalize.NormalizeOptions {
+    yastreb.normalize.NormalizeOptions {
+        pac_mask: provider_pac_mask_override(l),
+        purpose,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Monotonic Epoch Management & Snapshot Synchronization
+// ---------------------------------------------------------------------------
+
+/// Monotonically advances the session epoch (invalidating prior dynamic runtime anchors).
+pub fn Ledger.bump_epoch(mut l: Ledger) -> u64 {
+    l.epoch += 1u64
+    l.epoch
+}
+
+priv fn find_module_index(modules: Vec<yastreb.ModuleInfo>, name: str, path: str) -> Option<u64> {
+    for i in 0u64..modules.len() {
+        let m = modules[i]
+        if (!name.is_empty() && m.name == name) || (!path.is_empty() && m.path == path) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn detect_epoch_bump_reason(l: Ledger, snap: yastreb.SnapshotRecord) -> Option<str> {
+    if l.epoch == 0u64 {
+        return .Some("initial sync")
+    }
+    if !l.target.is_empty() && snap.target != l.target {
+        return .Some("target changed (${l.target} -> ${snap.target})")
+    }
+    if l.identity is .Some(prev_id) {
+        if prev_id.pid is .Some(p0) && snap.identity.pid is .Some(p1) && p0 != p1 {
+            return .Some("PID changed ($p0 -> $p1)")
+        }
+        if prev_id.boot_uuid is .Some(b0) && snap.identity.boot_uuid is .Some(b1) && b0 != b1 {
+            return .Some("boot UUID changed")
+        }
+    }
+    // Check if any existing module shifted its live runtime_base or ASLR slide.
+    for live_mod in snap.modules {
+        if find_module_index(l.modules, live_mod.name, live_mod.path) is .Some(idx) {
+            let prev = l.modules[idx]
+            if prev.runtime_base is .Some(rb0) && live_mod.runtime_base is .Some(rb1) && rb0 != rb1 {
+                return .Some("ASLR base shift for ${live_mod.name} (${yastreb.format_hex_u64(rb0)} -> ${yastreb.format_hex_u64(rb1)})")
+            }
+            let sl0 = prev.effective_slide()
+            let sl1 = live_mod.effective_slide()
+            if sl0 is .Some(s0) && sl1 is .Some(s1) && s0 != s1 {
+                return .Some("ASLR slide shift for ${live_mod.name} (${yastreb.format_signed_hex(s0)} -> ${yastreb.format_signed_hex(s1)})")
+            }
+        }
+    }
+    if snap.epoch > l.epoch {
+        return .Some("provider epoch advanced (${l.epoch} -> ${snap.epoch})")
+    }
+    .None
+}
+
+priv fn merge_module_records(existing: yastreb.ModuleInfo, incoming: yastreb.ModuleInfo) -> yastreb.ModuleInfo fails { yastreb.YastrebError } {
+    verify_build_uuid_match(
+        if !incoming.name.is_empty() { incoming.name } else { existing.name },
+        existing.build_uuid,
+        incoming.build_uuid,
+    )?
+    let merged_uuid = if !incoming.build_uuid.is_empty() { incoming.build_uuid.clone() } else { existing.build_uuid.clone() }
+    let merged_format = if !incoming.format.is_empty() { incoming.format.clone() } else { existing.format.clone() }
+    let merged_arch = if incoming.arch != .Unknown { incoming.arch } else { existing.arch }
+    let merged_static_base = if existing.static_base != 0u64 && incoming.static_base == 0u64 {
+        existing.static_base
+    } else if incoming.static_base != 0u64 {
+        incoming.static_base
+    } else {
+        existing.static_base
+    }
+    let merged_runtime_base: Option<u64> = match incoming.runtime_base {
+        .Some(rb) => .Some(rb),
+        .None => existing.runtime_base,
+    }
+    let merged_size = if incoming.size > 0u64 { incoming.size } else { existing.size }
+    let merged_slide: Option<i64> = match incoming.slide {
+        .Some(sl) => .Some(sl),
+        .None => match merged_runtime_base {
+            .Some(rb) => if merged_static_base > 0u64 || existing.slide is .None {
+                let comp = try checked_sub_to_i64(rb, merged_static_base, "module slide")
+                match comp {
+                    .Ok(s) => .Some(s),
+                    .Err(_) => existing.slide,
+                }
+            } else {
+                existing.slide
+            },
+            .None => existing.slide,
+        },
+    }
+    let merged_segments = if !incoming.segments.is_empty() { incoming.segments.clone() } else { existing.segments.clone() }
+    let merged_sections = if !incoming.sections.is_empty() { incoming.sections.clone() } else { existing.sections.clone() }
+    let merged_symbols = if !incoming.symbols.is_empty() { incoming.symbols.clone() } else { existing.symbols.clone() }
+    let merged_conf = yastreb.Confidence.max(existing.confidence, incoming.confidence)
+    yastreb.ModuleInfo {
+        name: if !incoming.name.is_empty() { incoming.name.clone() } else { existing.name.clone() },
+        path: if !incoming.path.is_empty() { incoming.path.clone() } else { existing.path.clone() },
+        build_uuid: merged_uuid,
+        format: merged_format,
+        arch: merged_arch,
+        static_base: merged_static_base,
+        runtime_base: merged_runtime_base,
+        size: merged_size,
+        slide: merged_slide,
+        segments: merged_segments,
+        sections: merged_sections,
+        symbols: merged_symbols,
+        confidence: merged_conf,
+    }
+}
+
+/// Applies a captured [[yastreb.SnapshotRecord]] to the ledger:
+/// - bumps `epoch` monotonically on initial sync, target/PID change, or ASLR base/slide shift
+/// - verifies build-UUID parity against previously loaded static modules (`BINARY_MISMATCH_ERROR`)
+/// - auto-registers live register anchors (`$pc`, `$sp`, `$fp`, plus `$rip`/`$rsp`/`$rbp`/`$lr`)
+pub fn Ledger.apply_snapshot(mut l: Ledger, snap: yastreb.SnapshotRecord) -> SyncOutcome fails { yastreb.YastrebError } {
+    // First validate module build-UUID parity before mutating ledger state.
+    let merged_mods: Vec<yastreb.ModuleInfo> = l.modules.clone()
+    for live_mod in snap.modules {
+        match find_module_index(merged_mods, live_mod.name, live_mod.path) {
+            .Some(idx) => {
+                let merged = merge_module_records(merged_mods[idx], live_mod)?
+                merged_mods[idx] = move merged
+            }
+            .None => {
+                merged_mods.push(live_mod.clone())
+            }
+        }
+    }
+
+    let bump_reason_opt = detect_epoch_bump_reason(l, snap)
+    let bumped = bump_reason_opt is .Some(_)
+    let reason = match bump_reason_opt {
+        .Some(r) => {
+            let next_epoch = if snap.epoch > l.epoch { snap.epoch } else { l.epoch + 1u64 }
+            l.epoch = next_epoch
+            r
+        }
+        .None => "synchronized (epoch unchanged)",
+    }
+
+    l.target = snap.target.clone()
+    // Preserve provider overrides for page_size / pac_mask when adopting snapshot arch.
+    let updated_arch = yastreb.ArchMeta {
+        page_size: match provider_page_size_override(l) {
+            .Some(ps) => ps,
+            .None => snap.arch.page_size,
+        },
+        pac_data_mask: match provider_pac_mask_override(l) {
+            .Some(pm) => .Some(pm),
+            .None => snap.arch.pac_data_mask,
+        },
+        pac_insn_mask: match provider_pac_mask_override(l) {
+            .Some(pm) => .Some(pm),
+            .None => snap.arch.pac_insn_mask,
+        },
+        ..snap.arch.clone()
+    }
+    l.arch = updated_arch
+    l.identity = .Some(snap.identity.clone())
+    l.regions = snap.regions.clone()
+    l.modules = move merged_mods
+    l.registers = snap.registers.clone()
+
+    let registered_anchors: Vec<str> = []
+    let nudges: Vec<str> = []
+
+    if snap.registers is .Some(regs) {
+        if regs.pc() is .Some(pc_val) {
+            let ns = register_live_reg_anchor(mut l, r"$pc", pc_val, .Code, "sync:register:pc")?
+            registered_anchors.push(r"$pc")
+            for n in ns { nudges.push(n.clone()) }
+            if l.arch.arch == .X8664 {
+                let _ = register_live_reg_anchor(mut l, r"$rip", pc_val, .Code, "sync:register:rip")?
+                registered_anchors.push(r"$rip")
+            }
+        }
+        if regs.sp() is .Some(sp_val) {
+            let ns = register_live_reg_anchor(mut l, r"$sp", sp_val, .Data, "sync:register:sp")?
+            registered_anchors.push(r"$sp")
+            for n in ns { nudges.push(n.clone()) }
+            if l.arch.arch == .X8664 {
+                let _ = register_live_reg_anchor(mut l, r"$rsp", sp_val, .Data, "sync:register:rsp")?
+                registered_anchors.push(r"$rsp")
+            }
+        }
+        if regs.fp() is .Some(fp_val) {
+            let ns = register_live_reg_anchor(mut l, r"$fp", fp_val, .Data, "sync:register:fp")?
+            registered_anchors.push(r"$fp")
+            for n in ns { nudges.push(n.clone()) }
+            if l.arch.arch == .X8664 {
+                let _ = register_live_reg_anchor(mut l, r"$rbp", fp_val, .Data, "sync:register:rbp")?
+                registered_anchors.push(r"$rbp")
+            }
+        }
+        if regs.lr() is .Some(lr_val) {
+            let ns = register_live_reg_anchor(mut l, r"$lr", lr_val, .Code, "sync:register:lr")?
+            registered_anchors.push(r"$lr")
+            for n in ns { nudges.push(n.clone()) }
+        }
+    }
+
+    let stamped_snap = yastreb.SnapshotRecord { epoch: l.epoch, ..snap.clone() }
+    l.snapshots.push(move stamped_snap)
+
+    SyncOutcome {
+        epoch: l.epoch,
+        bumped,
+        reason,
+        region_count: l.regions.len(),
+        module_count: l.modules.len(),
+        registered_anchors,
+        nudges,
+    }
+}
+
+priv fn register_live_reg_anchor(
+    mut l: Ledger,
+    handle: str,
+    raw_val: u64,
+    purpose: yastreb.normalize.PointerPurpose,
+    provenance: str,
+) -> Vec<str> fails { yastreb.YastrebError } {
+    let norm = yastreb.normalize.normalize_pointer_with(raw_val, l.arch, l.normalize_options(purpose))
+    let cls = yastreb.classify_address_from_data(.RuntimeVa, norm.canonical_value, l.regions, l.modules)
+    let mod_name = match cls.module {
+        .Some(m) => m,
+        .None => "",
+    }
+    let build_uuid = match find_module_index(l.modules, mod_name, "") {
+        .Some(idx) => l.modules[idx].build_uuid.clone(),
+        .None => "",
+    }
+    let slide: Option<i64> = match find_module_index(l.modules, mod_name, "") {
+        .Some(idx) => l.modules[idx].effective_slide(),
+        .None => .None,
+    }
+    let anchor = yastreb.Anchor {
+        handle: handle.clone(),
+        target: l.target.clone(),
+        epoch: l.epoch,
+        space: .RuntimeVa,
+        raw_value: raw_val,
+        canonical_value: norm.canonical_value,
+        pointer_flags: norm.flags,
+        confidence: .VerifiedLive,
+        provenance: provenance.clone(),
+        module: mod_name,
+        build_uuid,
+        perms: cls.perms,
+        slide,
+        run: l.active_run.clone(),
+        tag: .Some("register"),
+        symbol: cls.symbol,
+    }
+    let _ = l.add_anchor(anchor)?
+    norm.nudges
+}
+
+/// Captures a fresh snapshot from `prov` and synchronizes the ledger.
+pub fn Ledger.sync_provider(mut l: Ledger, mut prov: yastreb.RuntimeProvider) -> SyncOutcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    let snap = prov.capture_snapshot(l.epoch)?
+    l.apply_snapshot(snap)?
+}
+
+// ---------------------------------------------------------------------------
+// Anchor CRUD & Stale-Epoch Enforcement
+// ---------------------------------------------------------------------------
+
+/// Inserts or replaces an anchor in the ledger after validating handle syntax.
+pub fn Ledger.add_anchor(mut l: Ledger, anchor: yastreb.Anchor) -> yastreb.Anchor fails { yastreb.YastrebError } {
+    if !yastreb.Anchor.is_valid_handle(anchor.handle) {
+        fail yastreb.YastrebError.invalid_argument(
+            "invalid anchor handle '${anchor.handle}' (must start with '@' or '$$' followed by [A-Za-z0-9_.-:])",
+        )
+    }
+    for i in 0u64..l.anchors.len() {
+        if l.anchors[i].handle == anchor.handle {
+            l.anchors[i] = anchor.clone()
+            return anchor.clone()
+        }
+    }
+    l.anchors.push(anchor.clone())
+    anchor.clone()
+}
+
+/// Normalizes `raw_value`, enriches module/segment/symbol metadata, stamps the active epoch & run,
+/// and registers the resulting anchor in the ledger.
+pub fn Ledger.create_anchor(
+    mut l: Ledger,
+    handle: str,
+    space: yastreb.AddressSpace,
+    raw_value: u64,
+    confidence: yastreb.Confidence,
+    provenance: str,
+    module_hint: str,
+    tag: Option<str>,
+    symbol_hint: Option<str>,
+) -> yastreb.Anchor fails { yastreb.YastrebError } {
+    if !yastreb.Anchor.is_valid_handle(handle) {
+        fail yastreb.YastrebError.invalid_argument(
+            "invalid anchor handle '$handle' (must start with '@' or '$$')",
+        )
+    }
+    let (canonical_val, ptr_flags) = if space.is_virtual() {
+        let norm = yastreb.normalize.normalize_pointer_with(raw_value, l.arch, l.normalize_options(.Code))
+        (norm.canonical_value, norm.flags)
+    } else {
+        (raw_value, yastreb.PointerFlags.none())
+    }
+    let cls = yastreb.classify_address_from_data(space, canonical_val, l.regions, l.modules)
+    let mod_name = if !module_hint.is_empty() {
+        module_hint.clone()
+    } else {
+        match cls.module {
+            .Some(m) => m,
+            .None => "",
+        }
+    }
+    let mod_idx = find_module_index(l.modules, mod_name, "")
+    let build_uuid = match mod_idx {
+        .Some(idx) => l.modules[idx].build_uuid.clone(),
+        .None => "",
+    }
+    let slide: Option<i64> = match mod_idx {
+        .Some(idx) => l.modules[idx].effective_slide(),
+        .None => .None,
+    }
+    let sym: Option<str> = match symbol_hint {
+        .Some(s) => .Some(s.clone()),
+        .None => cls.symbol,
+    }
+    let anchor = yastreb.Anchor {
+        handle: handle.clone(),
+        target: l.target.clone(),
+        epoch: l.epoch,
+        space,
+        raw_value,
+        canonical_value: canonical_val,
+        pointer_flags: ptr_flags,
+        confidence,
+        provenance: provenance.clone(),
+        module: mod_name,
+        build_uuid,
+        perms: cls.perms,
+        slide,
+        run: l.active_run.clone(),
+        tag: tag.clone(),
+        symbol: sym,
+    }
+    l.add_anchor(anchor)?
+}
+
+/// Returns the stored anchor matching `handle` (regardless of epoch), or `.None`.
+pub fn Ledger.get_anchor(l: Ledger, handle: str) -> Option<yastreb.Anchor> {
+    for a in l.anchors {
+        if a.handle == handle {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+/// Removes and returns the anchor matching `handle`, or `.None`.
+pub fn Ledger.remove_anchor(mut l: Ledger, handle: str) -> Option<yastreb.Anchor> {
+    let found: Option<u64> = .None
+    for i in 0u64..l.anchors.len() {
+        if l.anchors[i].handle == handle {
+            found = .Some(i)
+            break
+        }
+    }
+    match found {
+        .None => .None,
+        .Some(idx) => {
+            let removed = l.anchors[idx].clone()
+            let next: Vec<yastreb.Anchor> = Vec.with_capacity<yastreb.Anchor>(l.anchors.len() - 1u64)
+            for i in 0u64..l.anchors.len() {
+                if i != idx {
+                    next.push(l.anchors[i].clone())
+                }
+            }
+            l.anchors = move next
+            .Some(removed)
+        }
+    }
+}
+
+/// Lists anchors in the ledger; when `current_epoch_only` is `true`, omits stale dynamic anchors.
+pub fn Ledger.list_anchors(l: Ledger, current_epoch_only: bool) -> Vec<yastreb.Anchor> {
+    if !current_epoch_only {
+        return l.anchors.clone()
+    }
+    let out: Vec<yastreb.Anchor> = []
+    for a in l.anchors {
+        if !a.is_stale(l.epoch) {
+            out.push(a.clone())
+        }
+    }
+    move out
+}
+
+/// Resolves `handle` from the ledger.
+/// Hard-blocks stale dynamic anchors with `STALE_EPOCH_ERROR` when `require_current_epoch` is `true`.
+pub fn Ledger.resolve_anchor(l: Ledger, handle: str, require_current_epoch: bool) -> yastreb.Anchor fails { yastreb.YastrebError } {
+    let anchor = match l.get_anchor(handle) {
+        .Some(a) => a,
+        .None => fail yastreb.YastrebError.not_found("anchor handle '$handle' not found in ledger")
+            .with_handle(handle)
+            .with_hint("create it with `yastreb anchor $handle ...` or inspect existing anchors"),
+    }
+    if require_current_epoch && anchor.is_stale(l.epoch) {
+        fail yastreb.YastrebError.stale_epoch(anchor.handle, anchor.epoch, l.epoch)
+    }
+    anchor
+}
+
+// ---------------------------------------------------------------------------
+// Module Pairing & Rebase Engine
+// ---------------------------------------------------------------------------
+
+/// Registers or pairs a static/live binary [[yastreb.ModuleInfo]], enforcing ELF build-ID / Mach-O
+/// `LC_UUID` verification (`BINARY_MISMATCH_ERROR`) whenever both sides carry a UUID.
+pub fn Ledger.load_module(mut l: Ledger, module_info: yastreb.ModuleInfo) -> yastreb.ModuleInfo fails { yastreb.YastrebError } {
+    match find_module_index(l.modules, module_info.name, module_info.path) {
+        .Some(idx) => {
+            let merged = merge_module_records(l.modules[idx], module_info)?
+            l.modules[idx] = merged.clone()
+            merged
+        }
+        .None => {
+            l.modules.push(module_info.clone())
+            module_info.clone()
+        }
+    }
+}
+
+/// Rebases a module using explicit `slide` or `runtime_base` (`runtime_va = static_va + slide`):
+/// - Enforces build-UUID parity when `expected_build_uuid` is supplied (`BINARY_MISMATCH_ERROR`)
+/// - Auto-selects platform page-alignment guard (`0x1000` Linux/x86, `0x4000` iOS/Apple Silicon,
+///   `0x10000` Windows PE, or explicit override) and rejects violations (`ALIGNMENT_ERROR`)
+/// - Bumps monotonic epoch on base/slide change and optionally rebases module anchors in place
+pub fn Ledger.rebase_module(mut l: Ledger, req: RebaseRequest) -> RebaseOutcome fails { yastreb.YastrebError } {
+    let idx = match find_module_index(l.modules, req.module_name, req.module_name) {
+        .Some(i) => i,
+        .None => fail yastreb.YastrebError.not_found("module '${req.module_name}' not found in ledger"),
+    }
+    let mod_info = l.modules[idx].clone()
+
+    if req.expected_build_uuid is .Some(exp_uuid) {
+        verify_build_uuid_match(mod_info.name, exp_uuid, mod_info.build_uuid)?
+    }
+
+    let static_base = match req.static_base {
+        .Some(sb) => sb,
+        .None => mod_info.static_base,
+    }
+    let old_slide = mod_info.effective_slide()
+    let old_runtime_base = mod_info.runtime_base
+
+    let (new_slide, new_runtime_base): (i64, u64) = match req.slide {
+        .Some(sl) => {
+            let rb = checked_add_signed(static_base, sl, "rebase ${mod_info.name}: runtime_va = static_va + slide")?
+            (sl, rb)
+        }
+        .None => match req.runtime_base {
+            .Some(rb) => {
+                let sl = checked_sub_to_i64(rb, static_base, "rebase ${mod_info.name}: slide = runtime_base - static_base")?
+                (sl, rb)
+            }
+            .None => fail yastreb.YastrebError.invalid_argument("rebase requires either `slide` or `runtime_base`"),
+        },
+    }
+
+    // Platform alignment guard (0x1000 Linux/x86, 0x4000 iOS/Apple Silicon, 0x10000 Windows PE).
+    let page_override: Option<u64> = match req.page_size_override {
+        .Some(ps) => .Some(ps),
+        .None => provider_page_size_override(l),
+    }
+    let align = yastreb.normalize.platform_page_size(l.arch, page_override)
+    yastreb.normalize.validate_slide_alignment(new_slide, align, "rebase slide for module ${mod_info.name}")?
+
+    let shifted = match old_runtime_base {
+        .Some(old_rb) => old_rb != new_runtime_base,
+        .None => true,
+    }
+    if req.bump_epoch && (shifted || l.epoch == 0u64) {
+        l.epoch += 1u64
+    }
+
+    l.modules[idx] = yastreb.ModuleInfo {
+        static_base,
+        runtime_base: .Some(new_runtime_base),
+        slide: .Some(new_slide),
+        ..mod_info.clone()
+    }
+
+    let rebased_handles: Vec<str> = []
+    let nudges: Vec<str> = []
+    if req.rebase_anchors {
+        for i in 0u64..l.anchors.len() {
+            let a = l.anchors[i].clone()
+            if a.module == mod_info.name && a.space == .RuntimeVa {
+                let prev_slide_opt: Option<i64> = match a.slide {
+                    .Some(s) => .Some(s),
+                    .None => old_slide,
+                }
+                if prev_slide_opt is .Some(prev_sl) {
+                    let static_va = checked_add_signed(a.canonical_value, 0i64 - prev_sl, "unslide ${a.handle}")?
+                    let rebased_va = checked_add_signed(static_va, new_slide, "reslide ${a.handle}")?
+                    let h = a.handle.clone()
+                    let prov = a.provenance.clone()
+                    l.anchors[i] = yastreb.Anchor {
+                        epoch: l.epoch,
+                        raw_value: rebased_va,
+                        canonical_value: rebased_va,
+                        slide: .Some(new_slide),
+                        provenance: "rebased($prov)",
+                        ..move a
+                    }
+                    rebased_handles.push(move h)
+                }
+            }
+        }
+    }
+
+    if !rebased_handles.is_empty() {
+        nudges.push("[INFO] Rebased ${rebased_handles.len()} anchor(s) in ${mod_info.name} to epoch ${l.epoch} with slide ${yastreb.format_signed_hex(new_slide)}.")
+    }
+
+    RebaseOutcome {
+        module: mod_info.name,
+        static_base,
+        runtime_base: new_runtime_base,
+        slide: new_slide,
+        alignment_checked: align,
+        epoch: l.epoch,
+        rebased_handles,
+        nudges,
+    }
+}
+
+/// Explicitly rebases a single anchor handle (static or stale runtime) to the current epoch using
+/// either `explicit_slide` or its module's active ASLR slide (`runtime_va = static_va + slide`).
+pub fn Ledger.rebase_anchor(
+    mut l: Ledger,
+    handle: str,
+    explicit_slide: Option<i64>,
+    page_size_override: Option<u64>,
+) -> yastreb.Anchor fails { yastreb.YastrebError } {
+    let a = match l.get_anchor(handle) {
+        .Some(anc) => anc,
+        .None => fail yastreb.YastrebError.not_found("anchor '$handle' not found in ledger"),
+    }
+    let target_slide: i64 = match explicit_slide {
+        .Some(sl) => sl,
+        .None => match find_module_index(l.modules, a.module, "") {
+            .Some(idx) => match l.modules[idx].effective_slide() {
+                .Some(sl) => sl,
+                .None => fail yastreb.YastrebError.provider("module '${a.module}' has no known ASLR slide for rebase"),
+            },
+            .None => fail yastreb.YastrebError.not_found("cannot rebase '$handle': module '${a.module}' not found"),
+        },
+    }
+    let page_ov: Option<u64> = match page_size_override {
+        .Some(ps) => .Some(ps),
+        .None => provider_page_size_override(l),
+    }
+    let align = yastreb.normalize.platform_page_size(l.arch, page_ov)
+    yastreb.normalize.validate_slide_alignment(target_slide, align, "rebase anchor $handle")?
+
+    let static_va: u64 = match a.space {
+        .StaticVa => a.canonical_value,
+        .RuntimeVa => match a.slide {
+            .Some(old_sl) => checked_add_signed(a.canonical_value, 0i64 - old_sl, "unslide $handle")?,
+            .None => fail yastreb.YastrebError.provider("anchor '$handle' lacks prior slide; cannot rebase safely"),
+        },
+        .Rva => match find_module_index(l.modules, a.module, "") {
+            .Some(idx) => l.modules[idx].static_base.wrapping_add(a.canonical_value),
+            .None => fail yastreb.YastrebError.not_found("module '${a.module}' needed to rebase RVA anchor '$handle'"),
+        },
+        .File | .Gva | .Gpa | .Hva => fail yastreb.YastrebError.space_mismatch(
+            "static_va|runtime_va|rva",
+            a.space.as_str(),
+            "rebase_anchor $handle",
+        ),
+    }
+    let new_runtime_va = checked_add_signed(static_va, target_slide, "rebase $handle: static_va + slide")?
+    let updated = yastreb.Anchor {
+        epoch: l.epoch,
+        space: .RuntimeVa,
+        raw_value: new_runtime_va,
+        canonical_value: new_runtime_va,
+        slide: .Some(target_slide),
+        provenance: "rebased(${a.provenance})",
+        ..a
+    }
+    l.add_anchor(updated)?
+}
+
+/// Normalizes and converts `raw_value` from `from_space` to `to_space` against ledger modules/regions.
+pub fn Ledger.convert_address(
+    l: Ledger,
+    raw_value: u64,
+    from_space: yastreb.AddressSpace,
+    to_space: yastreb.AddressSpace,
+) -> yastreb.TranslationResult fails { yastreb.YastrebError } {
+    let (canonical, ptr_flags) = if from_space.is_virtual() {
+        let norm = yastreb.normalize.normalize_pointer_with(raw_value, l.arch, l.normalize_options(.Code))
+        (norm.canonical_value, norm.flags)
+    } else {
+        (raw_value, yastreb.PointerFlags.none())
+    }
+    let tr = yastreb.translate_address_from_data(from_space, to_space, canonical, l.modules, l.regions)?
+    yastreb.TranslationResult {
+        input_value: raw_value,
+        pointer_flags: ptr_flags,
+        ..tr
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VM Snapshot Epoch Binding (`savevm` / `loadvm`)
+// ---------------------------------------------------------------------------
+
+/// Binds the current ledger epoch, anchors, modules, regions, and registers to a named snapshot.
+pub fn Ledger.save_named_snapshot(mut l: Ledger, name: str, note: Option<str>) -> NamedSnapshot fails { yastreb.YastrebError } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        fail yastreb.YastrebError.invalid_argument("snapshot name cannot be empty")
+    }
+    let snap = NamedSnapshot {
+        name: trimmed.clone(),
+        epoch: l.epoch,
+        target: l.target.clone(),
+        arch: l.arch.clone(),
+        identity: l.identity.clone(),
+        anchors: l.anchors.clone(),
+        modules: l.modules.clone(),
+        regions: l.regions.clone(),
+        registers: l.registers.clone(),
+        active_run: l.active_run.clone(),
+        note: note.clone(),
+    }
+    for i in 0u64..l.named_snapshots.len() {
+        if l.named_snapshots[i].name == trimmed {
+            l.named_snapshots[i] = snap.clone()
+            return snap
+        }
+    }
+    l.named_snapshots.push(snap.clone())
+    snap
+}
+
+/// Restores a previously bound named snapshot (reinstating its matching epoch, anchors, modules,
+/// regions, and registers so snapshot-era anchors remain valid rather than becoming stale).
+pub fn Ledger.load_named_snapshot(mut l: Ledger, name: str) -> NamedSnapshot fails { yastreb.YastrebError } {
+    let trimmed = name.trim()
+    for snap in l.named_snapshots {
+        if snap.name == trimmed {
+            l.epoch = snap.epoch
+            l.target = snap.target.clone()
+            l.arch = snap.arch.clone()
+            l.identity = snap.identity.clone()
+            l.anchors = snap.anchors.clone()
+            l.modules = snap.modules.clone()
+            l.regions = snap.regions.clone()
+            l.registers = snap.registers.clone()
+            l.active_run = snap.active_run.clone()
+            return snap.clone()
+        }
+    }
+    fail yastreb.YastrebError.not_found("named snapshot '$trimmed' not found in ledger")
+}
+
+/// Lists all saved named VM/session snapshot names in insertion order.
+pub fn Ledger.list_named_snapshots(l: Ledger) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in l.named_snapshots {
+        out.push(s.name.clone())
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic JSON Disk Persistence
+// ---------------------------------------------------------------------------
+
+/// Serializes the ledger to deterministic key-sorted pretty JSON.
+pub fn Ledger.to_json_pretty(l: Ledger) -> str fails { yastreb.YastrebError } {
+    yastreb.encode_canonical_pretty(l)?
+}
+
+/// Deserializes a ledger from JSON text.
+pub fn Ledger.from_json(text: str) -> Ledger fails { yastreb.YastrebError } {
+    yastreb.decode_json<Ledger>(text)?
+}
+
+/// Persists the ledger deterministically to disk (`std.sys.write_text` performs durable atomic write).
+pub fn Ledger.save_to_file(l: Ledger, path: str) -> () needs { std.sys.Fs } fails { yastreb.YastrebError } {
+    let json_text = l.to_json_pretty()?
+    try {
+        std.sys.write_text(path, "$json_text\n")?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail yastreb.YastrebError.io("failed to save ledger '$p': $kind"),
+    }
+}
+
+/// Loads a persisted ledger JSON file from disk.
+pub fn Ledger.load_from_file(path: str) -> Ledger needs { std.sys.Fs } fails { yastreb.YastrebError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail yastreb.YastrebError.io("failed to read ledger '$p': $kind"),
+        std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in ledger '$path' at byte $at"),
+    }
+    Ledger.from_json(text)?
 }

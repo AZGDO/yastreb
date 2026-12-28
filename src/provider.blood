@@ -34,9 +34,9 @@ pub fn ProviderKind.as_str(k: ProviderKind) -> str {
 pub fn ProviderKind.from_str(s: str) -> Option<ProviderKind> {
     let t = s.trim()
     if t == "mock" { .Some(.Mock) }
-    else if t == "linux" { .Some(.Linux) }
+    else if t == "linux" || t == "linux-gdb" || t == "linux-proc" { .Some(.Linux) }
     else if t == "qemu" { .Some(.Qemu) }
-    else if t == "ios" { .Some(.Ios) }
+    else if t == "ios" || t == "ios-lldb" || t == "ios-ips" { .Some(.Ios) }
     else if t == "blackbox" { .Some(.Blackbox) }
     else { .None }
 }
@@ -44,7 +44,7 @@ pub fn ProviderKind.from_str(s: str) -> Option<ProviderKind> {
 pub fn ProviderKind.parse(s: str) -> ProviderKind fails { YastrebError } {
     match ProviderKind.from_str(s) {
         .Some(k) => k,
-        .None => fail YastrebError.parse("unknown provider kind '$s' (expected: mock, linux, qemu, ios, blackbox)"),
+        .None => fail YastrebError.parse("unknown provider kind '$s' (expected: mock, linux, linux-gdb, linux-proc, qemu, ios, ios-lldb, ios-ips, blackbox)"),
     }
 }
 
@@ -65,6 +65,10 @@ pub struct ProviderConfig {
     @std.Json(omit_empty: true) pub binary_path: Option<str> = .None,
     @std.Json(omit_empty: true) pub evidence_dir: Option<str> = .None,
     @std.Json(omit_empty: true) pub arch_override: Option<ArchKind> = .None,
+    @std.Json(omit_empty: true) pub page_size_override: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub pac_mask_override: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub dump_path: Option<str> = .None,
+    @std.Json(omit_empty: true) pub provider_alias: Option<str> = .None,
 }
 
 // ---------------------------------------------------------------------------
@@ -1048,20 +1052,32 @@ priv fn strip_prefix_opt(s: str, prefix: str) -> Option<str> {
 
 /// Parses a Yastreb target URI into a [[ProviderConfig]].
 ///
-/// Supported forms:
+/// Supported forms and aliases:
 /// - `mock:ios` | `mock:linux` | `mock:default`
-/// - `linux:pid=1234` | `linux:gdb://127.0.0.1:1234` | `linux:unix:///tmp/gdb.sock`
-/// - `qemu:gdb://127.0.0.1:1234` | `qemu:gdb://127.0.0.1:1234,qmp=127.0.0.1:4444` | `qemu:unix:///tmp/qmp.sock`
-/// - `ios:usb://UDID` | `ios:usb:pid=4812` | `ios:unix:///var/run/usbmuxd` | `ios:gdb://127.0.0.1:1234`
+/// - `linux:pid=1234` | `linux-proc:1234` | `linux:gdb://127.0.0.1:1234` | `linux-gdb:127.0.0.1:1234` | `linux:unix:///tmp/gdb.sock`
+/// - `qemu:gdb://127.0.0.1:1234` | `qemu:127.0.0.1:1234,qmp=127.0.0.1:4444` | `qemu:unix:///tmp/qmp.sock`
+/// - `ios:usb://UDID` | `ios:usb:pid=4812` | `ios-lldb:gdb://127.0.0.1:1234` | `ios-ips:/path/to/crash.ips`
 /// - `blackbox:/path/to/evidence` | `blackbox:case-name`
 pub fn parse_target_uri(uri: str) -> ProviderConfig fails { YastrebError } {
     let trimmed = uri.trim()
     let pair = try { std.text.split_once(trimmed, ":")? } catch {
-        NotFound { .. } => fail YastrebError.parse("target URI '$uri' must begin with '<provider>:' (mock, linux, qemu, ios, blackbox)"),
+        NotFound { .. } => fail YastrebError.parse("target URI '$uri' must begin with '<provider>:' (mock, linux, linux-gdb, linux-proc, qemu, ios, ios-lldb, ios-ips, blackbox)"),
     }
-    let kind = ProviderKind.parse(pair.before)?
+    let raw_scheme = pair.before.trim()
+    let kind = ProviderKind.parse(raw_scheme)?
     let rest = pair.after
-    let cfg = ProviderConfig { kind, target: trimmed.clone() }
+    let alias_opt: Option<str> = if raw_scheme == "linux-gdb"
+        || raw_scheme == "linux-proc"
+        || raw_scheme == "ios-lldb"
+        || raw_scheme == "ios-ips"
+        || raw_scheme == "qemu"
+        || raw_scheme == "blackbox"
+    {
+        .Some(raw_scheme.clone())
+    } else {
+        .None
+    }
+    let cfg = ProviderConfig { kind, target: trimmed.clone(), provider_alias: alias_opt }
 
     match kind {
         .Mock => {
@@ -1076,6 +1092,20 @@ pub fn parse_target_uri(uri: str) -> ProviderConfig fails { YastrebError } {
                 cfg.port = .Some(pt)
             } else if strip_prefix_opt(rest, "unix://") is .Some(sp) {
                 cfg.socket_path = .Some(sp)
+            } else if raw_scheme == "linux-proc" && !rest.is_empty() {
+                let parsed_pid = try parse_u64_auto(rest)
+                match parsed_pid {
+                    .Ok(n) => { cfg.pid = .Some(n) },
+                    .Err(_) => { cfg.dump_path = .Some(rest.clone()) },
+                }
+            } else if raw_scheme == "linux-gdb" && !rest.is_empty() {
+                if rest.starts_with("/") {
+                    cfg.socket_path = .Some(rest.clone())
+                } else {
+                    let (h, pt) = parse_host_port(rest)?
+                    cfg.host = .Some(h)
+                    cfg.port = .Some(pt)
+                }
             } else if !rest.is_empty() {
                 cfg.binary_path = .Some(rest.clone())
             }
@@ -1102,11 +1132,24 @@ pub fn parse_target_uri(uri: str) -> ProviderConfig fails { YastrebError } {
                         cfg.qmp_host = .Some(qh)
                         cfg.qmp_port = .Some(qp)
                     }
+                } else if strip_prefix_opt(p, "dump=") is .Some(dp) {
+                    cfg.dump_path = .Some(dp)
+                } else if !p.is_empty() && p.contains(":") && cfg.host is .None {
+                    let (h, pt) = parse_host_port(p)?
+                    cfg.host = .Some(h)
+                    cfg.port = .Some(pt)
                 }
             }
             move cfg
         }
         .Ios => {
+            if raw_scheme == "ios-ips" {
+                cfg.arch_override = .Some(.Arm64e)
+                if !rest.is_empty() {
+                    cfg.dump_path = .Some(rest.clone())
+                }
+                return move cfg
+            }
             let parts = rest.split(",")
             for part in parts {
                 let p = part.trim()
@@ -1122,8 +1165,18 @@ pub fn parse_target_uri(uri: str) -> ProviderConfig fails { YastrebError } {
                     let (h, pt) = parse_host_port(hp)?
                     cfg.host = .Some(h)
                     cfg.port = .Some(pt)
+                } else if strip_prefix_opt(p, "lldb://") is .Some(hp) {
+                    let (h, pt) = parse_host_port(hp)?
+                    cfg.host = .Some(h)
+                    cfg.port = .Some(pt)
                 } else if strip_prefix_opt(p, "bundle=") is .Some(bid) {
                     cfg.bundle_id = .Some(bid)
+                } else if strip_prefix_opt(p, "ips=") is .Some(dp) {
+                    cfg.dump_path = .Some(dp)
+                } else if raw_scheme == "ios-lldb" && !p.is_empty() && p.contains(":") && cfg.host is .None {
+                    let (h, pt) = parse_host_port(p)?
+                    cfg.host = .Some(h)
+                    cfg.port = .Some(pt)
                 }
             }
             move cfg
@@ -1131,6 +1184,9 @@ pub fn parse_target_uri(uri: str) -> ProviderConfig fails { YastrebError } {
         .Blackbox => {
             if !rest.is_empty() {
                 cfg.evidence_dir = .Some(rest.clone())
+                if rest.ends_with(".ips") || rest.ends_with(".maps") || rest.ends_with(".txt") || rest.ends_with(".log") || rest.ends_with(".json") {
+                    cfg.dump_path = .Some(rest.clone())
+                }
             }
             move cfg
         }

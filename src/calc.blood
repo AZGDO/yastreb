@@ -1,8 +1,46 @@
-/// Coordinate-safe pointer arithmetic, delta calculation, epoch/space compatibility guards,
-/// and confidence lattice inheritance (`Confidence.min(a, b)`).
-/// Wave 2 owner implements expression evaluation, pointer+offset, pointer-pointer, and rebasing math.
+/// Dimensional Coordinate Calculator & Expression Evaluator:
+/// - Recursive-descent parser supporting `@handle`, `$reg`, hex (`0x...`) & decimal literals,
+///   binary `+`, `-`, `*`, unary `-`/`+`, and parenthesized sub-expressions `(...)`
+/// - Dimensional safety: rejects `addr + addr`, `scalar - addr`, `-addr`, `addr * _`, and
+///   cross-space arithmetic (`SPACE_MISMATCH_ERROR`)
+/// - Epoch & blackbox run guards: rejects stale epoch handles (`STALE_EPOCH_ERROR`) and
+///   cross-epoch / cross-run address subtraction (`EPOCH_MISMATCH_ERROR`)
+/// - Confidence lattice inheritance: `Confidence.min(a, b)`
+/// - Blackbox anti-hallucination gate: rejects raw hex literals `> 0x1000` with
+///   `UNGROUNDED_BLACKBOX_LITERAL` unless `allow_hypothesis = true` (downgrades to `Hypothesis` + warning)
+/// - `--mode normalize`: ARM64e PAC/TBI/x86_64/Thumb canonicalization on raw pointers or handles
 namespace yastreb.calc
 
+pub const BLACKBOX_LITERAL_THRESHOLD: u64 = 0x1000u64
+
+/// Evaluation mode for [[eval_expr]].
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CalcMode {
+    Evaluate,
+    Normalize,
+}
+
+/// Options controlling expression evaluation, blackbox gating, and pointer normalization.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CalcOptions {
+    pub mode: CalcMode = .Evaluate,
+    pub blackbox_mode: bool = false,
+    pub allow_hypothesis: bool = false,
+    pub require_current_epoch: bool = true,
+    @std.Json(omit_empty: true) pub pac_mask_override: Option<u64> = .None,
+    pub pointer_purpose: yastreb.normalize.PointerPurpose = .Code,
+}
+
+/// Dimensional kind of an evaluated expression result.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ValueKind {
+    Address,
+    Scalar,
+}
+
+/// Result of direct `add_offset` helper (preserved from Wave 1 API).
 @derive(Eq, Show, std.Json)
 pub struct CalcResult {
     pub value: u64,
@@ -13,21 +51,30 @@ pub struct CalcResult {
     pub pointer_flags: yastreb.PointerFlags = yastreb.PointerFlags.none(),
 }
 
-/// Computes `anchor + signed_offset` with overflow checks and confidence inheritance (stub).
+/// Rich result returned by [[eval_expr]] for both `Evaluate` and `Normalize` modes.
+@derive(Eq, Show, std.Json)
+pub struct EvalResult {
+    pub kind: ValueKind,
+    pub mode: CalcMode = .Evaluate,
+    pub expression: str,
+    /// Unsigned value for addresses and non-negative scalars (or canonicalized pointer in normalize mode).
+    pub value_u64: u64,
+    /// Signed value for scalar deltas (may be negative for `@a - @b` when `@a < @b`).
+    pub value_i64: i64,
+    pub hex_value: str,
+    @std.Json(omit_empty: true) pub raw_value: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub space: Option<yastreb.AddressSpace> = .None,
+    @std.Json(omit_empty: true) pub epoch: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub module: Option<str> = .None,
+    @std.Json(omit_empty: true) pub run: Option<str> = .None,
+    pub confidence: yastreb.Confidence,
+    pub pointer_flags: yastreb.PointerFlags = yastreb.PointerFlags.none(),
+    pub nudges: Vec<str> = [],
+}
+
+/// Computes `anchor + signed_offset` with overflow checks and confidence inheritance.
 pub fn add_offset(anchor: yastreb.Anchor, offset: i64, offset_confidence: yastreb.Confidence) -> CalcResult fails { yastreb.YastrebError } {
-    let next_val = if offset >= 0i64 {
-        let add = offset.to_u64()
-        if add > std.u64.MAX - anchor.canonical_value {
-            fail yastreb.YastrebError.overflow("pointer addition overflow for ${anchor.handle}")
-        }
-        anchor.canonical_value + add
-    } else {
-        let sub = if offset == std.i64.MIN { 9223372036854775808u64 } else { (0i64 - offset).to_u64() }
-        if sub > anchor.canonical_value {
-            fail yastreb.YastrebError.overflow("pointer subtraction underflow for ${anchor.handle}")
-        }
-        anchor.canonical_value - sub
-    }
+    let next_val = checked_add_signed_u64(anchor.canonical_value, offset, "pointer arithmetic on ${anchor.handle}")?
     CalcResult {
         value: next_val,
         hex_value: yastreb.format_hex_u64(next_val),
@@ -35,5 +82,664 @@ pub fn add_offset(anchor: yastreb.Anchor, offset: i64, offset_confidence: yastre
         epoch: anchor.epoch,
         confidence: yastreb.Confidence.min(anchor.confidence, offset_confidence),
         pointer_flags: anchor.pointer_flags,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Checked Arithmetic Helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add_signed_u64(base: u64, delta: i64, ctx: str) -> u64 fails { yastreb.YastrebError } {
+    if delta >= 0i64 {
+        let add = delta.to_u64()
+        if add > std.u64.MAX - base {
+            fail yastreb.YastrebError.overflow("$ctx: u64 addition overflow")
+        }
+        base + add
+    } else {
+        let sub = if delta == std.i64.MIN { 9223372036854775808u64 } else { (0i64 - delta).to_u64() }
+        if sub > base {
+            fail yastreb.YastrebError.overflow("$ctx: u64 subtraction underflow")
+        }
+        base - sub
+    }
+}
+
+priv fn checked_sub_signed_u64(base: u64, delta: i64, ctx: str) -> u64 fails { yastreb.YastrebError } {
+    if delta == std.i64.MIN {
+        let add: u64 = 9223372036854775808u64
+        if add > std.u64.MAX - base {
+            fail yastreb.YastrebError.overflow("$ctx: u64 overflow subtracting i64.MIN")
+        }
+        base + add
+    } else {
+        checked_add_signed_u64(base, 0i64 - delta, ctx)?
+    }
+}
+
+priv fn checked_diff_i64(a: u64, b: u64, ctx: str) -> i64 fails { yastreb.YastrebError } {
+    if a >= b {
+        let d = a - b
+        if d > 9223372036854775807u64 {
+            fail yastreb.YastrebError.overflow("$ctx: address delta overflows i64")
+        }
+        d.to_i64()
+    } else {
+        let d = b - a
+        if d > 9223372036854775808u64 {
+            fail yastreb.YastrebError.overflow("$ctx: negative address delta underflows i64")
+        }
+        if d == 9223372036854775808u64 { std.i64.MIN } else { 0i64 - d.to_i64() }
+    }
+}
+
+priv fn checked_add_i64(a: i64, b: i64) -> i64 fails { yastreb.YastrebError } {
+    if b > 0i64 && a > std.i64.MAX - b {
+        fail yastreb.YastrebError.overflow("signed scalar addition overflow")
+    }
+    if b < 0i64 && a < std.i64.MIN - b {
+        fail yastreb.YastrebError.overflow("signed scalar addition underflow")
+    }
+    a + b
+}
+
+priv fn checked_sub_i64(a: i64, b: i64) -> i64 fails { yastreb.YastrebError } {
+    if b < 0i64 && a > std.i64.MAX + b {
+        fail yastreb.YastrebError.overflow("signed scalar subtraction overflow")
+    }
+    if b > 0i64 && a < std.i64.MIN + b {
+        fail yastreb.YastrebError.overflow("signed scalar subtraction underflow")
+    }
+    a - b
+}
+
+priv fn checked_mul_i64(a: i64, b: i64) -> i64 fails { yastreb.YastrebError } {
+    if a == 0i64 || b == 0i64 { return 0i64 }
+    if (a == -1i64 && b == std.i64.MIN) || (b == -1i64 && a == std.i64.MIN) {
+        fail yastreb.YastrebError.overflow("signed scalar multiplication overflow")
+    }
+    try { a.checked_mul(b)? } catch {
+        std.Overflow => fail yastreb.YastrebError.overflow("signed scalar multiplication overflow"),
+    }
+}
+
+priv fn checked_neg_i64(a: i64) -> i64 fails { yastreb.YastrebError } {
+    if a == std.i64.MIN {
+        fail yastreb.YastrebError.overflow("unary negation overflow on i64.MIN")
+    }
+    0i64 - a
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv enum Token {
+    Plus,
+    Minus,
+    Star,
+    LParen,
+    RParen,
+    Handle { name: str },
+    Number { raw: str, value: u64, is_hex: bool },
+    End,
+}
+
+priv fn is_ident_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '_' || c == '.' || c == ':'
+}
+
+priv fn is_num_char(c: u8) -> bool {
+    (c >= '0' && c <= '9')
+        || (c >= 'a' && c <= 'f')
+        || (c >= 'A' && c <= 'F')
+        || c == 'x' || c == 'X' || c == '_'
+}
+
+priv fn tokenize(expr: str) -> Vec<Token> fails { yastreb.YastrebError } {
+    let bytes: [u8] = expr
+    let n = bytes.len()
+    let tokens: Vec<Token> = []
+    let i: u64 = 0u64
+
+    while i < n {
+        let c = bytes[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1u64
+            continue
+        }
+        if c == '+' {
+            tokens.push(.Plus)
+            i += 1u64
+            continue
+        }
+        if c == '-' {
+            tokens.push(.Minus)
+            i += 1u64
+            continue
+        }
+        if c == '*' {
+            tokens.push(.Star)
+            i += 1u64
+            continue
+        }
+        if c == '(' {
+            tokens.push(.LParen)
+            i += 1u64
+            continue
+        }
+        if c == ')' {
+            tokens.push(.RParen)
+            i += 1u64
+            continue
+        }
+        if c == '@' || c == '$' {
+            let start = i
+            i += 1u64
+            while i < n && is_ident_char(bytes[i]) {
+                i += 1u64
+            }
+            if i == start + 1u64 {
+                fail yastreb.YastrebError.parse("empty handle after '${expr[start..i]}' in expression '$expr'")
+            }
+            let slice: view str = expr[start..i]
+            tokens.push(.Handle { name: slice.to_owned() })
+            continue
+        }
+        if c >= '0' && c <= '9' {
+            let start = i
+            while i < n && is_num_char(bytes[i]) {
+                i += 1u64
+            }
+            let slice: view str = expr[start..i]
+            let raw = slice.to_owned()
+            let is_hex = raw.starts_with("0x") || raw.starts_with("0X")
+            let value = yastreb.parse_u64_auto(raw)?
+            tokens.push(.Number { raw, value, is_hex })
+            continue
+        }
+        fail yastreb.YastrebError.parse("unexpected character at byte $i in expression '$expr'")
+    }
+    tokens.push(.End)
+    move tokens
+}
+
+// ---------------------------------------------------------------------------
+// Dimensional Runtime Value & Recursive-Descent Evaluator
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv enum DimVal {
+    Addr {
+        value: u64,
+        raw_value: u64,
+        space: yastreb.AddressSpace,
+        epoch: u64,
+        run: Option<str>,
+        confidence: yastreb.Confidence,
+        pointer_flags: yastreb.PointerFlags,
+        module: str,
+        handle: str,
+    },
+    Scalar {
+        signed_value: i64,
+        unsigned_raw: Option<u64>,
+        confidence: yastreb.Confidence,
+        is_literal: bool,
+    },
+}
+
+priv struct EvalState {
+    pub tokens: Vec<Token>,
+    pub pos: u64,
+    pub nudges: Vec<str>,
+}
+
+priv fn EvalState.peek(st: EvalState) -> Token {
+    if st.pos < st.tokens.len() { st.tokens[st.pos].clone() } else { .End }
+}
+
+priv fn EvalState.advance(mut st: EvalState) -> Token {
+    let tok = st.peek()
+    if st.pos < st.tokens.len() { st.pos += 1u64 }
+    tok
+}
+
+priv fn scalar_as_i64(signed_value: i64, unsigned_raw: Option<u64>, ctx: str) -> i64 fails { yastreb.YastrebError } {
+    match unsigned_raw {
+        .Some(u) => {
+            if u > 9223372036854775807u64 {
+                fail yastreb.YastrebError.overflow("$ctx: unsigned literal ${yastreb.format_hex_u64(u)} exceeds signed i64 range")
+            }
+            u.to_i64()
+        }
+        .None => signed_value,
+    }
+}
+
+priv fn eval_add_sub(
+    mut st: EvalState,
+    ledger: yastreb.ledger.Ledger,
+    opts: CalcOptions,
+) -> DimVal fails { yastreb.YastrebError } {
+    let lhs = eval_mul(mut st, ledger, opts)?
+    loop {
+        match st.peek() {
+            .Plus => {
+                let _ = st.advance()
+                let rhs = eval_mul(mut st, ledger, opts)?
+                lhs = combine_add(lhs, rhs)?
+            }
+            .Minus => {
+                let _ = st.advance()
+                let rhs = eval_mul(mut st, ledger, opts)?
+                lhs = combine_sub(lhs, rhs)?
+            }
+            _ => break lhs,
+        }
+    }
+}
+
+priv fn eval_mul(
+    mut st: EvalState,
+    ledger: yastreb.ledger.Ledger,
+    opts: CalcOptions,
+) -> DimVal fails { yastreb.YastrebError } {
+    let lhs = eval_unary(mut st, ledger, opts)?
+    loop {
+        match st.peek() {
+            .Star => {
+                let _ = st.advance()
+                let rhs = eval_unary(mut st, ledger, opts)?
+                lhs = combine_mul(lhs, rhs)?
+            }
+            _ => break lhs,
+        }
+    }
+}
+
+priv fn eval_unary(
+    mut st: EvalState,
+    ledger: yastreb.ledger.Ledger,
+    opts: CalcOptions,
+) -> DimVal fails { yastreb.YastrebError } {
+    match st.peek() {
+        .Plus => {
+            let _ = st.advance()
+            eval_unary(mut st, ledger, opts)?
+        }
+        .Minus => {
+            let _ = st.advance()
+            let inner = eval_unary(mut st, ledger, opts)?
+            match inner {
+                .Addr { space, .. } => fail yastreb.YastrebError.space_mismatch(
+                    "scalar",
+                    space.as_str(),
+                    "cannot negate an address (unary '-' applies only to scalars)",
+                ),
+                .Scalar { signed_value, unsigned_raw, confidence, is_literal } => {
+                    match unsigned_raw {
+                        .Some(u) => {
+                            if u == 9223372036854775808u64 {
+                                .Scalar { signed_value: std.i64.MIN, unsigned_raw: .None, confidence, is_literal }
+                            } else if u > 9223372036854775807u64 {
+                                fail yastreb.YastrebError.overflow("unary negation underflows i64")
+                            } else {
+                                .Scalar { signed_value: 0i64 - u.to_i64(), unsigned_raw: .None, confidence, is_literal }
+                            }
+                        }
+                        .None => .Scalar {
+                            signed_value: checked_neg_i64(signed_value)?,
+                            unsigned_raw: .None,
+                            confidence,
+                            is_literal,
+                        },
+                    }
+                }
+            }
+        }
+        _ => eval_primary(mut st, ledger, opts)?,
+    }
+}
+
+priv fn eval_primary(
+    mut st: EvalState,
+    ledger: yastreb.ledger.Ledger,
+    opts: CalcOptions,
+) -> DimVal fails { yastreb.YastrebError } {
+    match st.advance() {
+        .LParen => {
+            let v = eval_add_sub(mut st, ledger, opts)?
+            match st.advance() {
+                .RParen => v,
+                _ => fail yastreb.YastrebError.parse("expected closing ')' in expression"),
+            }
+        }
+        .Handle { name } => {
+            let a = ledger.resolve_anchor(name, opts.require_current_epoch)?
+            .Addr {
+                value: a.canonical_value,
+                raw_value: a.raw_value,
+                space: a.space,
+                epoch: a.epoch,
+                run: a.run,
+                confidence: a.confidence,
+                pointer_flags: a.pointer_flags,
+                module: a.module,
+                handle: a.handle,
+            }
+        }
+        .Number { raw, value, is_hex } => {
+            let in_blackbox = opts.blackbox_mode || ledger.blackbox_mode
+            let conf: yastreb.Confidence = if in_blackbox && opts.mode == .Evaluate && is_hex && value > BLACKBOX_LITERAL_THRESHOLD {
+                if !opts.allow_hypothesis {
+                    fail yastreb.YastrebError.ungrounded_blackbox_literal(raw)
+                }
+                st.nudges.push("[WARN] Ungrounded blackbox literal $raw allowed via --allow-hypothesis; confidence downgraded to hypothesis.")
+                .Hypothesis
+            } else if is_hex && value > BLACKBOX_LITERAL_THRESHOLD {
+                .ObservedRaw
+            } else {
+                // Small scalar offsets (<= 0x1000) act as the identity element for Confidence.min
+                // so `@handle + 0x18` preserves `@handle`'s confidence.
+                .VerifiedLive
+            }
+            let (sval, uraw): (i64, Option<u64>) = if value <= 9223372036854775807u64 {
+                (value.to_i64(), .None)
+            } else {
+                (0i64, .Some(value))
+            }
+            .Scalar {
+                signed_value: sval,
+                unsigned_raw: uraw,
+                confidence: conf,
+                is_literal: true,
+            }
+        }
+        .End => fail yastreb.YastrebError.parse("unexpected end of expression"),
+        tok => fail yastreb.YastrebError.parse("unexpected token '$tok' in expression"),
+    }
+}
+
+priv fn combine_add(lhs: DimVal, rhs: DimVal) -> DimVal fails { yastreb.YastrebError } {
+    match (lhs, rhs) {
+        (.Addr { space: s1, .. }, .Addr { space: s2, .. }) => {
+            fail yastreb.YastrebError.space_mismatch(
+                "scalar",
+                "${s1.as_str()} + ${s2.as_str()}",
+                "dimensional error: cannot add two addresses (addr + addr is undefined)",
+            )
+        }
+        (.Addr { value, raw_value: _, space, epoch, run, confidence, pointer_flags, module, handle },
+         .Scalar { signed_value, unsigned_raw, confidence: sc, is_literal: _ }) => {
+            let delta = scalar_as_i64(signed_value, unsigned_raw, "addr + scalar")?
+            let out_val = checked_add_signed_u64(value, delta, "addr + offset")?
+            .Addr {
+                value: out_val,
+                raw_value: out_val,
+                space,
+                epoch,
+                run: run.clone(),
+                confidence: yastreb.Confidence.min(confidence, sc),
+                pointer_flags,
+                module: module.clone(),
+                handle: handle.clone(),
+            }
+        }
+        (.Scalar { signed_value, unsigned_raw, confidence: sc, is_literal: _ },
+         .Addr { value, raw_value: _, space, epoch, run, confidence, pointer_flags, module, handle }) => {
+            let delta = scalar_as_i64(signed_value, unsigned_raw, "scalar + addr")?
+            let out_val = checked_add_signed_u64(value, delta, "offset + addr")?
+            .Addr {
+                value: out_val,
+                raw_value: out_val,
+                space,
+                epoch,
+                run: run.clone(),
+                confidence: yastreb.Confidence.min(sc, confidence),
+                pointer_flags,
+                module: module.clone(),
+                handle: handle.clone(),
+            }
+        }
+        (.Scalar { signed_value: a, unsigned_raw: ua, confidence: ca, is_literal: la },
+         .Scalar { signed_value: b, unsigned_raw: ub, confidence: cb, is_literal: lb }) => {
+            let ai = scalar_as_i64(a, ua, "scalar + scalar")?
+            let bi = scalar_as_i64(b, ub, "scalar + scalar")?
+            .Scalar {
+                signed_value: checked_add_i64(ai, bi)?,
+                unsigned_raw: .None,
+                confidence: yastreb.Confidence.min(ca, cb),
+                is_literal: la && lb,
+            }
+        }
+    }
+}
+
+priv fn combine_sub(lhs: DimVal, rhs: DimVal) -> DimVal fails { yastreb.YastrebError } {
+    match (lhs, rhs) {
+        (.Addr { value: va, raw_value: _, space: sa, epoch: ea, run: ra, confidence: ca, pointer_flags: _, module: _, handle: ha },
+         .Addr { value: vb, raw_value: _, space: sb, epoch: eb, run: rb, confidence: cb, pointer_flags: _, module: _, handle: hb }) => {
+            if sa != sb {
+                fail yastreb.YastrebError.space_mismatch(sa.as_str(), sb.as_str(), "cannot subtract addresses from different coordinate spaces")
+            }
+            if sa.requires_epoch() && ea != eb {
+                fail yastreb.YastrebError.epoch_mismatch(ha, ea, hb, eb)
+            }
+            // Enforce blackbox cross-run separation (`run-1` vs `run-2`).
+            match (ra, rb) {
+                (.Some(r1), .Some(r2)) => {
+                    if r1 != r2 {
+                        fail yastreb.YastrebError.new(
+                            .EpochMismatchError,
+                            "cannot subtract $ha (run '$r1') and $hb (run '$r2') across distinct blackbox runs",
+                        ).with_handle(ha).with_mismatch(r1, r2)
+                            .with_hint("anchor both addresses from the same execution run or convert to static_va first")
+                    }
+                }
+                _ => {}
+            }
+            let diff = checked_diff_i64(va, vb, "address subtraction $ha - $hb")?
+            .Scalar {
+                signed_value: diff,
+                unsigned_raw: .None,
+                confidence: yastreb.Confidence.min(ca, cb),
+                is_literal: false,
+            }
+        }
+        (.Addr { value, raw_value: _, space, epoch, run, confidence, pointer_flags, module, handle },
+         .Scalar { signed_value, unsigned_raw, confidence: sc, is_literal: _ }) => {
+            let delta = scalar_as_i64(signed_value, unsigned_raw, "addr - scalar")?
+            let out_val = checked_sub_signed_u64(value, delta, "addr - offset")?
+            .Addr {
+                value: out_val,
+                raw_value: out_val,
+                space,
+                epoch,
+                run: run.clone(),
+                confidence: yastreb.Confidence.min(confidence, sc),
+                pointer_flags,
+                module: module.clone(),
+                handle: handle.clone(),
+            }
+        }
+        (.Scalar { .. }, .Addr { space, .. }) => {
+            fail yastreb.YastrebError.space_mismatch(
+                "scalar",
+                space.as_str(),
+                "dimensional error: cannot subtract an address from a scalar",
+            )
+        }
+        (.Scalar { signed_value: a, unsigned_raw: ua, confidence: ca, is_literal: la },
+         .Scalar { signed_value: b, unsigned_raw: ub, confidence: cb, is_literal: lb }) => {
+            let ai = scalar_as_i64(a, ua, "scalar - scalar")?
+            let bi = scalar_as_i64(b, ub, "scalar - scalar")?
+            .Scalar {
+                signed_value: checked_sub_i64(ai, bi)?,
+                unsigned_raw: .None,
+                confidence: yastreb.Confidence.min(ca, cb),
+                is_literal: la && lb,
+            }
+        }
+    }
+}
+
+priv fn combine_mul(lhs: DimVal, rhs: DimVal) -> DimVal fails { yastreb.YastrebError } {
+    match (lhs, rhs) {
+        (.Scalar { signed_value: a, unsigned_raw: ua, confidence: ca, is_literal: la },
+         .Scalar { signed_value: b, unsigned_raw: ub, confidence: cb, is_literal: lb }) => {
+            let ai = scalar_as_i64(a, ua, "scalar * scalar")?
+            let bi = scalar_as_i64(b, ub, "scalar * scalar")?
+            .Scalar {
+                signed_value: checked_mul_i64(ai, bi)?,
+                unsigned_raw: .None,
+                confidence: yastreb.Confidence.min(ca, cb),
+                is_literal: la && lb,
+            }
+        }
+        (.Addr { space, .. }, _) | (_, .Addr { space, .. }) => {
+            fail yastreb.YastrebError.space_mismatch(
+                "scalar",
+                space.as_str(),
+                "dimensional error: cannot multiply an address",
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Evaluation Entry Points
+// ---------------------------------------------------------------------------
+
+/// Evaluates `expr` against `ledger` with default options (`CalcMode.Evaluate`, strict epoch check).
+pub fn eval_expr_simple(expr: str, ledger: yastreb.ledger.Ledger) -> EvalResult fails { yastreb.YastrebError } {
+    eval_expr(expr, ledger, CalcOptions {})?
+}
+
+/// Evaluates a dimensional coordinate expression or normalizes a pointer (`--mode normalize`).
+pub fn eval_expr(expr: str, ledger: yastreb.ledger.Ledger, opts: CalcOptions) -> EvalResult fails { yastreb.YastrebError } {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() {
+        fail yastreb.YastrebError.parse("empty calc expression")
+    }
+    let tokens = tokenize(trimmed)?
+    let st = EvalState { tokens, pos: 0u64, nudges: [] }
+    let val = eval_add_sub(mut st, ledger, opts)?
+    match st.peek() {
+        .End => {}
+        tok => fail yastreb.YastrebError.parse("unexpected trailing token '$tok' in expression '$expr'"),
+    }
+
+    if opts.mode == .Normalize {
+        let norm_opts = yastreb.normalize.NormalizeOptions {
+            pac_mask: match opts.pac_mask_override {
+                .Some(pm) => .Some(pm),
+                .None => ledger.normalize_options(opts.pointer_purpose).pac_mask,
+            },
+            purpose: opts.pointer_purpose,
+        }
+        match val {
+            .Addr { value: _, raw_value, space, epoch, run, confidence, pointer_flags: prev_flags, module, handle: _ } => {
+                let norm = yastreb.normalize.normalize_pointer_with(raw_value, ledger.arch, norm_opts)
+                let all_nudges = st.nudges
+                for n in norm.nudges { all_nudges.push(n.clone()) }
+                return EvalResult {
+                    kind: .Address,
+                    mode: .Normalize,
+                    expression: trimmed,
+                    value_u64: norm.canonical_value,
+                    value_i64: norm.canonical_value.to_i64(),
+                    hex_value: yastreb.format_hex_u64_padded(norm.canonical_value, 16u64),
+                    raw_value: .Some(raw_value),
+                    space: .Some(space),
+                    epoch: .Some(epoch),
+                    module: if !module.is_empty() { .Some(module) } else { .None },
+                    run,
+                    confidence,
+                    pointer_flags: yastreb.PointerFlags.union(prev_flags, norm.flags),
+                    nudges: all_nudges,
+                }
+            }
+            .Scalar { signed_value, unsigned_raw, confidence, is_literal: _ } => {
+                let raw_u64: u64 = match unsigned_raw {
+                    .Some(u) => u,
+                    .None => signed_value.to_u64(),
+                }
+                let norm = yastreb.normalize.normalize_pointer_with(raw_u64, ledger.arch, norm_opts)
+                let all_nudges = st.nudges
+                for n in norm.nudges { all_nudges.push(n.clone()) }
+                return EvalResult {
+                    kind: .Address,
+                    mode: .Normalize,
+                    expression: trimmed,
+                    value_u64: norm.canonical_value,
+                    value_i64: norm.canonical_value.to_i64(),
+                    hex_value: yastreb.format_hex_u64_padded(norm.canonical_value, 16u64),
+                    raw_value: .Some(raw_u64),
+                    space: .Some(.RuntimeVa),
+                    epoch: .Some(ledger.epoch),
+                    confidence: yastreb.Confidence.min(confidence, .ObservedRaw),
+                    pointer_flags: norm.flags,
+                    nudges: all_nudges,
+                }
+            }
+        }
+    }
+
+    match val {
+        .Addr { value, raw_value, space, epoch, run, confidence, pointer_flags, module, handle: _ } => {
+            EvalResult {
+                kind: .Address,
+                mode: .Evaluate,
+                expression: trimmed,
+                value_u64: value,
+                value_i64: value.to_i64(),
+                hex_value: yastreb.format_hex_u64(value),
+                raw_value: .Some(raw_value),
+                space: .Some(space),
+                epoch: .Some(epoch),
+                module: if !module.is_empty() { .Some(module) } else { .None },
+                run,
+                confidence,
+                pointer_flags,
+                nudges: st.nudges,
+            }
+        }
+        .Scalar { signed_value, unsigned_raw, confidence, is_literal: _ } => {
+            match unsigned_raw {
+                .Some(u) => EvalResult {
+                    kind: .Scalar,
+                    mode: .Evaluate,
+                    expression: trimmed,
+                    value_u64: u,
+                    value_i64: u.to_i64(),
+                    hex_value: yastreb.format_hex_u64(u),
+                    confidence,
+                    nudges: st.nudges,
+                },
+                .None => {
+                    let hex_str = if signed_value < 0i64 {
+                        yastreb.format_signed_hex(signed_value)
+                    } else {
+                        yastreb.format_hex_u64(signed_value.to_u64())
+                    }
+                    let u_val = if signed_value >= 0i64 { signed_value.to_u64() } else { 0u64 }
+                    EvalResult {
+                        kind: .Scalar,
+                        mode: .Evaluate,
+                        expression: trimmed,
+                        value_u64: u_val,
+                        value_i64: signed_value,
+                        hex_value: hex_str,
+                        confidence,
+                        nudges: st.nudges,
+                    }
+                }
+            }
+        }
     }
 }

@@ -1,0 +1,173 @@
+/// Comprehensive unit tests for Yastreb pointer normalization engine:
+/// ARM64e PAC / AArch64 TBI / MTE stripping, bit-55 kernel sign extension, NT_ARM_PAC_MASK,
+/// 39/47/48/52-bit VA widths, x86_64 canonicalization, ARM32 Thumb bit, and platform alignment guards.
+namespace yastreb.normalize_tests
+
+test "ARM64e iOS PAC/TBI stripping matches exact canonical test vectors and emits INFO nudge" {
+    let arch = yastreb.ArchMeta.arm64e_ios()
+
+    // Test vector 1: 0x804200018a2144b0 -> 0x000000018a2144b0
+    let r1 = yastreb.normalize.normalize_pointer(0x8042_0001_8a21_44b0u64, arch)
+    assert r1.changed
+    assert !r1.is_kernel
+    assert r1.canonical_value == 0x0000_0001_8a21_44b0u64
+    assert r1.raw_hex == "0x804200018a2144b0"
+    assert r1.canonical_hex == "0x000000018a2144b0"
+    assert r1.flags.has(.Arm64ePacStripped)
+    assert r1.flags.has(.Aarch64TbiStripped)
+    assert !r1.flags.has(.KernelSignExtended)
+    assert r1.nudges.len() == 1u64
+    assert r1.nudges[0] == "[INFO] Stripped arm64e PAC/TBI bits from 0x804200018a2144b0 -> 0x000000018a2144b0 for symbol lookup."
+
+    // Test vector 2: 0x9c21000180042100 -> 0x0000000180042100
+    let r2 = yastreb.normalize.normalize_pointer(0x9c21_0001_8004_2100u64, arch)
+    assert r2.changed
+    assert !r2.is_kernel
+    assert r2.canonical_value == 0x0000_0001_8004_2100u64
+    assert r2.flags.has(.Arm64ePacStripped)
+    assert r2.flags.has(.Aarch64TbiStripped)
+    assert r2.nudges.len() == 1u64
+    assert r2.nudges[0] == "[INFO] Stripped arm64e PAC/TBI bits from 0x9c21000180042100 -> 0x0000000180042100 for symbol lookup."
+
+    // Already-canonical user pointer produces no changes or nudges.
+    let clean = yastreb.normalize.normalize_pointer(0x0000_0001_8a21_44b0u64, arch)
+    assert !clean.changed
+    assert clean.canonical_value == 0x0000_0001_8a21_44b0u64
+    assert clean.flags.is_empty()
+    assert clean.nudges.is_empty()
+}
+
+test "AArch64 bit-55 kernel sign-extension restores upper 1-bits for TTBR1 pointers" {
+    let arch = yastreb.ArchMeta.arm64e_ios()
+    // Bit 55 is 1 (0x80 in byte 6 -> bit 55 set), upper PAC/TBI bits scrambled.
+    let raw_kern = 0x4280_fff0_0700_4000u64
+    let r = yastreb.normalize.normalize_pointer(raw_kern, arch)
+    assert r.changed
+    assert r.is_kernel
+    assert r.canonical_value == 0xffff_fff0_0700_4000u64
+    assert r.flags.has(.KernelSignExtended)
+    assert r.flags.has(.Arm64ePacStripped)
+    assert r.flags.has(.Aarch64TbiStripped)
+}
+
+test "NT_ARM_PAC_MASK data/insn masks and 39/47/48/52-bit VA widths work accurately" {
+    // Linux ARM64 with explicit NT_ARM_PAC_MASK for 39-bit VA (data vs insn masks).
+    let linux_39 = yastreb.ArchMeta {
+        va_bits: 39u8,
+        has_pac: true,
+        has_tbi: true,
+        pac_data_mask: .Some(0x007f_ff80_0000_0000u64),
+        pac_insn_mask: .Some(0x007f_ff80_0000_0000u64),
+        ..yastreb.ArchMeta.arm64_linux()
+    }
+    let u39 = yastreb.normalize.normalize_pointer(0xb412_3480_1234_5678u64, linux_39)
+    assert u39.canonical_value == 0x0000_0000_1234_5678u64
+    assert u39.flags.has(.Arm64ePacStripped) && u39.flags.has(.Aarch64TbiStripped)
+
+    // 52-bit LVA: bits 48..51 are REAL address bits and must NOT be stripped!
+    let lva_52 = yastreb.ArchMeta {
+        va_bits: 52u8,
+        has_pac: true,
+        has_tbi: true,
+        ..yastreb.ArchMeta.arm64_linux()
+    }
+    let u52 = yastreb.normalize.normalize_pointer(0xab5a_0001_0000_4000u64, lva_52)
+    // Mask for 52-bit VA is 0xfff0_0000_0000_0000 (keeps bit 51..48 = 0xa).
+    assert u52.canonical_value == 0x000a_0001_0000_4000u64
+
+    // Explicit --pac-mask override in NormalizeOptions takes precedence over ArchMeta.
+    let opts = yastreb.normalize.NormalizeOptions {
+        pac_mask: .Some(0xffff_8000_0000_0000u64), // 47-bit user addressing
+        purpose: .Data,
+    }
+    let ov = yastreb.normalize.normalize_pointer_with(0x1234_8001_0000_0000u64, yastreb.ArchMeta.arm64e_ios(), opts)
+    assert ov.canonical_value == 0x0000_0001_0000_0000u64
+
+    // MTE logical tag bits (56..59) recorded on MTE-enabled ARM64.
+    let mte_arch = yastreb.ArchMeta {
+        has_mte: true,
+        has_tbi: true,
+        has_pac: false,
+        ..yastreb.ArchMeta.arm64_linux()
+    }
+    let mte_res = yastreb.normalize.normalize_pointer(0x0a00_0000_1000_2000u64, mte_arch)
+    assert mte_res.canonical_value == 0x0000_0000_1000_2000u64
+    assert mte_res.flags.has(.MteTagStripped)
+    assert mte_res.flags.has(.Aarch64TbiStripped)
+}
+
+test "x86_64 LA48 and LA57 canonical validation and canonicalization" {
+    let x64 = yastreb.ArchMeta.x86_64_linux()
+    assert yastreb.normalize.is_canonical_x86_64(0x0000_7fff_ffff_f000u64, 48u8)
+    assert yastreb.normalize.is_canonical_x86_64(0xffff_8000_0000_0000u64, 48u8)
+    assert !yastreb.normalize.is_canonical_x86_64(0x0001_0000_0040_1000u64, 48u8)
+    assert !yastreb.normalize.is_canonical_x86_64(0x0000_8000_0000_0000u64, 48u8)
+
+    // LA57 allows bit 48..55 in user space.
+    assert yastreb.normalize.is_canonical_x86_64(0x00ff_0000_0040_1000u64, 57u8)
+    assert !yastreb.normalize.is_canonical_x86_64(0x0100_0000_0040_1000u64, 57u8)
+
+    yastreb.normalize.validate_x86_64_canonical(0x0000_5555_5555_5000u64, x64)?
+    let rejected = try {
+        yastreb.normalize.validate_x86_64_canonical(0x1234_0000_0040_1000u64, x64)?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .InvalidArgumentError,
+    }
+    assert rejected
+
+    // Non-canonical user & kernel pointers get sign-extended from bit 47.
+    let fix_user = yastreb.normalize.normalize_pointer(0xdead_0000_0040_1000u64, x64)
+    assert fix_user.changed && fix_user.canonical_value == 0x0000_0000_0040_1000u64
+    assert fix_user.flags.has(.NonCanonicalInput) && fix_user.flags.has(.CanonicalizedX8664)
+
+    let fix_kern = yastreb.normalize.normalize_pointer(0x0000_8000_0000_1234u64, x64)
+    assert fix_kern.changed && fix_kern.is_kernel && fix_kern.canonical_value == 0xffff_8000_0000_1234u64
+    assert fix_kern.flags.has(.KernelSignExtended)
+}
+
+test "ARM32 Thumb bit normalization and platform page-alignment helpers" {
+    let arm32 = yastreb.ArchMeta { arch: .Arm32, pointer_bits: 32u8, va_bits: 32u8, insn_align: 2u64, os: "linux" }
+    let thumb = yastreb.normalize.normalize_pointer(0x0001_0041u64, arm32)
+    assert thumb.changed && thumb.canonical_value == 0x0001_0040u64
+    assert thumb.flags.has(.ArmThumbBitCleared)
+
+    // Data pointer on ARM32 preserves odd address.
+    let data_ptr = yastreb.normalize.normalize_pointer_with(
+        0x0001_0041u64,
+        arm32,
+        yastreb.normalize.NormalizeOptions { purpose: .Data },
+    )
+    assert !data_ptr.changed && data_ptr.canonical_value == 0x0001_0041u64
+
+    // Platform page sizes: 0x1000 Linux/x86, 0x4000 iOS/Apple Silicon, 0x10000 Windows PE.
+    assert yastreb.normalize.platform_page_size(yastreb.ArchMeta.x86_64_linux(), .None) == 0x1000u64
+    assert yastreb.normalize.platform_page_size(yastreb.ArchMeta.arm64e_ios(), .None) == 0x4000u64
+    assert yastreb.normalize.platform_page_size(yastreb.ArchMeta.x86_64_windows(), .None) == 0x10000u64
+    assert yastreb.normalize.platform_page_size(yastreb.ArchMeta.x86_64_linux(), .Some(0x200000u64)) == 0x200000u64
+
+    // Slide alignment validation (including negative slides and iOS 16K guard).
+    yastreb.normalize.validate_slide_alignment(0x0420_0000i64, 0x4000u64, "ios")?
+    yastreb.normalize.validate_slide_alignment(-0x8000i64, 0x4000u64, "ios neg")?
+    let bad_ios = try {
+        yastreb.normalize.validate_slide_alignment(0x1000i64, 0x4000u64, "ios bad")?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .AlignmentError,
+    }
+    assert bad_ios
+
+    // Instruction alignment & align_down/align_up helpers.
+    yastreb.normalize.validate_insn_alignment(0x100004004u64, yastreb.ArchMeta.arm64e_ios(), "arm64")?
+    let bad_insn = try {
+        yastreb.normalize.validate_insn_alignment(0x100004002u64, yastreb.ArchMeta.arm64e_ios(), "arm64")?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .AlignmentError,
+    }
+    assert bad_insn
+
+    assert yastreb.normalize.align_down(0x12345u64, 0x4000u64) == 0x10000u64
+    assert yastreb.normalize.align_up(0x12345u64, 0x4000u64)? == 0x14000u64
+    assert yastreb.normalize.align_up(0x14000u64, 0x4000u64)? == 0x14000u64
+}

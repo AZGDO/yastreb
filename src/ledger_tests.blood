@@ -1,0 +1,314 @@
+/// Comprehensive unit tests for Yastreb core session ledger:
+/// monotonic epochs, stale-epoch blocking, auto-registered live register anchors,
+/// ELF/Mach-O build-UUID verification, platform-aligned rebasing, VM named snapshot binding,
+/// deterministic disk persistence, and provider alias configuration.
+namespace yastreb.ledger_tests
+
+test "sync bumps epoch on init, PID change, and ASLR shift while auto-registering live registers" {
+    provide { std.sys.Host } {
+        let mock = yastreb.MockProvider.default_arm64e_ios()
+        // Inject a PAC-tagged PC to verify sync auto-normalizes $pc!
+        mock.set_register("pc", 0x8042_0001_0420_4000u64)
+        mock.set_register("fp", 0x0000_0001_6fce_b020u64)
+        mock.set_register("lr", 0x9c21_0001_0420_4004u64)
+
+        let ledger = yastreb.ledger.Ledger.new("iphone15-usb:pid=4812")
+        let s1 = ledger.apply_snapshot(mock.snapshot_at(0u64))?
+        assert s1.bumped && s1.epoch == 1u64
+        assert ledger.epoch == 1u64
+        assert s1.registered_anchors.contains(r"$pc")
+        assert s1.registered_anchors.contains(r"$sp")
+        assert s1.registered_anchors.contains(r"$fp")
+        assert s1.registered_anchors.contains(r"$lr")
+
+        // Verify $pc was canonicalized and enriched with symbol + build_uuid.
+        let pc_anc = ledger.resolve_anchor(r"$pc", true)?
+        assert pc_anc.raw_value == 0x8042_0001_0420_4000u64
+        assert pc_anc.canonical_value == 0x0000_0001_0420_4000u64
+        assert pc_anc.pointer_flags.has(.Arm64ePacStripped)
+        assert pc_anc.module == "SpringBoard"
+        assert pc_anc.symbol == .Some("_dyld_target_fn")
+        assert pc_anc.confidence == .VerifiedLive
+
+        // Re-syncing an identical snapshot does NOT spuriously bump epoch.
+        let s2 = ledger.apply_snapshot(mock.snapshot_at(0u64))?
+        assert !s2.bumped && s2.epoch == 1u64
+
+        // Add a user runtime anchor at epoch 1.
+        let _ = ledger.create_anchor("@entry", .RuntimeVa, 0x0000_0001_0420_4000u64, .VerifiedLive, "manual", "SpringBoard", .None, .None)?
+        // Also add a static anchor (immune to epoch staleness).
+        let _ = ledger.create_anchor("@entry_static", .StaticVa, 0x0000_0001_0000_4000u64, .VerifiedStatic, "macho", "SpringBoard", .None, .None)?
+
+        // Simulate process restart with a new PID -> epoch MUST bump to 2!
+        let restarted = mock.snapshot_at(0u64)
+        restarted.identity.pid = .Some(5001u64)
+        let s3 = ledger.apply_snapshot(restarted)?
+        assert s3.bumped && s3.epoch == 2u64
+
+        // @entry from epoch 1 is now hard-blocked with STALE_EPOCH_ERROR!
+        let stale_blocked = try {
+            let _ = ledger.resolve_anchor("@entry", true)?
+            false
+        } catch {
+            yastreb.YastrebError { code, .. } => code == .StaleEpochError,
+        }
+        assert stale_blocked
+
+        // Static anchor @entry_static remains valid across epoch bump; list_anchors(true) filters @entry out.
+        let st_anc = ledger.resolve_anchor("@entry_static", true)?
+        assert st_anc.canonical_value == 0x0000_0001_0000_4000u64
+        let current_only = ledger.list_anchors(true)
+        let has_entry = false
+        let has_static = false
+        for a in current_only {
+            if a.handle == "@entry" { has_entry = true }
+            if a.handle == "@entry_static" { has_static = true }
+        }
+        assert !has_entry && has_static
+
+        // Simulate ASLR base shift without PID change -> epoch bumps to 3!
+        let shifted = mock.snapshot_at(0u64)
+        shifted.identity.pid = .Some(5001u64)
+        shifted.modules[0].runtime_base = .Some(0x0000_0001_0800_0000u64)
+        shifted.modules[0].slide = .Some(0x0800_0000i64)
+        let s4 = ledger.apply_snapshot(shifted)?
+        assert s4.bumped && s4.epoch == 3u64
+    }
+}
+
+test "x86_64 Linux sync registers $pc/$rip, $sp/$rsp, $fp/$rbp and removes anchors cleanly" {
+    let mock = yastreb.MockProvider.default_x86_64_linux()
+    mock.set_register("rbp", 0x0000_7fff_ffff_e040u64)
+    let ledger = yastreb.ledger.Ledger.new("linux-mock:pid=1337")
+    let out = ledger.apply_snapshot(mock.snapshot_at(0u64))?
+    assert out.epoch == 1u64
+    assert ledger.resolve_anchor(r"$rip", true)?.canonical_value == 0x0000_5555_5555_5000u64
+    assert ledger.resolve_anchor(r"$rsp", true)?.canonical_value == 0x0000_7fff_ffff_e000u64
+    assert ledger.resolve_anchor(r"$rbp", true)?.canonical_value == 0x0000_7fff_ffff_e040u64
+    assert ledger.resolve_anchor(r"$fp", true)?.canonical_value == 0x0000_7fff_ffff_e040u64
+
+    let removed = ledger.remove_anchor(r"$rbp")
+    assert removed is .Some(_)
+    assert ledger.get_anchor(r"$rbp") is .None
+}
+
+test "module pairing enforces ELF build-ID and Mach-O LC_UUID verification (BINARY_MISMATCH_ERROR)" {
+    let mock = yastreb.MockProvider.default_arm64e_ios()
+    let ledger = yastreb.ledger.Ledger.new("iphone15-usb:pid=4812")
+    let _ = ledger.apply_snapshot(mock.snapshot_at(0u64))?
+
+    // Matching UUID (uppercase, hyphenless) merges cleanly.
+    let good_static = yastreb.ModuleInfo {
+        name: "SpringBoard",
+        path: "/local/SpringBoard",
+        build_uuid: "112233445566778899AABBCCDDEEFF00",
+        format: "macho",
+        arch: .Arm64e,
+        static_base: 0x0000_0001_0000_0000u64,
+        confidence: .VerifiedStatic,
+    }
+    let merged = ledger.load_module(good_static)?
+    assert merged.runtime_base == .Some(0x0000_0001_0420_0000u64)
+
+    // Mismatched LC_UUID hard-fails with BINARY_MISMATCH_ERROR!
+    let wrong_static = yastreb.ModuleInfo {
+        name: "SpringBoard",
+        path: "/local/SpringBoard_old",
+        build_uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        format: "macho",
+        arch: .Arm64e,
+        static_base: 0x0000_0001_0000_0000u64,
+        confidence: .VerifiedStatic,
+    }
+    let mismatch = try {
+        let _ = ledger.load_module(wrong_static)?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .BinaryMismatchError,
+    }
+    assert mismatch
+}
+
+test "rebase engine enforces platform alignment guards (0x1000, 0x4000, 0x10000) and updates runtime_va = static_va + slide" {
+    // 1. iOS ARM64e: 0x4000 alignment guard.
+    let ios_mock = yastreb.MockProvider.default_arm64e_ios()
+    let ios_ledger = yastreb.ledger.Ledger.new("iphone15-usb:pid=4812")
+    let _ = ios_ledger.apply_snapshot(ios_mock.snapshot_at(0u64))?
+    let _ = ios_ledger.create_anchor("@fn", .RuntimeVa, 0x0000_0001_0420_4000u64, .VerifiedLive, "live", "SpringBoard", .None, .None)?
+
+    // 0x1000 slide is misaligned on iOS (needs 0x4000) -> ALIGNMENT_ERROR!
+    let ios_bad_align = try {
+        let _ = ios_ledger.rebase_module(yastreb.ledger.RebaseRequest {
+            module_name: "SpringBoard",
+            slide: .Some(0x0420_1000i64),
+        })?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .AlignmentError,
+    }
+    assert ios_bad_align
+
+    // UUID mismatch on rebase -> BINARY_MISMATCH_ERROR!
+    let ios_bad_uuid = try {
+        let _ = ios_ledger.rebase_module(yastreb.ledger.RebaseRequest {
+            module_name: "SpringBoard",
+            slide: .Some(0x0500_0000i64),
+            expected_build_uuid: .Some("00000000-0000-0000-0000-000000000000"),
+        })?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .BinaryMismatchError,
+    }
+    assert ios_bad_uuid
+
+    // Valid 0x4000-aligned slide succeeds, bumps epoch, and updates @fn = static_va + new_slide!
+    let rb = ios_ledger.rebase_module(yastreb.ledger.RebaseRequest {
+        module_name: "SpringBoard",
+        slide: .Some(0x0500_4000i64),
+        expected_build_uuid: .Some("11223344-5566-7788-99aa-bbccddeeff00"),
+    })?
+    assert rb.alignment_checked == 0x4000u64
+    assert rb.runtime_base == 0x0000_0001_0500_4000u64
+    assert rb.epoch == 2u64
+    assert rb.rebased_handles.contains("@fn")
+    let fn_after = ios_ledger.resolve_anchor("@fn", true)?
+    assert fn_after.canonical_value == 0x0000_0001_0500_8000u64 // static 0x100004000 + slide 0x05004000
+
+    // 2. Linux x86_64: 0x1000 alignment guard.
+    let linux_ledger = yastreb.ledger.Ledger.new("linux:pid=1337")
+    let _ = linux_ledger.apply_snapshot(yastreb.MockProvider.default_x86_64_linux().snapshot_at(0u64))?
+    let lin_bad = try {
+        let _ = linux_ledger.rebase_module(yastreb.ledger.RebaseRequest {
+            module_name: "target_bin",
+            slide: .Some(0x1800i64),
+        })?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .AlignmentError,
+    }
+    assert lin_bad
+    let lin_ok = linux_ledger.rebase_module(yastreb.ledger.RebaseRequest {
+        module_name: "target_bin",
+        slide: .Some(0x3000i64),
+    })?
+    assert lin_ok.alignment_checked == 0x1000u64 && lin_ok.runtime_base == 0x0040_3000u64
+
+    // 3. Windows PE: 0x10000 alignment guard.
+    let win_ledger = yastreb.ledger.Ledger {
+        target: "win:pid=99",
+        arch: yastreb.ArchMeta.x86_64_windows(),
+        modules: [
+            yastreb.ModuleInfo {
+                name: "app.exe",
+                path: "C:\\app.exe",
+                build_uuid: "aabbccdd",
+                format: "pe",
+                arch: .X8664,
+                static_base: 0x0000_0001_4000_0000u64,
+            },
+        ],
+    }
+    let win_bad = try {
+        let _ = win_ledger.rebase_module(yastreb.ledger.RebaseRequest {
+            module_name: "app.exe",
+            slide: .Some(0x4000i64),
+        })?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .AlignmentError,
+    }
+    assert win_bad
+    let win_ok = win_ledger.rebase_module(yastreb.ledger.RebaseRequest {
+        module_name: "app.exe",
+        slide: .Some(0x20000i64),
+    })?
+    assert win_ok.alignment_checked == 0x10000u64 && win_ok.runtime_base == 0x0000_0001_4002_0000u64
+}
+
+test "VM named snapshot binding preserves and restores matching epoch anchors across save/load" {
+    let ledger = yastreb.ledger.Ledger.new("qemu:gdb://127.0.0.1:1234")
+    let _ = ledger.apply_snapshot(yastreb.MockProvider.default_arm64e_ios().snapshot_at(0u64))?
+    let _ = ledger.create_anchor("@kern_hook", .RuntimeVa, 0x0000_0001_0420_4000u64, .VerifiedLive, "qemu", "SpringBoard", .None, .None)?
+    assert ledger.epoch == 1u64
+
+    let saved = ledger.save_named_snapshot("pre_exploit", .Some("before kernel trigger"))?
+    assert saved.epoch == 1u64
+    assert ledger.list_named_snapshots() == ["pre_exploit"]
+
+    // Advance epoch and mutate anchors (simulating crash/reboot after VM progress).
+    let _ = ledger.bump_epoch()
+    assert ledger.epoch == 2u64
+    let stale_before_restore = try {
+        let _ = ledger.resolve_anchor("@kern_hook", true)?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .StaleEpochError,
+    }
+    assert stale_before_restore
+
+    // Restore VM snapshot -> epoch 1 and @kern_hook become active & valid again!
+    let restored = ledger.load_named_snapshot("pre_exploit")?
+    assert restored.epoch == 1u64
+    assert ledger.epoch == 1u64
+    let hook = ledger.resolve_anchor("@kern_hook", true)?
+    assert hook.canonical_value == 0x0000_0001_0420_4000u64
+}
+
+test "Ledger deterministic disk persistence and provider alias configs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("yastreb-ledger")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "session.json")
+
+        let cfg = yastreb.parse_target_uri("ios-ips:/tmp/crash.ips")?
+        assert cfg.kind == .Ios && cfg.provider_alias == .Some("ios-ips") && cfg.dump_path == .Some("/tmp/crash.ips")
+        let cfg_with_flags = yastreb.ProviderConfig {
+            page_size_override: .Some(0x4000u64),
+            pac_mask_override: .Some(0xffff_0000_0000_0000u64),
+            ..cfg
+        }
+
+        let l1 = yastreb.ledger.Ledger.for_provider(cfg_with_flags)
+        assert l1.blackbox_mode && l1.arch.page_size == 0x4000u64 && l1.arch.pac_insn_mask == .Some(0xffff_0000_0000_0000u64)
+        let _ = l1.apply_snapshot(yastreb.MockProvider.default_arm64e_ios().snapshot_at(0u64))?
+        let _ = l1.create_anchor("@target", .RuntimeVa, 0x0000_0001_0420_4000u64, .VerifiedLive, "ips", "SpringBoard", .None, .None)?
+
+        l1.save_to_file(path)?
+        let raw1 = std.sys.Fs.read_text(path)?
+        let l2 = yastreb.ledger.Ledger.load_from_file(path)?
+        assert l2 == l1
+
+        // Saving again produces byte-for-byte identical canonical JSON.
+        let path2 = std.path.join(dir.path(), "session2.json")
+        l2.save_to_file(path2)?
+        let raw2 = std.sys.Fs.read_text(path2)?
+        assert raw1 == raw2
+
+        // Verify remaining provider aliases parse cleanly.
+        let lgdb = yastreb.parse_target_uri("linux-gdb:127.0.0.1:2345")?
+        assert lgdb.kind == .Linux && lgdb.provider_alias == .Some("linux-gdb") && lgdb.port == .Some(2345u16)
+        let lproc = yastreb.parse_target_uri("linux-proc:4812")?
+        assert lproc.kind == .Linux && lproc.provider_alias == .Some("linux-proc") && lproc.pid == .Some(4812u64)
+        let illdb = yastreb.parse_target_uri("ios-lldb:127.0.0.1:9999")?
+        assert illdb.kind == .Ios && illdb.provider_alias == .Some("ios-lldb") && illdb.port == .Some(9999u16)
+    }
+}
+
+test "rebase_anchor and convert_address normalize PAC pointers and rebase static/stale anchors" {
+    let mock = yastreb.MockProvider.default_arm64e_ios()
+    let ledger = yastreb.ledger.Ledger.new("iphone15-usb:pid=4812")
+    let _ = ledger.apply_snapshot(mock.snapshot_at(0u64))?
+
+    // convert_address strips ARM64e PAC bits before converting runtime_va -> static_va & file.
+    let tr = ledger.convert_address(0x8042_0001_0420_4000u64, .RuntimeVa, .StaticVa)?
+    assert tr.output_value == 0x0000_0001_0000_4000u64
+    assert tr.pointer_flags.has(.Arm64ePacStripped)
+
+    // rebase_anchor promotes a static anchor to runtime_va = static_va + slide at active epoch.
+    let _ = ledger.create_anchor("@static_fn", .StaticVa, 0x0000_0001_0000_4000u64, .VerifiedStatic, "macho", "SpringBoard", .None, .None)?
+    let rebased = ledger.rebase_anchor("@static_fn", .None, .None)?
+    assert rebased.space == .RuntimeVa
+    assert rebased.epoch == ledger.epoch
+    assert rebased.canonical_value == 0x0000_0001_0420_4000u64
+    assert rebased.slide == .Some(0x0420_0000i64)
+}

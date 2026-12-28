@@ -560,6 +560,8 @@ pub struct ArchMeta {
     pub kernel_va_base: u64 = 0xffff_8000_0000_0000u64,
     pub os: str = "",
     pub abi: str = "",
+    @std.Json(omit_empty: true) pub pac_data_mask: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub pac_insn_mask: Option<u64> = .None,
 }
 
 pub fn ArchMeta.arm64e_ios() -> ArchMeta {
@@ -872,9 +874,9 @@ pub struct Anchor {
     @std.Json(omit_empty: true) pub symbol: Option<str> = .None,
 }
 
-/// Validates canonical anchor handle syntax (`@<non-empty-ident>`).
+/// Validates canonical anchor handle syntax (`@<ident>` or register anchor `$<ident>`).
 pub fn Anchor.is_valid_handle(handle: str) -> bool {
-    if !handle.starts_with("@") || handle.len() < 2u64 { return false }
+    if !(handle.starts_with("@") || handle.starts_with("$")) || handle.len() < 2u64 { return false }
     let bytes: [u8] = handle
     for i in 1u64..bytes.len() {
         let c = bytes[i]

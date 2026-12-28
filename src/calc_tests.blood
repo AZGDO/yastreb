@@ -1,0 +1,175 @@
+/// Comprehensive unit tests for Yastreb dimensional coordinate calculator:
+/// expression parser/evaluator, dimensional safety, epoch/run mismatch checks,
+/// confidence lattice propagation, blackbox anti-hallucination gate, and `--mode normalize`.
+namespace yastreb.calc_tests
+
+priv fn make_test_ledger() -> yastreb.ledger.Ledger fails { yastreb.YastrebError } {
+    let mock = yastreb.MockProvider.default_arm64e_ios()
+    let l = yastreb.ledger.Ledger.new("iphone15-usb:pid=4812")
+    let _ = l.apply_snapshot(mock.snapshot_at(0u64))?
+    let _ = l.create_anchor("@base", .RuntimeVa, 0x0000_0001_0420_4000u64, .VerifiedLive, "live", "SpringBoard", .None, .None)?
+    let _ = l.create_anchor("@end", .RuntimeVa, 0x0000_0001_0420_4080u64, .VerifiedStatic, "static", "SpringBoard", .None, .None)?
+    let _ = l.create_anchor("@inferred", .RuntimeVa, 0x0000_0001_0420_4100u64, .InferredBound, "inferred", "SpringBoard", .None, .None)?
+    let _ = l.create_anchor("@static_fn", .StaticVa, 0x0000_0001_0000_4000u64, .VerifiedStatic, "macho", "SpringBoard", .None, .None)?
+    let _ = l.create_anchor("@pac_ptr", .RuntimeVa, 0x8042_0001_8a21_44b0u64, .ObservedRaw, "crashlog", "SpringBoard", .None, .None)?
+    move l
+}
+
+test "calc evaluates handles, offsets, parenthesized sub-expressions, unary minus, and same-space deltas" {
+    let l = make_test_ledger()?
+
+    let r1 = yastreb.calc.eval_expr_simple("@base + 0x20", l)?
+    assert r1.kind == .Address && r1.value_u64 == 0x0000_0001_0420_4020u64
+    assert r1.space == .Some(.RuntimeVa) && r1.confidence == .VerifiedLive
+
+    let r2 = yastreb.calc.eval_expr_simple("@base - 0x10", l)?
+    assert r2.kind == .Address && r2.value_u64 == 0x0000_0001_0420_3ff0u64
+
+    let r3 = yastreb.calc.eval_expr_simple("(@base + (3 * 0x10)) - 8", l)?
+    assert r3.kind == .Address && r3.value_u64 == 0x0000_0001_0420_4028u64
+
+    let r4 = yastreb.calc.eval_expr_simple("@base + (-0x20)", l)?
+    assert r4.kind == .Address && r4.value_u64 == 0x0000_0001_0420_3fe0u64
+
+    // Register handle works natively in expressions.
+    let r_pc = yastreb.calc.eval_expr_simple(r"$pc + 4", l)?
+    assert r_pc.kind == .Address && r_pc.value_u64 == 0x0000_0001_0420_4004u64
+
+    // Same-space subtraction produces signed scalar delta with lowest operand confidence!
+    let d_pos = yastreb.calc.eval_expr_simple("@end - @base", l)?
+    assert d_pos.kind == .Scalar && d_pos.value_i64 == 0x80i64 && d_pos.hex_value == "0x80"
+    assert d_pos.confidence == .VerifiedStatic // min(VerifiedStatic, VerifiedLive)
+
+    let d_neg = yastreb.calc.eval_expr_simple("@base - @inferred", l)?
+    assert d_neg.kind == .Scalar && d_neg.value_i64 == -0x100i64 && d_neg.hex_value == "-0x100"
+    assert d_neg.confidence == .InferredBound // min(VerifiedLive, InferredBound)
+}
+
+test "calc enforces dimensional safety (addr+addr, scalar-addr, -addr, space mismatch)" {
+    let l = make_test_ledger()?
+
+    for bad_expr in [
+        "@base + @end",
+        "0x100 - @base",
+        "-@base",
+        "@base * 2",
+        "@base - @static_fn",
+    ] {
+        let rejected = try {
+            let _ = yastreb.calc.eval_expr_simple(bad_expr, l)?
+            false
+        } catch {
+            yastreb.YastrebError { code, .. } => code == .SpaceMismatchError,
+        }
+        assert rejected
+    }
+}
+
+test "calc enforces STALE_EPOCH_ERROR and EPOCH_MISMATCH_ERROR (epochs and blackbox runs)" {
+    let l = make_test_ledger()?
+    let _ = l.bump_epoch() // Now epoch == 2; @base is epoch 1.
+
+    let stale = try {
+        let _ = yastreb.calc.eval_expr_simple("@base + 0x10", l)?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .StaleEpochError,
+    }
+    assert stale
+
+    // Add an epoch-2 handle, then subtract epoch-2 and epoch-1 with require_current_epoch=false -> EPOCH_MISMATCH_ERROR.
+    let _ = l.create_anchor("@fresh", .RuntimeVa, 0x0000_0001_0420_5000u64, .VerifiedLive, "live", "SpringBoard", .None, .None)?
+    let cross_epoch = try {
+        let _ = yastreb.calc.eval_expr(
+            "@fresh - @base",
+            l,
+            yastreb.calc.CalcOptions { require_current_epoch: false },
+        )?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .EpochMismatchError,
+    }
+    assert cross_epoch
+
+    // Blackbox cross-run subtraction (`run-1` vs `run-2`) -> EPOCH_MISMATCH_ERROR.
+    let bb = yastreb.ledger.Ledger.new("blackbox:case1")
+    bb.blackbox_mode = true
+    bb.epoch = 1u64
+    bb.active_run = .Some("run-1")
+    let _ = bb.create_anchor("@r1", .RuntimeVa, 0x0000_0001_0400_1000u64, .ObservedRaw, "crash1", "app", .None, .None)?
+    bb.active_run = .Some("run-2")
+    let _ = bb.create_anchor("@r2", .RuntimeVa, 0x0000_0001_0800_1000u64, .ObservedRaw, "crash2", "app", .None, .None)?
+
+    let cross_run = try {
+        let _ = yastreb.calc.eval_expr_simple("@r2 - @r1", bb)?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .EpochMismatchError,
+    }
+    assert cross_run
+}
+
+test "blackbox anti-hallucination gate blocks ungrounded hex literals > 0x1000 unless allow_hypothesis=true" {
+    let bb = yastreb.ledger.Ledger.new("blackbox:case1")
+    bb.blackbox_mode = true
+    bb.epoch = 1u64
+    let _ = bb.create_anchor("@obs", .RuntimeVa, 0x0000_0001_0400_1000u64, .ObservedRaw, "crashlog", "app", .None, .None)?
+
+    // Small offset <= 0x1000 is allowed and preserves @obs confidence.
+    let small = yastreb.calc.eval_expr_simple("@obs + 0x1000", bb)?
+    assert small.value_u64 == 0x0000_0001_0400_2000u64 && small.confidence == .ObservedRaw
+
+    // Raw hex literal > 0x1000 fails with UNGROUNDED_BLACKBOX_LITERAL!
+    let blocked_standalone = try {
+        let _ = yastreb.calc.eval_expr_simple("0x104001000", bb)?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .UngroundedBlackboxLiteral,
+    }
+    assert blocked_standalone
+
+    let blocked_offset = try {
+        let _ = yastreb.calc.eval_expr_simple("@obs + 0x2000", bb)?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .UngroundedBlackboxLiteral,
+    }
+    assert blocked_offset
+
+    // With allow_hypothesis=true, succeeds with confidence downgraded to Hypothesis + warning nudge!
+    let hyp = yastreb.calc.eval_expr(
+        "@obs + 0x2000",
+        bb,
+        yastreb.calc.CalcOptions { blackbox_mode: true, allow_hypothesis: true },
+    )?
+    assert hyp.value_u64 == 0x0000_0001_0400_3000u64
+    assert hyp.confidence == .Hypothesis
+    assert hyp.nudges.len() == 1u64 && hyp.nudges[0].contains("[WARN]")
+}
+
+test "calc --mode normalize canonicalizes ARM64e PAC/TBI raw pointers and handles" {
+    let l = make_test_ledger()?
+    let norm_opts = yastreb.calc.CalcOptions { mode: .Normalize }
+
+    // Raw PAC pointer #1
+    let n1 = yastreb.calc.eval_expr("0x804200018a2144b0", l, norm_opts)?
+    assert n1.mode == .Normalize
+    assert n1.raw_value == .Some(0x8042_0001_8a21_44b0u64)
+    assert n1.value_u64 == 0x0000_0001_8a21_44b0u64
+    assert n1.hex_value == "0x000000018a2144b0"
+    assert n1.pointer_flags.has(.Arm64ePacStripped)
+    assert n1.nudges.len() == 1u64
+    assert n1.nudges[0] == "[INFO] Stripped arm64e PAC/TBI bits from 0x804200018a2144b0 -> 0x000000018a2144b0 for symbol lookup."
+
+    // Raw PAC pointer #2
+    let n2 = yastreb.calc.eval_expr("0x9c21000180042100", l, norm_opts)?
+    assert n2.value_u64 == 0x0000_0001_8004_2100u64
+    assert n2.hex_value == "0x0000000180042100"
+    assert n2.pointer_flags.has(.Arm64ePacStripped)
+
+    // Normalizing an anchor handle that held a PAC-tagged raw_value.
+    let n3 = yastreb.calc.eval_expr("@pac_ptr", l, norm_opts)?
+    assert n3.value_u64 == 0x0000_0001_8a21_44b0u64
+    assert n3.raw_value == .Some(0x8042_0001_8a21_44b0u64)
+    assert n3.pointer_flags.has(.Arm64ePacStripped)
+}

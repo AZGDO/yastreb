@@ -1,20 +1,393 @@
-/// Pointer normalization engine: ARM64e PAC stripping, AArch64 TBI stripping, x86_64/ARM64
-/// kernel sign extension, Thumb bit handling, and instruction alignment validation.
-/// Wave 2 owner implements full architectural canonicalization rules.
+/// Pointer Normalization Engine:
+/// - ARM64e PAC / AArch64 TBI / MTE canonicalization using bit-55 user/kernel sign extension,
+///   explicit `NT_ARM_PAC_MASK` / `--pac-mask` overrides, and 39/47/48/52-bit VA widths.
+/// - x86_64 LA48 / LA57 canonical address validation & sign-extension canonicalization.
+/// - ARM32 Thumb interworking bit (bit 0) normalization & 32-bit address masking.
+/// - Platform page/slide alignment guards (`0x1000` Linux/x86, `0x4000` iOS/Apple Silicon,
+///   `0x10000` Windows PE) and instruction alignment checks.
 namespace yastreb.normalize
 
-@derive(Copy, Eq, Show)
+/// Default iOS/Apple Silicon arm64e upper PAC+TBI mask (bits 48..63).
+pub const DEFAULT_IOS_ARM64E_PAC_MASK: u64 = 0xffff_0000_0000_0000u64
+/// AArch64 Top-Byte-Ignore (TBI) mask (bits 56..63).
+pub const AARCH64_TBI_MASK: u64 = 0xff00_0000_0000_0000u64
+/// AArch64 MTE logical tag nibble inside TBI (bits 56..59).
+pub const AARCH64_MTE_TAG_MASK: u64 = 0x0f00_0000_0000_0000u64
+/// AArch64 TTBR0 (user `0`) vs TTBR1 (kernel `1`) selector bit (bit 55).
+pub const AARCH64_BIT55: u64 = 1u64 << 55u64
+
+pub const PAGE_ALIGN_LINUX_X86: u64 = 0x1000u64
+pub const PAGE_ALIGN_IOS_APPLE: u64 = 0x4000u64
+pub const PAGE_ALIGN_WINDOWS_PE: u64 = 0x10000u64
+
+/// Controls whether code (`pac_insn_mask` / Thumb bit) or data (`pac_data_mask`) pointer rules apply.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PointerPurpose {
+    Code,
+    Data,
+}
+
+/// Optional overrides for [[normalize_pointer_with]].
+@derive(Copy, Eq, Show, std.Json)
+pub struct NormalizeOptions {
+    @std.Json(omit_empty: true) pub pac_mask: Option<u64> = .None,
+    pub purpose: PointerPurpose = .Code,
+    @std.Json(omit_empty: true) pub va_bits_override: Option<u8> = .None,
+}
+
+/// Result of canonicalizing a raw target pointer.
+@derive(Eq, Show, std.Json)
 pub struct NormalizedPointer {
     pub raw_value: u64,
     pub canonical_value: u64,
-    pub flags: yastreb.PointerFlags,
+    pub raw_hex: str = "",
+    pub canonical_hex: str = "",
+    pub flags: yastreb.PointerFlags = yastreb.PointerFlags.none(),
+    pub changed: bool = false,
+    pub is_kernel: bool = false,
+    pub nudges: Vec<str> = [],
 }
 
-/// Normalizes a raw pointer according to `arch` metadata (Wave 2 full implementation).
-pub fn normalize_pointer(raw: u64, _arch: yastreb.ArchMeta) -> NormalizedPointer {
-    NormalizedPointer {
-        raw_value: raw,
-        canonical_value: raw,
-        flags: yastreb.PointerFlags.none(),
+/// Computes the bitmask covering upper non-address bits above `va_bits` (e.g. 39 -> `0xffffff8000000000`,
+/// 47 -> `0xffff800000000000`, 48 -> `0xffff000000000000`, 52 -> `0xfff0000000000000`).
+@overflow(wrap)
+pub fn upper_bits_mask(va_bits: u8) -> u64 {
+    if va_bits == 0u8 { return std.u64.MAX }
+    if va_bits >= 64u8 { return 0u64 }
+    let shift = va_bits.to_u64()
+    ~((1u64 << shift) - 1u64)
+}
+
+/// Selects the effective AArch64/ARM64e PAC/TBI mask from explicit override, `ArchMeta`
+/// (`NT_ARM_PAC_MASK`), or `va_bits` (39/47/48/52-bit defaults).
+pub fn effective_arm64_mask(arch: yastreb.ArchMeta, opts: NormalizeOptions) -> (u64, u64) {
+    let va_bits = match opts.va_bits_override {
+        .Some(b) => b,
+        .None => if arch.va_bits >= 32u8 && arch.va_bits <= 55u8 { arch.va_bits } else { 48u8 },
     }
+    let has_pac = arch.has_pac || arch.arch == .Arm64e || opts.pac_mask is .Some(_)
+        || arch.pac_data_mask is .Some(_) || arch.pac_insn_mask is .Some(_)
+
+    let arch_pac_mask: Option<u64> = match opts.purpose {
+        .Code => match arch.pac_insn_mask {
+            .Some(m) => .Some(m),
+            .None => arch.pac_data_mask,
+        },
+        .Data => match arch.pac_data_mask {
+            .Some(m) => .Some(m),
+            .None => arch.pac_insn_mask,
+        },
+    }
+
+    let pac_mask: u64 = match opts.pac_mask {
+        .Some(m) => m,
+        .None => match arch_pac_mask {
+            .Some(m) => m,
+            .None => if has_pac {
+                if arch.arch == .Arm64e && opts.va_bits_override is .None && va_bits == 48u8 {
+                    DEFAULT_IOS_ARM64E_PAC_MASK
+                } else {
+                    upper_bits_mask(va_bits)
+                }
+            } else {
+                0u64
+            },
+        },
+    }
+
+    let tbi_mask: u64 = if arch.has_tbi || arch.arch == .Arm64e || arch.arch == .Arm64 {
+        AARCH64_TBI_MASK
+    } else {
+        0u64
+    }
+
+    // Preserve bit 55 (user/kernel TTBR selector) when applying the mask so bit 55 drives sign extension.
+    let combined = (pac_mask | tbi_mask) & ~AARCH64_BIT55
+    (combined, pac_mask & ~AARCH64_BIT55)
+}
+
+/// Applies AArch64/ARM64e bit-55 user/kernel canonicalization with explicit `mask`:
+/// `(ptr & (1 << 55)) != 0 ? (ptr | mask) : (ptr & ~mask)`.
+pub fn strip_arm64_bits(raw: u64, mask: u64) -> (u64, bool) {
+    let is_kernel = (raw & AARCH64_BIT55) != 0u64
+    let canonical = if is_kernel { raw | mask } else { raw & ~mask }
+    (canonical, is_kernel)
+}
+
+/// True iff `addr` is a canonical x86_64 virtual address for `va_bits` (48 for LA48, 57 for LA57).
+@overflow(wrap)
+pub fn is_canonical_x86_64(addr: u64, va_bits: u8) -> bool {
+    let bits = if va_bits >= 32u8 && va_bits <= 63u8 { va_bits } else { 48u8 }
+    let sign_bit = 1u64 << (bits.to_u64() - 1u64)
+    let upper = upper_bits_mask(bits)
+    if (addr & sign_bit) != 0u64 {
+        (addr & upper) == upper
+    } else {
+        (addr & upper) == 0u64
+    }
+}
+
+/// Validates that `addr` is canonical on x86_64, failing with `ALIGNMENT_ERROR` / `INVALID_ARGUMENT_ERROR` if not.
+pub fn validate_x86_64_canonical(addr: u64, arch: yastreb.ArchMeta) -> () fails { yastreb.YastrebError } {
+    if arch.arch != .X8664 { return }
+    let bits = if arch.va_bits >= 32u8 && arch.va_bits <= 63u8 { arch.va_bits } else { 48u8 }
+    if !is_canonical_x86_64(addr, bits) {
+        let hex = yastreb.format_hex_u64_padded(addr, 16u64)
+        fail yastreb.YastrebError.invalid_argument(
+            "non-canonical x86_64 address $hex (expected ${bits}-bit sign-extended canonical VA)",
+        ).with_hint("canonicalize non-canonical pointers explicitly with `--mode normalize`")
+    }
+}
+
+@overflow(wrap)
+priv fn canonicalize_x86_64(raw: u64, va_bits: u8) -> (u64, bool, bool) {
+    let bits = if va_bits >= 32u8 && va_bits <= 63u8 { va_bits } else { 48u8 }
+    let sign_bit = 1u64 << (bits.to_u64() - 1u64)
+    let upper = upper_bits_mask(bits)
+    let is_kernel = (raw & sign_bit) != 0u64
+    let canonical = if is_kernel { raw | upper } else { raw & ~upper }
+    let was_non_canonical = canonical != raw
+    (canonical, is_kernel, was_non_canonical)
+}
+
+/// Normalizes `raw` using `arch` defaults (code pointer rules).
+pub fn normalize_pointer(raw: u64, arch: yastreb.ArchMeta) -> NormalizedPointer {
+    normalize_pointer_with(raw, arch, NormalizeOptions {})
+}
+
+/// Normalizes `raw` according to `arch` and explicit [[NormalizeOptions]], recording all
+/// [[yastreb.PointerFlags]] and emitting human-readable `[INFO]` nudges whenever bits changed.
+@overflow(wrap)
+pub fn normalize_pointer_with(raw: u64, arch: yastreb.ArchMeta, opts: NormalizeOptions) -> NormalizedPointer {
+    let raw_hex = yastreb.format_hex_u64_padded(raw, 16u64)
+    let flags = yastreb.PointerFlags.none()
+    let nudges: Vec<str> = []
+
+    match arch.arch {
+        .Arm64e | .Arm64 => {
+            let (mask, pac_mask) = effective_arm64_mask(arch, opts)
+            let (canonical, is_kernel) = strip_arm64_bits(raw, mask)
+            let changed_bits = raw ^ canonical
+            let changed = changed_bits != 0u64
+            let canonical_hex = yastreb.format_hex_u64_padded(canonical, 16u64)
+
+            if changed {
+                let has_pac = arch.has_pac || arch.arch == .Arm64e || pac_mask != 0u64
+                let pac_only_bits = pac_mask & ~AARCH64_TBI_MASK
+                if has_pac && ((changed_bits & pac_only_bits) != 0u64 || arch.arch == .Arm64e || pac_mask != 0u64) {
+                    flags = flags.with(.Arm64ePacStripped)
+                }
+                if (arch.has_tbi || arch.arch == .Arm64e || arch.arch == .Arm64) && ((changed_bits & AARCH64_TBI_MASK) != 0u64) {
+                    flags = flags.with(.Aarch64TbiStripped)
+                }
+                if arch.has_mte && ((changed_bits & AARCH64_MTE_TAG_MASK) != 0u64) {
+                    flags = flags.with(.MteTagStripped)
+                }
+                if is_kernel {
+                    flags = flags.with(.KernelSignExtended)
+                }
+                if arch.arch == .Arm64e || has_pac {
+                    nudges.push("[INFO] Stripped arm64e PAC/TBI bits from $raw_hex -> $canonical_hex for symbol lookup.")
+                } else if flags.has(.MteTagStripped) {
+                    nudges.push("[INFO] Stripped AArch64 MTE/TBI tag bits from $raw_hex -> $canonical_hex for symbol lookup.")
+                } else {
+                    nudges.push("[INFO] Stripped AArch64 TBI bits from $raw_hex -> $canonical_hex for symbol lookup.")
+                }
+            }
+
+            if opts.purpose == .Code && arch.insn_align > 1u64 && (canonical % arch.insn_align) != 0u64 {
+                flags = flags.with(.UnalignedPointer)
+            }
+
+            NormalizedPointer {
+                raw_value: raw,
+                canonical_value: canonical,
+                raw_hex,
+                canonical_hex,
+                flags,
+                changed,
+                is_kernel,
+                nudges,
+            }
+        }
+        .X8664 => {
+            let va_bits = match opts.va_bits_override {
+                .Some(b) => b,
+                .None => if arch.va_bits >= 32u8 && arch.va_bits <= 63u8 { arch.va_bits } else { 48u8 },
+            }
+            let (canonical, is_kernel, was_non_canonical) = canonicalize_x86_64(raw, va_bits)
+            let canonical_hex = yastreb.format_hex_u64_padded(canonical, 16u64)
+            if was_non_canonical {
+                flags = flags.with(.NonCanonicalInput).with(.CanonicalizedX8664)
+                if is_kernel {
+                    flags = flags.with(.KernelSignExtended)
+                }
+                nudges.push("[INFO] Canonicalized non-canonical x86_64 pointer from $raw_hex -> $canonical_hex (${va_bits}-bit VA).")
+            }
+            NormalizedPointer {
+                raw_value: raw,
+                canonical_value: canonical,
+                raw_hex,
+                canonical_hex,
+                flags,
+                changed: was_non_canonical,
+                is_kernel,
+                nudges,
+            }
+        }
+        .Arm32 => {
+            let masked = raw & 0xffff_ffffu64
+            let canonical = if opts.purpose == .Code && (masked & 1u64) != 0u64 {
+                flags = flags.with(.ArmThumbBitCleared)
+                masked & ~1u64
+            } else {
+                masked
+            }
+            let changed = canonical != raw
+            let raw32_hex = yastreb.format_hex_u64_padded(raw, 8u64)
+            let can32_hex = yastreb.format_hex_u64_padded(canonical, 8u64)
+            if flags.has(.ArmThumbBitCleared) {
+                nudges.push("[INFO] Cleared ARM32 Thumb bit from $raw32_hex -> $can32_hex for symbol lookup.")
+            }
+            NormalizedPointer {
+                raw_value: raw,
+                canonical_value: canonical,
+                raw_hex: raw32_hex,
+                canonical_hex: can32_hex,
+                flags,
+                changed,
+                is_kernel: canonical >= 0xc000_0000u64,
+                nudges,
+            }
+        }
+        .X86 => {
+            let canonical = raw & 0xffff_ffffu64
+            let changed = canonical != raw
+            let raw32_hex = yastreb.format_hex_u64_padded(raw, 8u64)
+            let can32_hex = yastreb.format_hex_u64_padded(canonical, 8u64)
+            if changed {
+                flags = flags.with(.NonCanonicalInput)
+                nudges.push("[INFO] Masked 32-bit x86 pointer from $raw32_hex -> $can32_hex.")
+            }
+            NormalizedPointer {
+                raw_value: raw,
+                canonical_value: canonical,
+                raw_hex: raw32_hex,
+                canonical_hex: can32_hex,
+                flags,
+                changed,
+                is_kernel: canonical >= 0xc000_0000u64,
+                nudges,
+            }
+        }
+        .Riscv64 | .Unknown => {
+            let is_kernel = arch.kernel_va_base != 0u64 && raw >= arch.kernel_va_base
+            NormalizedPointer {
+                raw_value: raw,
+                canonical_value: raw,
+                raw_hex: raw_hex.clone(),
+                canonical_hex: raw_hex,
+                flags,
+                changed: false,
+                is_kernel,
+                nudges,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Platform Page-Alignment & Instruction-Alignment Helpers
+// ---------------------------------------------------------------------------
+
+/// Auto-selects platform page / ASLR slide alignment granularity:
+/// - Explicit `override_page_size` when provided (> 0)
+/// - Windows PE (`os == "windows"` or `abi` starts with `"win"`): `0x10000` (64 KiB)
+/// - iOS / macOS / Apple Silicon (`arm64e`, `os == "ios"|"macos"|"darwin"`): `0x4000` (16 KiB)
+/// - Explicit `arch.page_size` if non-zero
+/// - Linux / x86 default: `0x1000` (4 KiB)
+pub fn platform_page_size(arch: yastreb.ArchMeta, override_page_size: Option<u64>) -> u64 {
+    if override_page_size is .Some(ps) && ps > 0u64 {
+        return ps
+    }
+    if arch.os == "windows" || arch.abi == "win64" || arch.abi == "win32" {
+        return PAGE_ALIGN_WINDOWS_PE
+    }
+    if arch.os == "ios" || arch.os == "macos" || arch.os == "darwin" || arch.arch == .Arm64e {
+        return PAGE_ALIGN_IOS_APPLE
+    }
+    if arch.page_size > 0u64 {
+        return arch.page_size
+    }
+    PAGE_ALIGN_LINUX_X86
+}
+
+/// True iff `align` is a non-zero power of two.
+pub fn is_power_of_two(align: u64) -> bool {
+    align != 0u64 && (align & (align - 1u64)) == 0u64
+}
+
+/// Checks whether signed `slide` satisfies `align` (e.g. `(slide & 0x3fff) == 0` on iOS).
+@overflow(wrap)
+pub fn is_slide_aligned(slide: i64, align: u64) -> bool {
+    if align <= 1u64 { return true }
+    let mag: u64 = if slide >= 0i64 { slide.to_u64() } else { 0u64 - slide.to_u64() }
+    if is_power_of_two(align) {
+        (mag & (align - 1u64)) == 0u64
+    } else {
+        (mag % align) == 0u64
+    }
+}
+
+/// Validates ASLR slide alignment against `align`, failing with `ALIGNMENT_ERROR` on violation.
+pub fn validate_slide_alignment(slide: i64, align: u64, context: str) -> () fails { yastreb.YastrebError } {
+    if align == 0u64 {
+        fail yastreb.YastrebError.invalid_argument("alignment cannot be zero ($context)")
+    }
+    if !is_slide_aligned(slide, align) {
+        fail yastreb.YastrebError.alignment(
+            yastreb.format_signed_hex(slide),
+            align,
+            context,
+        )
+    }
+}
+
+/// Validates architectural instruction alignment (e.g., 4-byte alignment on ARM64/ARM64e).
+pub fn validate_insn_alignment(addr: u64, arch: yastreb.ArchMeta, context: str) -> () fails { yastreb.YastrebError } {
+    let align = if arch.insn_align > 0u64 { arch.insn_align } else { arch.arch.default_insn_align() }
+    if align > 1u64 && (addr % align) != 0u64 {
+        fail yastreb.YastrebError.alignment(
+            yastreb.format_hex_u64(addr),
+            align,
+            context,
+        )
+    }
+}
+
+/// Aligns `addr` down to the nearest multiple of `align`.
+pub fn align_down(addr: u64, align: u64) -> u64 {
+    if align <= 1u64 { return addr }
+    if is_power_of_two(align) {
+        addr & ~(align - 1u64)
+    } else {
+        addr - (addr % align)
+    }
+}
+
+/// Aligns `addr` up to the nearest multiple of `align`, failing with `OVERFLOW_ERROR` on wrap.
+pub fn align_up(addr: u64, align: u64) -> u64 fails { yastreb.YastrebError } {
+    if align <= 1u64 { return addr }
+    let rem = if is_power_of_two(align) {
+        addr & (align - 1u64)
+    } else {
+        addr % align
+    }
+    if rem == 0u64 { return addr }
+    let add = align - rem
+    if add > std.u64.MAX - addr {
+        fail yastreb.YastrebError.overflow("align_up overflow for ${yastreb.format_hex_u64(addr)} with align ${yastreb.format_hex_u64(align)}")
+    }
+    addr + add
 }
