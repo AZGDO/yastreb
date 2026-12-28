@@ -1,0 +1,1158 @@
+/// RuntimeProvider interface, provider kinds, target URI registry, pure mock provider,
+/// shared snapshot classification/translation helpers, and closed-enum capability-bearing dispatch.
+///
+/// Blood v0.0.25 traits are strictly pure (cannot declare `needs`), so Yastreb provides:
+/// 1. `PureRuntimeProvider`: pure trait for snapshot/in-memory/mock/generic pure algorithms.
+/// 2. `RuntimeProvider`: closed tagged enum dispatching to `Mock`, `Linux`, `Qemu`, `Ios`, and
+///    `Blackbox` backends with full host capability support (`Fs`, `Net`, `Unix`, `Process`).
+namespace yastreb
+
+// ---------------------------------------------------------------------------
+// Provider Kinds & Configuration
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ProviderKind {
+    Mock,
+    Linux,
+    Qemu,
+    Ios,
+    Blackbox,
+}
+
+pub fn ProviderKind.as_str(k: ProviderKind) -> str {
+    match k {
+        .Mock => "mock",
+        .Linux => "linux",
+        .Qemu => "qemu",
+        .Ios => "ios",
+        .Blackbox => "blackbox",
+    }
+}
+
+pub fn ProviderKind.from_str(s: str) -> Option<ProviderKind> {
+    let t = s.trim()
+    if t == "mock" { .Some(.Mock) }
+    else if t == "linux" { .Some(.Linux) }
+    else if t == "qemu" { .Some(.Qemu) }
+    else if t == "ios" { .Some(.Ios) }
+    else if t == "blackbox" { .Some(.Blackbox) }
+    else { .None }
+}
+
+pub fn ProviderKind.parse(s: str) -> ProviderKind fails { YastrebError } {
+    match ProviderKind.from_str(s) {
+        .Some(k) => k,
+        .None => fail YastrebError.parse("unknown provider kind '$s' (expected: mock, linux, qemu, ios, blackbox)"),
+    }
+}
+
+/// Serializable provider connection specification stored in the ledger and passed to `open_provider`.
+@derive(Eq, Show, std.Json)
+pub struct ProviderConfig {
+    pub kind: ProviderKind,
+    pub target: str,
+    @std.Json(omit_empty: true) pub pid: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub host: Option<str> = .None,
+    @std.Json(omit_empty: true) pub port: Option<u16> = .None,
+    @std.Json(omit_empty: true) pub socket_path: Option<str> = .None,
+    @std.Json(omit_empty: true) pub qmp_host: Option<str> = .None,
+    @std.Json(omit_empty: true) pub qmp_port: Option<u16> = .None,
+    @std.Json(omit_empty: true) pub qmp_socket: Option<str> = .None,
+    @std.Json(omit_empty: true) pub udid: Option<str> = .None,
+    @std.Json(omit_empty: true) pub bundle_id: Option<str> = .None,
+    @std.Json(omit_empty: true) pub binary_path: Option<str> = .None,
+    @std.Json(omit_empty: true) pub evidence_dir: Option<str> = .None,
+    @std.Json(omit_empty: true) pub arch_override: Option<ArchKind> = .None,
+}
+
+// ---------------------------------------------------------------------------
+// Pure RuntimeProvider Trait (effect-free, for pure/snapshot/mock code)
+// ---------------------------------------------------------------------------
+
+/// Narrow pure provider interface for snapshot-backed, mock, and generic pure code.
+pub trait PureRuntimeProvider {
+    fn provider_kind(p: Self) -> ProviderKind;
+    fn get_memory_map(p: Self) -> Vec<MemoryRegion> fails { YastrebError };
+    fn get_modules(p: Self) -> Vec<ModuleInfo> fails { YastrebError };
+    fn read_bytes(p: Self, space: AddressSpace, addr: u64, len: u64) -> Vec<u8> fails { YastrebError };
+    fn translate(p: Self, from_space: AddressSpace, to_space: AddressSpace, addr: u64) -> TranslationResult fails { YastrebError };
+    fn get_arch_meta(p: Self) -> ArchMeta fails { YastrebError };
+    fn get_registers(p: Self) -> RegisterSet fails { YastrebError };
+    fn get_target_identity(p: Self) -> TargetIdentity fails { YastrebError };
+    fn classify_address(p: Self, space: AddressSpace, addr: u64) -> AddressClassification fails { YastrebError };
+    fn capture_snapshot(p: Self, epoch: u64) -> SnapshotRecord fails { YastrebError };
+}
+
+// ---------------------------------------------------------------------------
+// Shared Pure Snapshot Classification & Coordinate Translation Helpers
+// ---------------------------------------------------------------------------
+
+/// Classifies `addr` in `space` using captured memory regions and binary module metadata.
+pub fn classify_address_from_data(
+    space: AddressSpace,
+    addr: u64,
+    regions: Vec<MemoryRegion>,
+    modules: Vec<ModuleInfo>,
+) -> AddressClassification {
+    let found_region: Option<MemoryRegion> = .None
+    for mem_reg in regions {
+        if mem_reg.space == space && mem_reg.contains(addr) {
+            found_region = .Some(mem_reg.clone())
+            break
+        }
+    }
+
+    match found_region {
+        .Some(mem_reg) => {
+            let perms = Perms.parse(mem_reg.perms)
+            let mod_name = mem_reg.module.clone()
+            let seg_name = mem_reg.segment.clone()
+            let sec_name = mem_reg.section.clone()
+            let sym_name: Option<str> = .None
+
+            // Enrich with module segment/section/symbol if mapped to a known module.
+            for m in modules {
+                let matched_static: Option<u64> = match space {
+                    .RuntimeVa => {
+                        if m.contains_runtime_va(addr) {
+                            match m.effective_slide() {
+                                .Some(sl) => apply_signed_delta(addr, 0i64 - sl),
+                                .None => .None,
+                            }
+                        } else {
+                            .None
+                        }
+                    }
+                    .StaticVa => if m.contains_static_va(addr) { .Some(addr) } else { .None },
+                    .Rva => {
+                        let candidate = m.static_base.wrapping_add(addr)
+                        if m.contains_static_va(candidate) { .Some(candidate) } else { .None }
+                    }
+                    .File | .Gva | .Gpa | .Hva => .None,
+                }
+                if matched_static is .Some(sva) {
+                    if mod_name is .None { mod_name = .Some(m.name.clone()) }
+                    if seg_name is .None {
+                        if m.find_segment_for_static_va(sva) is .Some(sg) {
+                            seg_name = .Some(sg.name.clone())
+                        }
+                    }
+                    if sec_name is .None {
+                        if m.find_section_for_static_va(sva) is .Some(sc) {
+                            sec_name = .Some(sc.name.clone())
+                        }
+                    }
+                    if m.find_symbol_at_static_va(sva) is .Some((sym, off)) {
+                        sym_name = if off == 0u64 {
+                            .Some(sym.name.clone())
+                        } else {
+                            .Some("${sym.name}+${format_hex_u64(off)}")
+                        }
+                    }
+                    break
+                }
+            }
+
+            let cls = infer_address_class(space, addr, perms, mod_name, mem_reg.tag)
+            AddressClassification {
+                address: addr,
+                space,
+                class: cls,
+                mapped: true,
+                perms: mem_reg.perms.clone(),
+                module: mod_name,
+                segment: seg_name,
+                section: sec_name,
+                symbol: sym_name,
+                confidence: mem_reg.confidence,
+            }
+        }
+        .None => {
+            // Static space lookup fallback against loaded modules when no live region matches.
+            if space is .StaticVa | .Rva {
+                for m in modules {
+                    let sva = if space == .StaticVa { addr } else { m.static_base.wrapping_add(addr) }
+                    if m.contains_static_va(sva) {
+                        let seg_opt = m.find_segment_for_static_va(sva)
+                        let sec_opt = m.find_section_for_static_va(sva)
+                        let perms_str = match seg_opt {
+                            .Some(sg) => sg.perms.clone(),
+                            .None => "",
+                        }
+                        let seg_name: Option<str> = match seg_opt {
+                            .Some(sg) => .Some(sg.name.clone()),
+                            .None => .None,
+                        }
+                        let sec_name: Option<str> = match sec_opt {
+                            .Some(sc) => .Some(sc.name.clone()),
+                            .None => .None,
+                        }
+                        let sym_name: Option<str> = match m.find_symbol_at_static_va(sva) {
+                            .Some((sym, off)) => if off == 0u64 {
+                                .Some(sym.name.clone())
+                            } else {
+                                .Some("${sym.name}+${format_hex_u64(off)}")
+                            },
+                            .None => .None,
+                        }
+                        let cls = infer_address_class(space, addr, Perms.parse(perms_str), .Some(m.name.clone()), .None)
+                        return AddressClassification {
+                            address: addr,
+                            space,
+                            class: cls,
+                            mapped: true,
+                            perms: perms_str,
+                            module: .Some(m.name.clone()),
+                            segment: seg_name,
+                            section: sec_name,
+                            symbol: sym_name,
+                            confidence: m.confidence,
+                        }
+                    }
+                }
+            }
+            AddressClassification {
+                address: addr,
+                space,
+                class: .Unmapped,
+                mapped: false,
+                perms: "",
+                confidence: .ObservedRaw,
+            }
+        }
+    }
+}
+
+priv fn infer_address_class(
+    space: AddressSpace,
+    addr: u64,
+    perms: Perms,
+    module: Option<str>,
+    tag: Option<str>,
+) -> AddressClass {
+    if tag is .Some(t) {
+        if t.contains("stack") { return .Stack }
+        if t.contains("heap") || t.contains("malloc") { return .Heap }
+        if t.contains("dyld") { return .DyldSharedCache }
+        if t.contains("mmio") { return .Mmio }
+        if t.contains("kernel") { return .Kernel }
+    }
+    if module is .Some(m) {
+        if m.contains("[stack") { return .Stack }
+        if m.contains("[heap") { return .Heap }
+        if m.contains("dyld_shared_cache") { return .DyldSharedCache }
+    }
+    if space.is_virtual() && addr >= 0xffff_8000_0000_0000u64 {
+        return .Kernel
+    }
+    if perms.exec { return .Code }
+    if perms.read && !perms.write { return .Rodata }
+    if perms.read && perms.write { return .Data }
+    .Mapped
+}
+
+priv fn apply_signed_delta(base: u64, delta: i64) -> Option<u64> {
+    if delta >= 0i64 {
+        let add = delta.to_u64()
+        if add > std.u64.MAX - base { .None } else { .Some(base + add) }
+    } else {
+        let sub = if delta == std.i64.MIN { 9223372036854775808u64 } else { (0i64 - delta).to_u64() }
+        if sub > base { .None } else { .Some(base - sub) }
+    }
+}
+
+/// Translates `addr` between `File`, `Rva`, `StaticVa`, and `RuntimeVa` using module segment maps
+/// and ASLR slides. Fails with `UNMAPPED_ADDRESS_ERROR` or `SPACE_MISMATCH_ERROR` if impossible.
+pub fn translate_address_from_data(
+    from_space: AddressSpace,
+    to_space: AddressSpace,
+    addr: u64,
+    modules: Vec<ModuleInfo>,
+    regions: Vec<MemoryRegion>,
+) -> TranslationResult fails { YastrebError } {
+    if from_space == to_space {
+        let cls = classify_address_from_data(from_space, addr, regions, modules)
+        return TranslationResult {
+            input_value: addr,
+            from_space,
+            output_value: addr,
+            to_space,
+            mapped: cls.mapped,
+            perms: cls.perms,
+            confidence: cls.confidence,
+            module: cls.module,
+            segment: cls.segment,
+            provenance: .Some("identity"),
+        }
+    }
+
+    // Step 1: Resolve `addr` to `(module, static_va, confidence)` across loaded modules.
+    for m in modules {
+        let resolved: Option<(u64, Confidence)> = match from_space {
+            .StaticVa => if m.contains_static_va(addr) { .Some((addr, m.confidence)) } else { .None },
+            .Rva => {
+                let candidate = m.static_base.wrapping_add(addr)
+                if m.contains_static_va(candidate) { .Some((candidate, m.confidence)) } else { .None }
+            }
+            .RuntimeVa => {
+                if m.contains_runtime_va(addr) {
+                    match m.effective_slide() {
+                        .Some(sl) => match apply_signed_delta(addr, 0i64 - sl) {
+                            .Some(sva) => .Some((sva, Confidence.min(.VerifiedLive, m.confidence))),
+                            .None => .None,
+                        },
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+            }
+            .File => {
+                let found: Option<(u64, Confidence)> = .None
+                for seg in m.segments {
+                    if seg.contains_file_offset(addr) {
+                        let sva = seg.static_va + (addr - seg.file_offset)
+                        found = .Some((sva, m.confidence))
+                        break
+                    }
+                }
+                found
+            }
+            .Gva | .Gpa | .Hva => .None,
+        }
+
+        if resolved is .Some((sva, in_conf)) {
+            let seg_opt = m.find_segment_for_static_va(sva)
+            let seg_name: Option<str> = match seg_opt {
+                .Some(sg) => .Some(sg.name.clone()),
+                .None => .None,
+            }
+            let perms_str = match seg_opt {
+                .Some(sg) => sg.perms.clone(),
+                .None => "",
+            }
+            let slide_opt = m.effective_slide()
+
+            let out_val: u64 = match to_space {
+                .StaticVa => sva,
+                .Rva => {
+                    if sva < m.static_base {
+                        fail YastrebError.unmapped_address(format_hex_u64(addr), from_space.as_str(), "static_va precedes module static_base")
+                    }
+                    sva - m.static_base
+                }
+                .RuntimeVa => {
+                    match slide_opt {
+                        .Some(sl) => match apply_signed_delta(sva, sl) {
+                            .Some(rva) => rva,
+                            .None => fail YastrebError.overflow("runtime_va slide addition overflow"),
+                        },
+                        .None => fail YastrebError.unmapped_address(
+                            format_hex_u64(addr),
+                            to_space.as_str(),
+                            "module ${m.name} has no runtime_base or slide",
+                        ),
+                    }
+                }
+                .File => {
+                    match seg_opt {
+                        .Some(sg) => {
+                            let off_in_seg = sva - sg.static_va
+                            if off_in_seg >= sg.file_size {
+                                fail YastrebError.unmapped_address(
+                                    format_hex_u64(addr),
+                                    to_space.as_str(),
+                                    "address lies in zero-filled BSS tail past file_size",
+                                )
+                            }
+                            sg.file_offset + off_in_seg
+                        }
+                        .None => fail YastrebError.unmapped_address(
+                            format_hex_u64(addr),
+                            to_space.as_str(),
+                            "no file-backed segment covers static_va ${format_hex_u64(sva)}",
+                        ),
+                    }
+                }
+                .Gva | .Gpa | .Hva => fail YastrebError.space_mismatch(
+                    to_space.as_str(),
+                    from_space.as_str(),
+                    "hypervisor space translation requires QEMU/MMU provider",
+                ),
+            }
+
+            let out_conf = if to_space == .RuntimeVa {
+                Confidence.min(in_conf, m.confidence)
+            } else {
+                in_conf
+            }
+
+            return TranslationResult {
+                input_value: addr,
+                from_space,
+                output_value: out_val,
+                to_space,
+                mapped: true,
+                perms: perms_str,
+                confidence: out_conf,
+                module: .Some(m.name.clone()),
+                segment: seg_name,
+                slide: slide_opt,
+                provenance: .Some("module:${m.name}"),
+            }
+        }
+    }
+
+    fail YastrebError.unmapped_address(
+        format_hex_u64(addr),
+        from_space.as_str(),
+        "no module or mapping translates ${from_space.as_str()} -> ${to_space.as_str()}",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// In-Memory MockProvider (PureRuntimeProvider + inherent methods)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct MockMemBlock {
+    pub space: AddressSpace,
+    pub start: u64,
+    pub data: Vec<u8>,
+}
+
+/// Deterministic in-memory provider for unit tests, offline simulations, and CLI smoke tests.
+@derive(Eq, Show)
+pub struct MockProvider {
+    pub identity: TargetIdentity,
+    pub arch: ArchMeta,
+    pub regions: Vec<MemoryRegion> = [],
+    pub modules: Vec<ModuleInfo> = [],
+    pub registers: RegisterSet,
+    pub blocks: Vec<MockMemBlock> = [],
+    pub translations: Vec<TranslationResult> = [],
+}
+
+pub fn MockProvider.new(identity: TargetIdentity, arch: ArchMeta) -> MockProvider {
+    let arch_kind = arch.arch
+    MockProvider {
+        identity: identity.clone(),
+        arch: arch.clone(),
+        registers: RegisterSet.new(arch_kind),
+    }
+}
+
+/// Realistic ARM64e iOS mock target (with PAC/TBI, dyld slide, `__TEXT`, symbol, live bytes).
+pub fn MockProvider.default_arm64e_ios() -> MockProvider {
+    let arch = ArchMeta.arm64e_ios()
+    let id = TargetIdentity {
+        target: "iphone15-usb:pid=4812",
+        provider_kind: "mock",
+        os: "ios",
+        arch: .Arm64e,
+        pid: .Some(4812u64),
+        process_name: .Some("SpringBoard"),
+        udid: .Some("00008130-0011223344556677"),
+        main_build_uuid: .Some("11223344-5566-7788-99aa-bbccddeeff00"),
+    }
+    let p = MockProvider.new(id, arch)
+    let mod_info = ModuleInfo {
+        name: "SpringBoard",
+        path: "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+        build_uuid: "11223344-5566-7788-99aa-bbccddeeff00",
+        format: "macho",
+        arch: .Arm64e,
+        static_base: 0x0000_0001_0000_0000u64,
+        runtime_base: .Some(0x0000_0001_0420_0000u64),
+        size: 0x0010_0000u64,
+        slide: .Some(0x0420_0000i64),
+        segments: [
+            SegmentInfo {
+                name: "__TEXT",
+                static_va: 0x0000_0001_0000_0000u64,
+                mem_size: 0x0008_0000u64,
+                file_offset: 0u64,
+                file_size: 0x0008_0000u64,
+                perms: "r-x",
+            },
+            SegmentInfo {
+                name: "__DATA",
+                static_va: 0x0000_0001_0008_0000u64,
+                mem_size: 0x0008_0000u64,
+                file_offset: 0x0008_0000u64,
+                file_size: 0x0004_0000u64,
+                perms: "rw-",
+            },
+        ],
+        sections: [
+            SectionInfo {
+                name: "__text",
+                segment: "__TEXT",
+                static_va: 0x0000_0001_0000_4000u64,
+                size: 0x0004_0000u64,
+                file_offset: 0x4000u64,
+                perms: "r-x",
+            },
+        ],
+        symbols: [
+            SymbolInfo {
+                name: "_dyld_target_fn",
+                static_va: 0x0000_0001_0000_4000u64,
+                size: 0x40u64,
+                is_function: true,
+                section: .Some("__text"),
+            },
+        ],
+        confidence: .VerifiedLive,
+    }
+    p.add_module(move mod_info)
+    p.add_region(MemoryRegion {
+        start: 0x0000_0001_0420_0000u64,
+        end: 0x0000_0001_0428_0000u64,
+        space: .RuntimeVa,
+        perms: "r-x",
+        file_offset: 0u64,
+        module: .Some("SpringBoard"),
+        segment: .Some("__TEXT"),
+        confidence: .VerifiedLive,
+    })
+    p.add_region(MemoryRegion {
+        start: 0x0000_0001_0428_0000u64,
+        end: 0x0000_0001_0430_0000u64,
+        space: .RuntimeVa,
+        perms: "rw-",
+        file_offset: 0x0008_0000u64,
+        module: .Some("SpringBoard"),
+        segment: .Some("__DATA"),
+        confidence: .VerifiedLive,
+    })
+    // ARM64 prologue: `stp x29, x30, [sp, #-0x10]!` (fd 7b bf a9) + `ret` (c0 03 5f d6)
+    p.write_memory(.RuntimeVa, 0x0000_0001_0420_4000u64, [0xfdu8, 0x7bu8, 0xbfu8, 0xa9u8, 0xc0u8, 0x03u8, 0x5fu8, 0xd6u8])
+    p.set_register("pc", 0x0000_0001_0420_4000u64)
+    p.set_register("sp", 0x0000_0001_6fce_b000u64)
+    p.set_register("x0", 0x0000_0001_0428_0010u64)
+    move p
+}
+
+/// Realistic x86_64 Linux mock target (ELF PIE with build-id, `.text`, `.data`, live registers).
+pub fn MockProvider.default_x86_64_linux() -> MockProvider {
+    let arch = ArchMeta.x86_64_linux()
+    let id = TargetIdentity {
+        target: "linux-mock:pid=1337",
+        provider_kind: "mock",
+        os: "linux",
+        arch: .X8664,
+        pid: .Some(1337u64),
+        process_name: .Some("target_bin"),
+        main_build_uuid: .Some("deadbeefcafebabe00112233445566778899aabb"),
+    }
+    let p = MockProvider.new(id, arch)
+    let mod_info = ModuleInfo {
+        name: "target_bin",
+        path: "/usr/local/bin/target_bin",
+        build_uuid: "deadbeefcafebabe00112233445566778899aabb",
+        format: "elf",
+        arch: .X8664,
+        static_base: 0x0000_0000_0040_0000u64,
+        runtime_base: .Some(0x0000_5555_5555_4000u64),
+        size: 0x0002_0000u64,
+        slide: .Some(0x0000_5555_5515_4000i64),
+        segments: [
+            SegmentInfo {
+                name: "PT_LOAD[0]",
+                static_va: 0x0000_0000_0040_0000u64,
+                mem_size: 0x0001_0000u64,
+                file_offset: 0u64,
+                file_size: 0x0001_0000u64,
+                perms: "r-x",
+            },
+        ],
+        sections: [
+            SectionInfo {
+                name: ".text",
+                segment: "PT_LOAD[0]",
+                static_va: 0x0000_0000_0040_1000u64,
+                size: 0x2000u64,
+                file_offset: 0x1000u64,
+                perms: "r-x",
+            },
+        ],
+        symbols: [
+            SymbolInfo {
+                name: "main",
+                static_va: 0x0000_0000_0040_1000u64,
+                size: 0x80u64,
+                is_function: true,
+                section: .Some(".text"),
+            },
+        ],
+        confidence: .VerifiedLive,
+    }
+    p.add_module(move mod_info)
+    p.add_region(MemoryRegion {
+        start: 0x0000_5555_5555_4000u64,
+        end: 0x0000_5555_5556_4000u64,
+        space: .RuntimeVa,
+        perms: "r-x",
+        file_offset: 0u64,
+        module: .Some("target_bin"),
+        segment: .Some("PT_LOAD[0]"),
+        confidence: .VerifiedLive,
+    })
+    // x86_64 prologue: `endbr64; push rbp; mov rbp, rsp; ret`
+    p.write_memory(.RuntimeVa, 0x0000_5555_5555_5000u64, [0xf3u8, 0x0fu8, 0x1eu8, 0xfau8, 0x55u8, 0x48u8, 0x89u8, 0xe5u8, 0xc3u8])
+    p.set_register("rip", 0x0000_5555_5555_5000u64)
+    p.set_register("rsp", 0x0000_7fff_ffff_e000u64)
+    move p
+}
+
+pub fn MockProvider.add_region(mut p: MockProvider, move mem_reg: MemoryRegion) {
+    p.regions.push(move mem_reg)
+}
+
+pub fn MockProvider.add_module(mut p: MockProvider, move m: ModuleInfo) {
+    p.modules.push(move m)
+}
+
+pub fn MockProvider.write_memory(mut p: MockProvider, space: AddressSpace, start: u64, move data: Vec<u8>) {
+    p.blocks.push(MockMemBlock { space, start, data: move data })
+}
+
+pub fn MockProvider.add_translation(mut p: MockProvider, move tr: TranslationResult) {
+    p.translations.push(move tr)
+}
+
+pub fn MockProvider.set_register(mut p: MockProvider, name: str, value: u64) {
+    p.registers.set(name, value)
+}
+
+pub fn MockProvider.read_bytes_mem(p: MockProvider, space: AddressSpace, addr: u64, len: u64) -> Vec<u8> fails { YastrebError } {
+    if len == 0u64 { return [] }
+    for blk in p.blocks {
+        if blk.space == space && addr >= blk.start {
+            let off = addr - blk.start
+            if off < blk.data.len() && (blk.data.len() - off) >= len {
+                let out: Vec<u8> = Vec.with_capacity<u8>(len)
+                for i in 0u64..len {
+                    out.push(blk.data[off + i])
+                }
+                return move out
+            }
+        }
+    }
+    fail YastrebError.unmapped_address(format_hex_u64(addr), space.as_str(), "mock provider has no bytes mapped for requested range")
+}
+
+pub fn MockProvider.translate_mem(
+    p: MockProvider,
+    from_space: AddressSpace,
+    to_space: AddressSpace,
+    addr: u64,
+) -> TranslationResult fails { YastrebError } {
+    for tr in p.translations {
+        if tr.from_space == from_space && tr.to_space == to_space && tr.input_value == addr {
+            return tr.clone()
+        }
+    }
+    translate_address_from_data(from_space, to_space, addr, p.modules, p.regions)?
+}
+
+pub fn MockProvider.snapshot_at(p: MockProvider, epoch: u64) -> SnapshotRecord {
+    SnapshotRecord {
+        epoch,
+        target: p.identity.target.clone(),
+        provider_kind: "mock",
+        arch: p.arch.clone(),
+        identity: p.identity.clone(),
+        regions: p.regions.clone(),
+        modules: p.modules.clone(),
+        registers: .Some(p.registers.clone()),
+    }
+}
+
+impl PureRuntimeProvider for MockProvider {
+    fn provider_kind(_p: Self) -> ProviderKind { .Mock }
+    fn get_memory_map(p: Self) -> Vec<MemoryRegion> fails { YastrebError } { p.regions.clone() }
+    fn get_modules(p: Self) -> Vec<ModuleInfo> fails { YastrebError } { p.modules.clone() }
+    fn read_bytes(p: Self, space: AddressSpace, addr: u64, len: u64) -> Vec<u8> fails { YastrebError } {
+        p.read_bytes_mem(space, addr, len)?
+    }
+    fn translate(p: Self, from_space: AddressSpace, to_space: AddressSpace, addr: u64) -> TranslationResult fails { YastrebError } {
+        p.translate_mem(from_space, to_space, addr)?
+    }
+    fn get_arch_meta(p: Self) -> ArchMeta fails { YastrebError } { p.arch.clone() }
+    fn get_registers(p: Self) -> RegisterSet fails { YastrebError } { p.registers.clone() }
+    fn get_target_identity(p: Self) -> TargetIdentity fails { YastrebError } { p.identity.clone() }
+    fn classify_address(p: Self, space: AddressSpace, addr: u64) -> AddressClassification fails { YastrebError } {
+        classify_address_from_data(space, addr, p.regions, p.modules)
+    }
+    fn capture_snapshot(p: Self, epoch: u64) -> SnapshotRecord fails { YastrebError } {
+        p.snapshot_at(epoch)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Capability-Bearing RuntimeProvider Enum Dispatch
+// ---------------------------------------------------------------------------
+
+/// Polymorphic runtime provider dispatching across all Yastreb backends with host I/O support.
+pub enum RuntimeProvider {
+    Mock(MockProvider),
+    Linux(yastreb.providers.linux.LinuxProvider),
+    Qemu(yastreb.providers.qemu.QemuProvider),
+    Ios(yastreb.providers.ios.IosProvider),
+    Blackbox(yastreb.providers.blackbox.BlackboxProvider),
+}
+
+pub fn RuntimeProvider.kind(p: RuntimeProvider) -> ProviderKind {
+    match p {
+        .Mock(_) => .Mock,
+        .Linux(_) => .Linux,
+        .Qemu(_) => .Qemu,
+        .Ios(_) => .Ios,
+        .Blackbox(_) => .Blackbox,
+    }
+}
+
+pub fn RuntimeProvider.get_memory_map(mut p: RuntimeProvider) -> Vec<MemoryRegion>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { YastrebError }
+{
+    match move p {
+        .Mock(m) => {
+            let out = m.regions.clone()
+            p = .Mock(move m)
+            out
+        }
+        .Linux(l) => {
+            let res: Result<Vec<MemoryRegion>, YastrebError> = try l.get_memory_map()
+            p = .Linux(move l)
+            res?
+        }
+        .Qemu(q) => {
+            let res: Result<Vec<MemoryRegion>, YastrebError> = try q.get_memory_map()
+            p = .Qemu(move q)
+            res?
+        }
+        .Ios(i) => {
+            let res: Result<Vec<MemoryRegion>, YastrebError> = try i.get_memory_map()
+            p = .Ios(move i)
+            res?
+        }
+        .Blackbox(b) => {
+            let res: Result<Vec<MemoryRegion>, YastrebError> = try b.get_memory_map()
+            p = .Blackbox(move b)
+            res?
+        }
+    }
+}
+
+pub fn RuntimeProvider.get_modules(mut p: RuntimeProvider) -> Vec<ModuleInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { YastrebError }
+{
+    match move p {
+        .Mock(m) => {
+            let out = m.modules.clone()
+            p = .Mock(move m)
+            out
+        }
+        .Linux(l) => {
+            let res: Result<Vec<ModuleInfo>, YastrebError> = try l.get_modules()
+            p = .Linux(move l)
+            res?
+        }
+        .Qemu(q) => {
+            let res: Result<Vec<ModuleInfo>, YastrebError> = try q.get_modules()
+            p = .Qemu(move q)
+            res?
+        }
+        .Ios(i) => {
+            let res: Result<Vec<ModuleInfo>, YastrebError> = try i.get_modules()
+            p = .Ios(move i)
+            res?
+        }
+        .Blackbox(b) => {
+            let res: Result<Vec<ModuleInfo>, YastrebError> = try b.get_modules()
+            p = .Blackbox(move b)
+            res?
+        }
+    }
+}
+
+pub fn RuntimeProvider.read_bytes(mut p: RuntimeProvider, space: AddressSpace, addr: u64, len: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { YastrebError }
+{
+    match move p {
+        .Mock(m) => {
+            let res: Result<Vec<u8>, YastrebError> = try m.read_bytes_mem(space, addr, len)
+            p = .Mock(move m)
+            res?
+        }
+        .Linux(l) => {
+            let res: Result<Vec<u8>, YastrebError> = try l.read_bytes(space, addr, len)
+            p = .Linux(move l)
+            res?
+        }
+        .Qemu(q) => {
+            let res: Result<Vec<u8>, YastrebError> = try q.read_bytes(space, addr, len)
+            p = .Qemu(move q)
+            res?
+        }
+        .Ios(i) => {
+            let res: Result<Vec<u8>, YastrebError> = try i.read_bytes(space, addr, len)
+            p = .Ios(move i)
+            res?
+        }
+        .Blackbox(b) => {
+            let res: Result<Vec<u8>, YastrebError> = try b.read_bytes(space, addr, len)
+            p = .Blackbox(move b)
+            res?
+        }
+    }
+}
+
+pub fn RuntimeProvider.translate(
+    mut p: RuntimeProvider,
+    from_space: AddressSpace,
+    to_space: AddressSpace,
+    addr: u64,
+) -> TranslationResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { YastrebError }
+{
+    match move p {
+        .Mock(m) => {
+            let res: Result<TranslationResult, YastrebError> = try m.translate_mem(from_space, to_space, addr)
+            p = .Mock(move m)
+            res?
+        }
+        .Linux(l) => {
+            let res: Result<TranslationResult, YastrebError> = try l.translate(from_space, to_space, addr)
+            p = .Linux(move l)
+            res?
+        }
+        .Qemu(q) => {
+            let res: Result<TranslationResult, YastrebError> = try q.translate(from_space, to_space, addr)
+            p = .Qemu(move q)
+            res?
+        }
+        .Ios(i) => {
+            let res: Result<TranslationResult, YastrebError> = try i.translate(from_space, to_space, addr)
+            p = .Ios(move i)
+            res?
+        }
+        .Blackbox(b) => {
+            let res: Result<TranslationResult, YastrebError> = try b.translate(from_space, to_space, addr)
+            p = .Blackbox(move b)
+            res?
+        }
+    }
+}
+
+pub fn RuntimeProvider.get_arch_meta(mut p: RuntimeProvider) -> ArchMeta
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { YastrebError }
+{
+    match move p {
+        .Mock(m) => {
+            let out = m.arch.clone()
+            p = .Mock(move m)
+            out
+        }
+        .Linux(l) => {
+            let res: Result<ArchMeta, YastrebError> = try l.get_arch_meta()
+            p = .Linux(move l)
+            res?
+        }
+        .Qemu(q) => {
+            let res: Result<ArchMeta, YastrebError> = try q.get_arch_meta()
+            p = .Qemu(move q)
+            res?
+        }
+        .Ios(i) => {
+            let res: Result<ArchMeta, YastrebError> = try i.get_arch_meta()
+            p = .Ios(move i)
+            res?
+        }
+        .Blackbox(b) => {
+            let res: Result<ArchMeta, YastrebError> = try b.get_arch_meta()
+            p = .Blackbox(move b)
+            res?
+        }
+    }
+}
+
+pub fn RuntimeProvider.get_registers(mut p: RuntimeProvider) -> RegisterSet
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { YastrebError }
+{
+    match move p {
+        .Mock(m) => {
+            let out = m.registers.clone()
+            p = .Mock(move m)
+            out
+        }
+        .Linux(l) => {
+            let res: Result<RegisterSet, YastrebError> = try l.get_registers()
+            p = .Linux(move l)
+            res?
+        }
+        .Qemu(q) => {
+            let res: Result<RegisterSet, YastrebError> = try q.get_registers()
+            p = .Qemu(move q)
+            res?
+        }
+        .Ios(i) => {
+            let res: Result<RegisterSet, YastrebError> = try i.get_registers()
+            p = .Ios(move i)
+            res?
+        }
+        .Blackbox(b) => {
+            let res: Result<RegisterSet, YastrebError> = try b.get_registers()
+            p = .Blackbox(move b)
+            res?
+        }
+    }
+}
+
+pub fn RuntimeProvider.get_target_identity(mut p: RuntimeProvider) -> TargetIdentity
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { YastrebError }
+{
+    match move p {
+        .Mock(m) => {
+            let out = m.identity.clone()
+            p = .Mock(move m)
+            out
+        }
+        .Linux(l) => {
+            let res: Result<TargetIdentity, YastrebError> = try l.get_target_identity()
+            p = .Linux(move l)
+            res?
+        }
+        .Qemu(q) => {
+            let res: Result<TargetIdentity, YastrebError> = try q.get_target_identity()
+            p = .Qemu(move q)
+            res?
+        }
+        .Ios(i) => {
+            let res: Result<TargetIdentity, YastrebError> = try i.get_target_identity()
+            p = .Ios(move i)
+            res?
+        }
+        .Blackbox(b) => {
+            let res: Result<TargetIdentity, YastrebError> = try b.get_target_identity()
+            p = .Blackbox(move b)
+            res?
+        }
+    }
+}
+
+pub fn RuntimeProvider.classify_address(mut p: RuntimeProvider, space: AddressSpace, addr: u64) -> AddressClassification
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { YastrebError }
+{
+    match move p {
+        .Mock(m) => {
+            let out = classify_address_from_data(space, addr, m.regions, m.modules)
+            p = .Mock(move m)
+            out
+        }
+        .Linux(l) => {
+            let res: Result<AddressClassification, YastrebError> = try l.classify_address(space, addr)
+            p = .Linux(move l)
+            res?
+        }
+        .Qemu(q) => {
+            let res: Result<AddressClassification, YastrebError> = try q.classify_address(space, addr)
+            p = .Qemu(move q)
+            res?
+        }
+        .Ios(i) => {
+            let res: Result<AddressClassification, YastrebError> = try i.classify_address(space, addr)
+            p = .Ios(move i)
+            res?
+        }
+        .Blackbox(b) => {
+            let res: Result<AddressClassification, YastrebError> = try b.classify_address(space, addr)
+            p = .Blackbox(move b)
+            res?
+        }
+    }
+}
+
+pub fn RuntimeProvider.capture_snapshot(mut p: RuntimeProvider, epoch: u64) -> SnapshotRecord
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { YastrebError }
+{
+    match move p {
+        .Mock(m) => {
+            let out = m.snapshot_at(epoch)
+            p = .Mock(move m)
+            out
+        }
+        .Linux(l) => {
+            let res: Result<SnapshotRecord, YastrebError> = try l.capture_snapshot(epoch)
+            p = .Linux(move l)
+            res?
+        }
+        .Qemu(q) => {
+            let res: Result<SnapshotRecord, YastrebError> = try q.capture_snapshot(epoch)
+            p = .Qemu(move q)
+            res?
+        }
+        .Ios(i) => {
+            let res: Result<SnapshotRecord, YastrebError> = try i.capture_snapshot(epoch)
+            p = .Ios(move i)
+            res?
+        }
+        .Blackbox(b) => {
+            let res: Result<SnapshotRecord, YastrebError> = try b.capture_snapshot(epoch)
+            p = .Blackbox(move b)
+            res?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Provider Registry & Target URI Parser
+// ---------------------------------------------------------------------------
+
+pub fn supported_provider_kinds() -> Vec<ProviderKind> {
+    [.Mock, .Linux, .Qemu, .Ios, .Blackbox]
+}
+
+priv fn parse_host_port(spec: str) -> (str, u16) fails { YastrebError } {
+    let pair = try { std.text.split_once(spec, ":")? } catch {
+        NotFound { .. } => fail YastrebError.parse("expected host:port in '$spec'"),
+    }
+    let port_u64 = parse_u64_auto(pair.after)?
+    if port_u64 > 65535u64 {
+        fail YastrebError.parse("TCP port out of range (0..65535): '${pair.after}'")
+    }
+    (pair.before.clone(), port_u64.to_u16())
+}
+
+priv fn strip_prefix_opt(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) {
+        let tail: view str = s[prefix.len()..s.len()]
+        .Some(tail.to_owned())
+    } else {
+        .None
+    }
+}
+
+/// Parses a Yastreb target URI into a [[ProviderConfig]].
+///
+/// Supported forms:
+/// - `mock:ios` | `mock:linux` | `mock:default`
+/// - `linux:pid=1234` | `linux:gdb://127.0.0.1:1234` | `linux:unix:///tmp/gdb.sock`
+/// - `qemu:gdb://127.0.0.1:1234` | `qemu:gdb://127.0.0.1:1234,qmp=127.0.0.1:4444` | `qemu:unix:///tmp/qmp.sock`
+/// - `ios:usb://UDID` | `ios:usb:pid=4812` | `ios:unix:///var/run/usbmuxd` | `ios:gdb://127.0.0.1:1234`
+/// - `blackbox:/path/to/evidence` | `blackbox:case-name`
+pub fn parse_target_uri(uri: str) -> ProviderConfig fails { YastrebError } {
+    let trimmed = uri.trim()
+    let pair = try { std.text.split_once(trimmed, ":")? } catch {
+        NotFound { .. } => fail YastrebError.parse("target URI '$uri' must begin with '<provider>:' (mock, linux, qemu, ios, blackbox)"),
+    }
+    let kind = ProviderKind.parse(pair.before)?
+    let rest = pair.after
+    let cfg = ProviderConfig { kind, target: trimmed.clone() }
+
+    match kind {
+        .Mock => {
+            move cfg
+        }
+        .Linux => {
+            if strip_prefix_opt(rest, "pid=") is .Some(pid_str) {
+                cfg.pid = .Some(parse_u64_auto(pid_str)?)
+            } else if strip_prefix_opt(rest, "gdb://") is .Some(hp) {
+                let (h, pt) = parse_host_port(hp)?
+                cfg.host = .Some(h)
+                cfg.port = .Some(pt)
+            } else if strip_prefix_opt(rest, "unix://") is .Some(sp) {
+                cfg.socket_path = .Some(sp)
+            } else if !rest.is_empty() {
+                cfg.binary_path = .Some(rest.clone())
+            }
+            move cfg
+        }
+        .Qemu => {
+            // Optional comma-separated parameters: e.g. `gdb://127.0.0.1:1234,qmp=127.0.0.1:4444` or `qmp=/tmp/qmp.sock`
+            let parts = rest.split(",")
+            for part in parts {
+                let p = part.trim()
+                if strip_prefix_opt(p, "gdb://") is .Some(hp) {
+                    let (h, pt) = parse_host_port(hp)?
+                    cfg.host = .Some(h)
+                    cfg.port = .Some(pt)
+                } else if strip_prefix_opt(p, "unix://") is .Some(sp) {
+                    cfg.socket_path = .Some(sp)
+                } else if strip_prefix_opt(p, "qmp=unix://") is .Some(sp) {
+                    cfg.qmp_socket = .Some(sp)
+                } else if strip_prefix_opt(p, "qmp=") is .Some(qv) {
+                    if qv.starts_with("/") {
+                        cfg.qmp_socket = .Some(qv)
+                    } else {
+                        let (qh, qp) = parse_host_port(qv)?
+                        cfg.qmp_host = .Some(qh)
+                        cfg.qmp_port = .Some(qp)
+                    }
+                }
+            }
+            move cfg
+        }
+        .Ios => {
+            let parts = rest.split(",")
+            for part in parts {
+                let p = part.trim()
+                if strip_prefix_opt(p, "usb://") is .Some(ud) {
+                    if !ud.is_empty() { cfg.udid = .Some(ud) }
+                } else if strip_prefix_opt(p, "usb:pid=") is .Some(pid_s) {
+                    cfg.pid = .Some(parse_u64_auto(pid_s)?)
+                } else if strip_prefix_opt(p, "pid=") is .Some(pid_s) {
+                    cfg.pid = .Some(parse_u64_auto(pid_s)?)
+                } else if strip_prefix_opt(p, "unix://") is .Some(sp) {
+                    cfg.socket_path = .Some(sp)
+                } else if strip_prefix_opt(p, "gdb://") is .Some(hp) {
+                    let (h, pt) = parse_host_port(hp)?
+                    cfg.host = .Some(h)
+                    cfg.port = .Some(pt)
+                } else if strip_prefix_opt(p, "bundle=") is .Some(bid) {
+                    cfg.bundle_id = .Some(bid)
+                }
+            }
+            move cfg
+        }
+        .Blackbox => {
+            if !rest.is_empty() {
+                cfg.evidence_dir = .Some(rest.clone())
+            }
+            move cfg
+        }
+    }
+}
+
+/// Opens a concrete [[RuntimeProvider]] from a parsed [[ProviderConfig]].
+pub fn open_provider(config: ProviderConfig) -> RuntimeProvider
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { YastrebError }
+{
+    match config.kind {
+        .Mock => {
+            if config.target.contains("linux") || config.target.contains("x86") {
+                .Mock(MockProvider.default_x86_64_linux())
+            } else {
+                .Mock(MockProvider.default_arm64e_ios())
+            }
+        }
+        .Linux => .Linux(yastreb.providers.linux.LinuxProvider.from_config(config)?),
+        .Qemu => .Qemu(yastreb.providers.qemu.QemuProvider.from_config(config)?),
+        .Ios => .Ios(yastreb.providers.ios.IosProvider.from_config(config)?),
+        .Blackbox => .Blackbox(yastreb.providers.blackbox.BlackboxProvider.from_config(config)?),
+    }
+}

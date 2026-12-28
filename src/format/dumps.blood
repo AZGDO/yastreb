@@ -1,0 +1,9 @@
+/// Parsers for runtime/offline text & binary memory dumps:
+/// `/proc/<pid>/maps`, macOS/iOS `vmmap`, Apple `.ips`/crashlogs, and raw memory map dumps.
+/// Wave 2 owner implements all dump parsers producing `Vec<yastreb.MemoryRegion>` and `Vec<yastreb.ModuleInfo>`.
+namespace yastreb.format.dumps
+
+/// Parses Linux `/proc/<pid>/maps` text into memory regions.
+pub fn parse_proc_maps(_text: str) -> Vec<yastreb.MemoryRegion> fails { yastreb.YastrebError } {
+    fail yastreb.YastrebError.unsupported("proc maps parser Wave 2 implementation pending")
+}

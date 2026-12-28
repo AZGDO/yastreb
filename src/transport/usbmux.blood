@@ -1,0 +1,7 @@
+/// Apple usbmuxd + lockdownd pure-Blood protocol client over Unix domain sockets.
+/// Wave 2 owner implements binary/plist framing, device listing, port forwarding, and debugserver attachment.
+namespace yastreb.transport.usbmux
+
+pub const DEFAULT_USBMUX_SOCKET: str = "/var/run/usbmuxd"
+pub const USBMUX_PROTOCOL_PLIST: u32 = 1u32
+pub const USBMUX_MSG_PLIST: u32 = 8u32

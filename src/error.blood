@@ -1,0 +1,266 @@
+/// Structured Yastreb error taxonomy, constructors, and machine-readable JSON error envelopes.
+namespace yastreb
+
+/// Machine-readable Yastreb error codes serialized in SCREAMING_SNAKE_CASE.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub enum ErrorCode {
+    StaleEpochError,
+    EpochMismatchError,
+    BinaryMismatchError,
+    UngroundedBlackboxLiteral,
+    AlignmentError,
+    SpaceMismatchError,
+    UnmappedAddressError,
+    ProviderError,
+    TransportError,
+    ParseError,
+    IoError,
+    NotFoundError,
+    InvalidArgumentError,
+    UnsupportedOperationError,
+    OverflowError,
+    VerificationFailedError,
+}
+
+/// Returns the canonical SCREAMING_SNAKE_CASE identifier for `c`.
+pub fn ErrorCode.as_str(c: ErrorCode) -> str {
+    match c {
+        .StaleEpochError => "STALE_EPOCH_ERROR",
+        .EpochMismatchError => "EPOCH_MISMATCH_ERROR",
+        .BinaryMismatchError => "BINARY_MISMATCH_ERROR",
+        .UngroundedBlackboxLiteral => "UNGROUNDED_BLACKBOX_LITERAL",
+        .AlignmentError => "ALIGNMENT_ERROR",
+        .SpaceMismatchError => "SPACE_MISMATCH_ERROR",
+        .UnmappedAddressError => "UNMAPPED_ADDRESS_ERROR",
+        .ProviderError => "PROVIDER_ERROR",
+        .TransportError => "TRANSPORT_ERROR",
+        .ParseError => "PARSE_ERROR",
+        .IoError => "IO_ERROR",
+        .NotFoundError => "NOT_FOUND_ERROR",
+        .InvalidArgumentError => "INVALID_ARGUMENT_ERROR",
+        .UnsupportedOperationError => "UNSUPPORTED_OPERATION_ERROR",
+        .OverflowError => "OVERFLOW_ERROR",
+        .VerificationFailedError => "VERIFICATION_FAILED_ERROR",
+    }
+}
+
+/// Parses a SCREAMING_SNAKE_CASE error code string.
+pub fn ErrorCode.from_str(s: str) -> Option<ErrorCode> {
+    if s == "STALE_EPOCH_ERROR" { .Some(.StaleEpochError) }
+    else if s == "EPOCH_MISMATCH_ERROR" { .Some(.EpochMismatchError) }
+    else if s == "BINARY_MISMATCH_ERROR" { .Some(.BinaryMismatchError) }
+    else if s == "UNGROUNDED_BLACKBOX_LITERAL" { .Some(.UngroundedBlackboxLiteral) }
+    else if s == "ALIGNMENT_ERROR" { .Some(.AlignmentError) }
+    else if s == "SPACE_MISMATCH_ERROR" { .Some(.SpaceMismatchError) }
+    else if s == "UNMAPPED_ADDRESS_ERROR" { .Some(.UnmappedAddressError) }
+    else if s == "PROVIDER_ERROR" { .Some(.ProviderError) }
+    else if s == "TRANSPORT_ERROR" { .Some(.TransportError) }
+    else if s == "PARSE_ERROR" { .Some(.ParseError) }
+    else if s == "IO_ERROR" { .Some(.IoError) }
+    else if s == "NOT_FOUND_ERROR" { .Some(.NotFoundError) }
+    else if s == "INVALID_ARGUMENT_ERROR" { .Some(.InvalidArgumentError) }
+    else if s == "UNSUPPORTED_OPERATION_ERROR" { .Some(.UnsupportedOperationError) }
+    else if s == "OVERFLOW_ERROR" { .Some(.OverflowError) }
+    else if s == "VERIFICATION_FAILED_ERROR" { .Some(.VerificationFailedError) }
+    else { .None }
+}
+
+/// Conventional CLI exit status code grouped by failure category.
+pub fn ErrorCode.exit_code(c: ErrorCode) -> u8 {
+    match c {
+        .ParseError | .InvalidArgumentError => 2u8,
+        .StaleEpochError | .EpochMismatchError | .BinaryMismatchError | .VerificationFailedError => 3u8,
+        .UngroundedBlackboxLiteral | .AlignmentError | .SpaceMismatchError | .UnmappedAddressError | .OverflowError => 4u8,
+        .ProviderError | .TransportError | .IoError | .NotFoundError | .UnsupportedOperationError => 5u8,
+    }
+}
+
+/// Primary failure type propagated across Yastreb APIs via `fails { YastrebError }`.
+@derive(Eq, Show, std.Json)
+pub struct YastrebError {
+    pub code: ErrorCode,
+    pub message: str,
+    @std.Json(omit_empty: true) pub handle: Option<str> = .None,
+    @std.Json(omit_empty: true) pub expected: Option<str> = .None,
+    @std.Json(omit_empty: true) pub actual: Option<str> = .None,
+    @std.Json(omit_empty: true) pub epoch: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub hint: Option<str> = .None,
+    @std.Json(omit_empty: true) pub details: Option<str> = .None,
+}
+
+/// Structured JSON envelope emitted when a Yastreb command fails.
+@derive(Eq, Show, std.Json)
+pub struct ErrorResponse {
+    pub ok: bool = false,
+    pub error: YastrebError,
+    pub nudges: Vec<str> = [],
+}
+
+pub fn YastrebError.new(code: ErrorCode, message: str) -> YastrebError {
+    YastrebError { code, message: message.clone() }
+}
+
+pub fn YastrebError.with_handle(move e: YastrebError, handle: str) -> YastrebError {
+    YastrebError { handle: .Some(handle.clone()), ..move e }
+}
+
+pub fn YastrebError.with_hint(move e: YastrebError, hint: str) -> YastrebError {
+    YastrebError { hint: .Some(hint.clone()), ..move e }
+}
+
+pub fn YastrebError.with_epoch(move e: YastrebError, epoch: u64) -> YastrebError {
+    YastrebError { epoch: .Some(epoch), ..move e }
+}
+
+pub fn YastrebError.with_mismatch(move e: YastrebError, expected: str, actual: str) -> YastrebError {
+    YastrebError { expected: .Some(expected.clone()), actual: .Some(actual.clone()), ..move e }
+}
+
+pub fn YastrebError.with_details(move e: YastrebError, details: str) -> YastrebError {
+    YastrebError { details: .Some(details.clone()), ..move e }
+}
+
+/// Anchor belongs to an older epoch than the active session epoch.
+pub fn YastrebError.stale_epoch(handle: str, anchor_epoch: u64, current_epoch: u64) -> YastrebError {
+    YastrebError {
+        code: .StaleEpochError,
+        message: "anchor $handle is from stale epoch $anchor_epoch (active epoch is $current_epoch)",
+        handle: .Some(handle.clone()),
+        expected: .Some("$current_epoch"),
+        actual: .Some("$anchor_epoch"),
+        epoch: .Some(current_epoch),
+        hint: .Some("run `yastreb rebase $handle` or `yastreb sync` to refresh the anchor for epoch $current_epoch"),
+    }
+}
+
+/// Two operands originate from different runtime epochs and cannot be combined safely.
+pub fn YastrebError.epoch_mismatch(lhs_handle: str, lhs_epoch: u64, rhs_handle: str, rhs_epoch: u64) -> YastrebError {
+    YastrebError {
+        code: .EpochMismatchError,
+        message: "cannot combine $lhs_handle (epoch $lhs_epoch) with $rhs_handle (epoch $rhs_epoch)",
+        handle: .Some(lhs_handle.clone()),
+        expected: .Some("$lhs_epoch"),
+        actual: .Some("$rhs_epoch"),
+        epoch: .Some(lhs_epoch),
+        hint: .Some("rebase both handles to the current epoch before performing arithmetic"),
+    }
+}
+
+/// Binary build UUID / GNU build-id does not match the live module or expected binary.
+pub fn YastrebError.binary_mismatch(module: str, expected_uuid: str, actual_uuid: str) -> YastrebError {
+    YastrebError {
+        code: .BinaryMismatchError,
+        message: "binary UUID mismatch for module $module: expected $expected_uuid, found $actual_uuid",
+        expected: .Some(expected_uuid.clone()),
+        actual: .Some(actual_uuid.clone()),
+        hint: .Some("load the exact matching binary with `yastreb load` before static/runtime conversion"),
+    }
+}
+
+/// Raw ungrounded numeric literal rejected under blackbox / strict evidence policy.
+pub fn YastrebError.ungrounded_blackbox_literal(literal: str) -> YastrebError {
+    YastrebError {
+        code: .UngroundedBlackboxLiteral,
+        message: "raw address literal $literal is ungrounded in blackbox mode",
+        actual: .Some(literal.clone()),
+        hint: .Some("ground addresses via observed evidence (`yastreb anchor` from crashlog/vmmap/maps) or explicit handle"),
+    }
+}
+
+/// Address violates required architectural or instruction alignment.
+pub fn YastrebError.alignment(addr_hex: str, required_align: u64, context: str) -> YastrebError {
+    YastrebError {
+        code: .AlignmentError,
+        message: "address $addr_hex violates $required_align-byte alignment ($context)",
+        expected: .Some("${required_align}-byte aligned"),
+        actual: .Some(addr_hex.clone()),
+        hint: .Some("check instruction set alignment or Thumb bit normalization"),
+    }
+}
+
+/// Operation attempted across incompatible coordinate spaces without explicit conversion.
+pub fn YastrebError.space_mismatch(expected_space: str, actual_space: str, context: str) -> YastrebError {
+    YastrebError {
+        code: .SpaceMismatchError,
+        message: "address space mismatch ($context): expected $expected_space, got $actual_space",
+        expected: .Some(expected_space.clone()),
+        actual: .Some(actual_space.clone()),
+        hint: .Some("convert coordinates explicitly with `yastreb convert --to $expected_space`"),
+    }
+}
+
+/// Target address does not fall inside any known mapped region or page-table entry.
+pub fn YastrebError.unmapped_address(addr_hex: str, space: str, detail: str) -> YastrebError {
+    YastrebError {
+        code: .UnmappedAddressError,
+        message: "address $addr_hex in space $space is unmapped ($detail)",
+        actual: .Some(addr_hex.clone()),
+        details: .Some(detail.clone()),
+        hint: .Some("run `yastreb sync` to refresh memory maps or verify the address space"),
+    }
+}
+
+pub fn YastrebError.provider(message: str) -> YastrebError {
+    YastrebError.new(.ProviderError, message)
+}
+
+pub fn YastrebError.transport(message: str) -> YastrebError {
+    YastrebError.new(.TransportError, message)
+}
+
+pub fn YastrebError.parse(message: str) -> YastrebError {
+    YastrebError.new(.ParseError, message)
+}
+
+pub fn YastrebError.io(message: str) -> YastrebError {
+    YastrebError.new(.IoError, message)
+}
+
+pub fn YastrebError.not_found(message: str) -> YastrebError {
+    YastrebError.new(.NotFoundError, message)
+}
+
+pub fn YastrebError.invalid_argument(message: str) -> YastrebError {
+    YastrebError.new(.InvalidArgumentError, message)
+}
+
+pub fn YastrebError.unsupported(message: str) -> YastrebError {
+    YastrebError.new(.UnsupportedOperationError, message)
+}
+
+pub fn YastrebError.overflow(message: str) -> YastrebError {
+    YastrebError.new(.OverflowError, message)
+}
+
+pub fn YastrebError.verification_failed(message: str) -> YastrebError {
+    YastrebError.new(.VerificationFailedError, message)
+}
+
+pub fn YastrebError.from_io(err: std.sys.IoError, context: str) -> YastrebError {
+    YastrebError {
+        code: .IoError,
+        message: "$context: $err",
+    }
+}
+
+pub fn YastrebError.from_json(err: std.json.Bad, context: str) -> YastrebError {
+    let field_part = match err.field {
+        .Some(f) => " field '$f'",
+        .None => "",
+    }
+    YastrebError {
+        code: .ParseError,
+        message: "$context: JSON error at byte ${err.at}${field_part} (expected ${err.expected}, found ${err.found})",
+        expected: .Some(err.expected.clone()),
+    }
+}
+
+/// Wraps an error into a standardized JSON response envelope with actionable nudges.
+pub fn YastrebError.to_response(e: YastrebError) -> ErrorResponse {
+    let nudges: Vec<str> = []
+    if e.hint is .Some(h) {
+        nudges.push(h.clone())
+    }
+    ErrorResponse { ok: false, error: e.clone(), nudges }
+}

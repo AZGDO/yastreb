@@ -1,0 +1,21 @@
+/// Yastreb root facade: version metadata, schema constants, and package overview.
+///
+/// Module layout:
+/// - `yastreb` (`src/error.blood`, `src/types.blood`, `src/json.blood`, `src/provider.blood`, `src/lib.blood`, `src/main.blood`)
+/// - `yastreb.normalize` (`src/normalize.blood`) — PAC/TBI/sign-extension canonicalization & alignment
+/// - `yastreb.ledger` (`src/ledger.blood`) — monotonic epoch ledger, anchor storage, persistence
+/// - `yastreb.calc` (`src/calc.blood`) — safe pointer arithmetic, confidence inheritance, rebasing
+/// - `yastreb.format.{elf,macho,pe,dumps,disasm}` (`src/format/*.blood`) — binary/dump parsers & disassembler
+/// - `yastreb.transport.{rsp,qmp,usbmux}` (`src/transport/*.blood`) — GDB RSP, QEMU QMP, iOS usbmuxd clients
+/// - `yastreb.providers.{linux,qemu,ios,blackbox}` (`src/providers/*.blood`) — runtime & blackbox providers
+/// - `yastreb.cli` (`src/cli.blood`) — CLI command router (`connect`, `sync`, `load`, `anchor`, `rebase`, `convert`, `calc`, `verify`)
+namespace yastreb
+
+pub const YASTREB_VERSION: str = "0.1.0"
+pub const YASTREB_SCHEMA_VERSION: u64 = 1u64
+pub const DEFAULT_LEDGER_FILENAME: str = ".yastreb-ledger.json"
+
+/// Returns the version banner string for CLI `--version` and metadata responses.
+pub fn version_string() -> str {
+    "yastreb ${YASTREB_VERSION} (schema v${YASTREB_SCHEMA_VERSION})"
+}

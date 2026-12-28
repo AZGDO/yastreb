@@ -1,0 +1,9 @@
+/// Lightweight pure-Blood instruction decoder for ARM64/ARM64e and x86_64 verification context.
+/// Wave 2 owner implements decoding of prologues, branches, calls, PAC instructions, and common opcodes.
+namespace yastreb.format.disasm
+
+/// Decodes the first instruction at `addr` from `bytes` for `arch`, returning human-readable asm.
+pub fn decode_one(_arch: yastreb.ArchKind, _addr: u64, bytes: [u8]) -> Option<str> {
+    if bytes.len() == 0u64 { return .None }
+    .None
+}

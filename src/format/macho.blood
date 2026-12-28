@@ -1,0 +1,11 @@
+/// Pure-Blood Mach-O 64-bit / Universal Fat binary parser (LC_UUID, LC_SEGMENT_64, LC_SYMTAB).
+/// Wave 2 owner implements full bounds-checked parsing into `yastreb.ModuleInfo`.
+namespace yastreb.format.macho
+
+/// Parses a Mach-O (or Fat/Universal) binary buffer into a [[yastreb.ModuleInfo]] record.
+pub fn parse_macho(bytes: [u8], name: str, path: str) -> yastreb.ModuleInfo fails { yastreb.YastrebError } {
+    if bytes.len() < 4u64 {
+        fail yastreb.YastrebError.parse("buffer too short for Mach-O header: $path")
+    }
+    fail yastreb.YastrebError.unsupported("Mach-O parser Wave 2 implementation pending for $name")
+}

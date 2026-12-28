@@ -1,0 +1,11 @@
+/// Pure-Blood PE32/PE32+ binary parser (sections, ImageBase, CodeView PDB GUID+Age, exports).
+/// Wave 2 owner implements full bounds-checked parsing into `yastreb.ModuleInfo`.
+namespace yastreb.format.pe
+
+/// Parses a PE32/PE32+ binary buffer into a [[yastreb.ModuleInfo]] record.
+pub fn parse_pe(bytes: [u8], name: str, path: str) -> yastreb.ModuleInfo fails { yastreb.YastrebError } {
+    if bytes.len() < 2u64 || bytes[0] != 'M' || bytes[1] != 'Z' {
+        fail yastreb.YastrebError.parse("not a valid PE binary (missing MZ header): $path")
+    }
+    fail yastreb.YastrebError.unsupported("PE parser Wave 2 implementation pending for $name")
+}

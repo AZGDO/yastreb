@@ -1,0 +1,13 @@
+/// GDB Remote Serial Protocol (RSP) pure-Blood client over TCP or Unix domain sockets.
+/// Wave 2 owner implements packet framing (`$...#XX`), RLE decoding, no-ack mode, memory/register queries.
+namespace yastreb.transport.rsp
+
+/// Computes the 8-bit modulo-256 GDB RSP checksum over packet payload bytes.
+@overflow(wrap)
+pub fn rsp_checksum(payload: [u8]) -> u8 {
+    let sum: u8 = 0u8
+    for b in payload {
+        sum = sum + b
+    }
+    sum
+}

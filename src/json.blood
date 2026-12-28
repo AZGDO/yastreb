@@ -1,0 +1,305 @@
+/// Yastreb JSON utilities wrapping Blood's strict RFC 8259 `std.json` library with:
+/// - `YastrebError` (`PARSE_ERROR`) error adaptation
+/// - deterministic canonical key-sorted JSON serialization (compact & pretty)
+/// - fluent `JsonObj` / `JsonArr` builders and typed field accessors
+namespace yastreb
+
+/// Parses a complete UTF-8 JSON text into a dynamic `std.json.Value`.
+pub fn parse_json(text: str) -> std.json.Value fails { YastrebError } {
+    try { std.json.Value.parse(text)? } catch {
+        b => fail YastrebError.from_json(b, "parse_json"),
+    }
+}
+
+/// Parses a complete JSON byte slice into a dynamic `std.json.Value`.
+pub fn parse_json_bytes(bytes: [u8]) -> std.json.Value fails { YastrebError } {
+    try { std.json.Value.parse_bytes(bytes)? } catch {
+        b => fail YastrebError.from_json(b, "parse_json_bytes"),
+    }
+}
+
+/// Decodes JSON text directly into any `@derive(std.Json)` type `T`.
+pub fn decode_json<T: std.Json>(text: str) -> T fails { YastrebError } {
+    try { std.json.decode<T>(text)? } catch {
+        b => fail YastrebError.from_json(b, "decode_json"),
+    }
+}
+
+/// Encodes any `@derive(std.Json)` value as compact RFC 8259 JSON.
+pub fn encode_compact<T: std.Json>(v: T) -> str {
+    std.json.encode<T>(v)
+}
+
+/// Encodes any `@derive(std.Json)` value as 2-space pretty-printed RFC 8259 JSON.
+pub fn encode_pretty<T: std.Json>(v: T) -> str {
+    std.json.encode_pretty<T>(v)
+}
+
+/// Encodes any `@derive(std.Json)` value as pretty-printed JSON with custom indentation.
+pub fn encode_pretty_indent<T: std.Json>(v: T, indent: u64) -> str {
+    std.json.encode_pretty_with<T>(v, std.json.PrettyOptions { indent })
+}
+
+/// Pretty-prints raw RFC 8259 JSON text with 2-space indentation.
+pub fn format_pretty_json(raw: str) -> str fails { YastrebError } {
+    try { std.json.format_pretty(raw)? } catch {
+        b => fail YastrebError.from_json(b, "format_pretty_json"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Canonical Key-Sorted JSON Serialization
+// ---------------------------------------------------------------------------
+
+/// Recursively sorts all JSON object keys lexicographically (deduplicating last-key-wins)
+/// so serialization is 100% deterministic across runs and platforms.
+pub fn canonicalize_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Number { value } => .Number { value: value.clone() },
+        .Str { value } => .Str { value: value.clone() },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let n = items.len()
+            for i in 0u64..n {
+                out.push(canonicalize_value(items.get(i)))
+            }
+            .List { items: move out }
+        }
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            // Keep last-key-wins semantics matching std.json.Value.get.
+            let pairs: Vec<(str, std.json.Value)> = []
+            for i in 0u64..n {
+                let k = keys.get(i).clone()
+                let val = canonicalize_value(values.get(i))
+                let found_idx: Option<u64> = .None
+                for j in 0u64..pairs.len() {
+                    if pairs[j].0 == k {
+                        found_idx = .Some(j)
+                        break
+                    }
+                }
+                match found_idx {
+                    .Some(idx) => { pairs[idx].1 = move val },
+                    .None => { pairs.push((move k, move val)) },
+                }
+            }
+            pairs.sort_by { (a: (str, std.json.Value), b: (str, std.json.Value)) -> Ordering =>
+                a.0.cmp(b.0)
+            }
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for (k, val) in move pairs {
+                out_keys.push(move k)
+                out_vals.push(move val)
+            }
+            .Object { keys: move out_keys, values: move out_vals }
+        }
+    }
+}
+
+/// Encodes a dynamic JSON value deterministically in compact form (sorted object keys).
+pub fn encode_canonical_value(v: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(canonicalize_value(v))
+}
+
+/// Encodes a dynamic JSON value deterministically in 2-space pretty form (sorted object keys).
+pub fn encode_canonical_pretty_value(v: std.json.Value) -> str {
+    std.json.encode_pretty<std.json.Value>(canonicalize_value(v))
+}
+
+/// Encodes any `@derive(std.Json)` value deterministically in compact form (sorted object keys).
+pub fn encode_canonical<T: std.Json>(v: T) -> str fails { YastrebError } {
+    let raw = std.json.encode<T>(v)
+    let dom = parse_json(raw)?
+    encode_canonical_value(dom)
+}
+
+/// Encodes any `@derive(std.Json)` value deterministically in 2-space pretty form (sorted object keys).
+pub fn encode_canonical_pretty<T: std.Json>(v: T) -> str fails { YastrebError } {
+    let raw = std.json.encode<T>(v)
+    let dom = parse_json(raw)?
+    encode_canonical_pretty_value(dom)
+}
+
+// ---------------------------------------------------------------------------
+// Fluent Dynamic JSON Builders
+// ---------------------------------------------------------------------------
+
+/// Fluent builder for dynamic JSON objects (`std.json.Value.Object`).
+pub struct JsonObj {
+    priv keys: buf<str>,
+    priv values: buf<std.json.Value>,
+}
+
+pub fn JsonObj.new() -> JsonObj {
+    JsonObj { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+pub fn JsonObj.field_value(mut o: JsonObj, key: str, move value: std.json.Value) {
+    o.keys.push(key.clone())
+    o.values.push(move value)
+}
+
+pub fn JsonObj.field_str(mut o: JsonObj, key: str, value: str) {
+    o.field_value(key, .Str { value: value.clone() })
+}
+
+pub fn JsonObj.field_u64(mut o: JsonObj, key: str, value: u64) {
+    o.field_value(key, std.json.Value.from_u64(value))
+}
+
+pub fn JsonObj.field_i64(mut o: JsonObj, key: str, value: i64) {
+    o.field_value(key, std.json.Value.from_i64(value))
+}
+
+pub fn JsonObj.field_bool(mut o: JsonObj, key: str, value: bool) {
+    o.field_value(key, .Bool { value })
+}
+
+pub fn JsonObj.field_null(mut o: JsonObj, key: str) {
+    o.field_value(key, .Null)
+}
+
+pub fn JsonObj.field_hex_u64(mut o: JsonObj, key: str, value: u64) {
+    o.field_str(key, format_hex_u64(value))
+}
+
+pub fn JsonObj.field_opt_str(mut o: JsonObj, key: str, opt: Option<str>) {
+    if opt is .Some(s) { o.field_str(key, s) }
+}
+
+pub fn JsonObj.field_opt_u64(mut o: JsonObj, key: str, opt: Option<u64>) {
+    if opt is .Some(v) { o.field_u64(key, v) }
+}
+
+pub fn JsonObj.field_opt_i64(mut o: JsonObj, key: str, opt: Option<i64>) {
+    if opt is .Some(v) { o.field_i64(key, v) }
+}
+
+pub fn JsonObj.finish(move o: JsonObj) -> std.json.Value {
+    .Object { keys: o.keys, values: o.values }
+}
+
+/// Fluent builder for dynamic JSON arrays (`std.json.Value.List`).
+pub struct JsonArr {
+    priv items: buf<std.json.Value>,
+}
+
+pub fn JsonArr.new() -> JsonArr {
+    JsonArr { items: std.buf.new<std.json.Value>() }
+}
+
+pub fn JsonArr.push_value(mut a: JsonArr, move value: std.json.Value) {
+    a.items.push(move value)
+}
+
+pub fn JsonArr.push_str(mut a: JsonArr, value: str) {
+    a.items.push(.Str { value: value.clone() })
+}
+
+pub fn JsonArr.push_u64(mut a: JsonArr, value: u64) {
+    a.items.push(std.json.Value.from_u64(value))
+}
+
+pub fn JsonArr.push_i64(mut a: JsonArr, value: i64) {
+    a.items.push(std.json.Value.from_i64(value))
+}
+
+pub fn JsonArr.push_bool(mut a: JsonArr, value: bool) {
+    a.items.push(.Bool { value })
+}
+
+pub fn JsonArr.push_null(mut a: JsonArr) {
+    a.items.push(.Null)
+}
+
+pub fn JsonArr.finish(move a: JsonArr) -> std.json.Value {
+    .List { items: a.items }
+}
+
+// ---------------------------------------------------------------------------
+// Typed Dynamic Field Accessors
+// ---------------------------------------------------------------------------
+
+pub fn json_req_str(v: std.json.Value, key: str) -> str fails { YastrebError } {
+    match v.get_view(key) {
+        .Some(child) => match child.as_str() {
+            .Some(s) => s,
+            .None => fail YastrebError.parse("JSON field '$key' must be a string"),
+        },
+        .None => fail YastrebError.parse("missing required JSON string field '$key'"),
+    }
+}
+
+pub fn json_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(child) => child.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn json_req_u64(v: std.json.Value, key: str) -> u64 fails { YastrebError } {
+    match v.get_view(key) {
+        .Some(child) => match child.as_u64() {
+            .Some(n) => n,
+            .None => fail YastrebError.parse("JSON field '$key' must be an unsigned integer"),
+        },
+        .None => fail YastrebError.parse("missing required JSON u64 field '$key'"),
+    }
+}
+
+pub fn json_opt_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(child) => child.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn json_req_i64(v: std.json.Value, key: str) -> i64 fails { YastrebError } {
+    match v.get_view(key) {
+        .Some(child) => match child.as_i64() {
+            .Some(n) => n,
+            .None => fail YastrebError.parse("JSON field '$key' must be a signed integer"),
+        },
+        .None => fail YastrebError.parse("missing required JSON i64 field '$key'"),
+    }
+}
+
+pub fn json_opt_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(child) => child.as_i64(),
+        .None => .None,
+    }
+}
+
+pub fn json_req_bool(v: std.json.Value, key: str) -> bool fails { YastrebError } {
+    match v.get_view(key) {
+        .Some(child) => match child.as_bool() {
+            .Some(b) => b,
+            .None => fail YastrebError.parse("JSON field '$key' must be a boolean"),
+        },
+        .None => fail YastrebError.parse("missing required JSON bool field '$key'"),
+    }
+}
+
+pub fn json_opt_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(child) => child.as_bool(),
+        .None => .None,
+    }
+}
+
+/// Reads an unsigned 64-bit address from either a JSON integer or a `"0x..."` hex string.
+pub fn json_req_addr_u64(v: std.json.Value, key: str) -> u64 fails { YastrebError } {
+    match v.get_view(key) {
+        .Some(child) => {
+            if child.as_u64() is .Some(n) { return n }
+            if child.as_str() is .Some(s) { return parse_u64_auto(s)? }
+            fail YastrebError.parse("JSON field '$key' must be a u64 or hex address string")
+        }
+        .None => fail YastrebError.parse("missing required JSON address field '$key'"),
+    }
+}

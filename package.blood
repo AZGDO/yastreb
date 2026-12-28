@@ -1,0 +1,7 @@
+/// Yastreb: coordinate-grounded memory, address, and binary verification engine in 100% pure Blood.
+Package {
+    name: "yastreb"
+    version: "0.1.0"
+    src: "src"
+    entry: "yastreb.main"
+}

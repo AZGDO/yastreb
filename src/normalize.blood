@@ -1,0 +1,20 @@
+/// Pointer normalization engine: ARM64e PAC stripping, AArch64 TBI stripping, x86_64/ARM64
+/// kernel sign extension, Thumb bit handling, and instruction alignment validation.
+/// Wave 2 owner implements full architectural canonicalization rules.
+namespace yastreb.normalize
+
+@derive(Copy, Eq, Show)
+pub struct NormalizedPointer {
+    pub raw_value: u64,
+    pub canonical_value: u64,
+    pub flags: yastreb.PointerFlags,
+}
+
+/// Normalizes a raw pointer according to `arch` metadata (Wave 2 full implementation).
+pub fn normalize_pointer(raw: u64, _arch: yastreb.ArchMeta) -> NormalizedPointer {
+    NormalizedPointer {
+        raw_value: raw,
+        canonical_value: raw,
+        flags: yastreb.PointerFlags.none(),
+    }
+}

@@ -1,0 +1,39 @@
+/// Coordinate-safe pointer arithmetic, delta calculation, epoch/space compatibility guards,
+/// and confidence lattice inheritance (`Confidence.min(a, b)`).
+/// Wave 2 owner implements expression evaluation, pointer+offset, pointer-pointer, and rebasing math.
+namespace yastreb.calc
+
+@derive(Eq, Show, std.Json)
+pub struct CalcResult {
+    pub value: u64,
+    pub hex_value: str,
+    pub space: yastreb.AddressSpace,
+    pub epoch: u64,
+    pub confidence: yastreb.Confidence,
+    pub pointer_flags: yastreb.PointerFlags = yastreb.PointerFlags.none(),
+}
+
+/// Computes `anchor + signed_offset` with overflow checks and confidence inheritance (stub).
+pub fn add_offset(anchor: yastreb.Anchor, offset: i64, offset_confidence: yastreb.Confidence) -> CalcResult fails { yastreb.YastrebError } {
+    let next_val = if offset >= 0i64 {
+        let add = offset.to_u64()
+        if add > std.u64.MAX - anchor.canonical_value {
+            fail yastreb.YastrebError.overflow("pointer addition overflow for ${anchor.handle}")
+        }
+        anchor.canonical_value + add
+    } else {
+        let sub = if offset == std.i64.MIN { 9223372036854775808u64 } else { (0i64 - offset).to_u64() }
+        if sub > anchor.canonical_value {
+            fail yastreb.YastrebError.overflow("pointer subtraction underflow for ${anchor.handle}")
+        }
+        anchor.canonical_value - sub
+    }
+    CalcResult {
+        value: next_val,
+        hex_value: yastreb.format_hex_u64(next_val),
+        space: anchor.space,
+        epoch: anchor.epoch,
+        confidence: yastreb.Confidence.min(anchor.confidence, offset_confidence),
+        pointer_flags: anchor.pointer_flags,
+    }
+}

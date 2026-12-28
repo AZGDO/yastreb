@@ -1,0 +1,1146 @@
+/// Core Yastreb domain schema: coordinate spaces, confidence lattice, pointer normalization flags,
+/// anchors, memory maps, modules, architecture metadata, registers, translations, verification
+/// reports, snapshots, and hex/offset formatting utilities.
+namespace yastreb
+
+// ---------------------------------------------------------------------------
+// Hex, integer, offset, and UUID parsing & formatting utilities
+// ---------------------------------------------------------------------------
+
+/// Formats `v` as lowercase hexadecimal prefixed with `0x` (e.g. `0x0`, `0x1000`).
+pub fn format_hex_u64(v: u64) -> str {
+    "0x${std.text.fmt_hex_u64(v, 0u64)}"
+}
+
+/// Formats `v` as lowercase hexadecimal prefixed with `0x`, zero-padded to at least `width` digits.
+pub fn format_hex_u64_padded(v: u64, width: u64) -> str {
+    "0x${std.text.fmt_hex_u64(v, width)}"
+}
+
+/// Formats a signed 64-bit offset as `+0x...` or `-0x...`.
+pub fn format_signed_hex(v: i64) -> str {
+    if v >= 0i64 {
+        let mag = v.to_u64()
+        let hex = format_hex_u64(mag)
+        "+$hex"
+    } else {
+        // Handle i64.MIN safely via wrapping negation in u64 space.
+        let mag = u64_wrapping_neg(v.to_u64())
+        let hex = format_hex_u64(mag)
+        "-$hex"
+    }
+}
+
+@overflow(wrap)
+priv fn u64_wrapping_neg(x: u64) -> u64 {
+    0u64 - x
+}
+
+/// Formats raw bytes as lowercase contiguous hex (e.g. `"fd7bbfa9"`).
+pub fn format_bytes_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+/// Parses a hex string (optional `0x`/`0X` prefix, optional whitespace/`_` separators) into bytes.
+pub fn parse_bytes_hex(text: str) -> Vec<u8> fails { YastrebError } {
+    let trimmed = text.trim()
+    let start: u64 = if trimmed.starts_with("0x") || trimmed.starts_with("0X") { 2u64 } else { 0u64 }
+    let clean = std.bytes.Bytes.with_capacity(trimmed.len())
+    let raw: [u8] = trimmed
+    for i in start..raw.len() {
+        let c = raw[i]
+        if c == ' ' || c == '\t' || c == '_' || c == ':' || c == '-' {
+            continue
+        }
+        clean.push_byte(c)
+    }
+    let clean_len = clean.len()
+    if (clean_len & 1u64) != 0u64 {
+        fail YastrebError.parse("hex byte string has odd length ($clean_len): '$text'")
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(clean_len / 2u64)
+    let buf: [u8] = clean.view_of()
+    let i: u64 = 0u64
+    while i < clean_len {
+        let hi = match std.enc.hex_nibble(buf[i]) {
+            .Some(n) => n,
+            .None => fail YastrebError.parse("invalid hex digit in '$text'"),
+        }
+        let lo = match std.enc.hex_nibble(buf[i + 1u64]) {
+            .Some(n) => n,
+            .None => fail YastrebError.parse("invalid hex digit in '$text'"),
+        }
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    move out
+}
+
+/// Formats a 16-byte UUID as lowercase canonical `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+pub fn format_uuid_16(bytes: [u8]) -> str fails { YastrebError } {
+    if bytes.len() != 16u64 {
+        fail YastrebError.parse("UUID requires exactly 16 bytes, got ${bytes.len()}")
+    }
+    let b = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            b.push_byte('-')
+        }
+        b.push_hex(bytes[i].to_u64(), 2u64, std.enc.Case.Lower)
+    }
+    try { b.to_str()? } catch { _ => fail YastrebError.parse("failed to encode UUID") }
+}
+
+/// Parses an unsigned 64-bit hexadecimal literal (`0x...`, `0X...`, or bare hex digits, allowing `_`).
+pub fn parse_hex_u64(text: str) -> u64 fails { YastrebError } {
+    let s = text.trim()
+    if s.is_empty() {
+        fail YastrebError.parse("empty hexadecimal integer")
+    }
+    let start: u64 = if s.starts_with("0x") || s.starts_with("0X") { 2u64 } else { 0u64 }
+    let raw: [u8] = s
+    if start >= raw.len() {
+        fail YastrebError.parse("hexadecimal literal '$text' has no digits")
+    }
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    for i in start..raw.len() {
+        let c = raw[i]
+        if c == '_' { continue }
+        let nib = match std.enc.hex_nibble(c) {
+            .Some(n) => n.to_u64(),
+            .None => fail YastrebError.parse("invalid hex digit in '$text'"),
+        }
+        if acc > (std.u64.MAX >> 4u64) {
+            fail YastrebError.overflow("hexadecimal literal '$text' overflows u64")
+        }
+        acc = (acc << 4u64) | nib
+        digits += 1u64
+    }
+    if digits == 0u64 {
+        fail YastrebError.parse("hexadecimal literal '$text' has no digits")
+    }
+    acc
+}
+
+/// Parses an unsigned 64-bit integer from `0x...`/`0X...` hex or base-10 decimal.
+pub fn parse_u64_auto(text: str) -> u64 fails { YastrebError } {
+    let s = text.trim()
+    if s.is_empty() {
+        fail YastrebError.parse("empty integer literal")
+    }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        parse_hex_u64(s)?
+    } else {
+        let clean = std.bytes.Bytes.with_capacity(s.len())
+        let raw: [u8] = s
+        for i in 0u64..raw.len() {
+            if raw[i] != '_' { clean.push_byte(raw[i]) }
+        }
+        let cleaned = try { clean.to_str()? } catch { _ => fail YastrebError.parse("invalid UTF-8 in '$text'") }
+        try { std.num.parse_u64(cleaned)? } catch {
+            std.Malformed { .. } => fail YastrebError.parse("invalid unsigned integer '$text'"),
+            std.Overflow => fail YastrebError.overflow("unsigned integer '$text' overflows u64"),
+        }
+    }
+}
+
+/// Parses a signed 64-bit offset supporting optional `+`/`-` and `0x`/`0X` hex or decimal.
+pub fn parse_signed_offset(text: str) -> i64 fails { YastrebError } {
+    let s = text.trim()
+    if s.is_empty() {
+        fail YastrebError.parse("empty signed offset")
+    }
+    let neg = s.starts_with("-")
+    let body: view str = if neg || s.starts_with("+") { s[1u64..s.len()] } else { s[0u64..s.len()] }
+    let mag = parse_u64_auto(body.to_owned())?
+    if neg {
+        let min_mag: u64 = 9223372036854775808u64 // 2^63
+        if mag > min_mag {
+            fail YastrebError.overflow("signed offset '$text' underflows i64")
+        }
+        if mag == min_mag {
+            std.i64.MIN
+        } else {
+            0i64 - mag.to_i64()
+        }
+    } else {
+        let max_mag: u64 = 9223372036854775807u64 // 2^63 - 1
+        if mag > max_mag {
+            fail YastrebError.overflow("signed offset '$text' overflows i64")
+        }
+        mag.to_i64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Coordinate Spaces
+// ---------------------------------------------------------------------------
+
+/// All seven Yastreb address coordinate spaces.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AddressSpace {
+    File,
+    Rva,
+    StaticVa,
+    RuntimeVa,
+    Gva,
+    Gpa,
+    Hva,
+}
+
+pub fn AddressSpace.as_str(s: AddressSpace) -> str {
+    match s {
+        .File => "file",
+        .Rva => "rva",
+        .StaticVa => "static_va",
+        .RuntimeVa => "runtime_va",
+        .Gva => "gva",
+        .Gpa => "gpa",
+        .Hva => "hva",
+    }
+}
+
+pub fn AddressSpace.from_str(s: str) -> Option<AddressSpace> {
+    let t = s.trim()
+    if t == "file" { .Some(.File) }
+    else if t == "rva" { .Some(.Rva) }
+    else if t == "static_va" { .Some(.StaticVa) }
+    else if t == "runtime_va" { .Some(.RuntimeVa) }
+    else if t == "gva" { .Some(.Gva) }
+    else if t == "gpa" { .Some(.Gpa) }
+    else if t == "hva" { .Some(.Hva) }
+    else { .None }
+}
+
+pub fn AddressSpace.parse(s: str) -> AddressSpace fails { YastrebError } {
+    match AddressSpace.from_str(s) {
+        .Some(sp) => sp,
+        .None => fail YastrebError.parse("unknown address space '$s' (expected one of: file, rva, static_va, runtime_va, gva, gpa, hva)"),
+    }
+}
+
+pub fn AddressSpace.is_virtual(s: AddressSpace) -> bool {
+    match s {
+        .StaticVa | .RuntimeVa | .Gva | .Hva => true,
+        .File | .Rva | .Gpa => false,
+    }
+}
+
+pub fn AddressSpace.is_live(s: AddressSpace) -> bool {
+    match s {
+        .RuntimeVa | .Gva | .Gpa | .Hva => true,
+        .File | .Rva | .StaticVa => false,
+    }
+}
+
+pub fn AddressSpace.is_static(s: AddressSpace) -> bool {
+    match s {
+        .File | .Rva | .StaticVa => true,
+        .RuntimeVa | .Gva | .Gpa | .Hva => false,
+    }
+}
+
+pub fn AddressSpace.requires_epoch(s: AddressSpace) -> bool {
+    s.is_live()
+}
+
+// ---------------------------------------------------------------------------
+// Confidence Lattice
+// ---------------------------------------------------------------------------
+
+/// Grounding confidence ordered strictly ascending:
+/// `Hypothesis` (0, lowest) < `InferredBound` (1) < `ObservedRaw` (2) < `VerifiedStatic` (3) < `VerifiedLive` (4, highest).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Confidence {
+    Hypothesis,
+    InferredBound,
+    ObservedRaw,
+    VerifiedStatic,
+    VerifiedLive,
+}
+
+pub fn Confidence.rank(c: Confidence) -> u8 {
+    match c {
+        .Hypothesis => 0u8,
+        .InferredBound => 1u8,
+        .ObservedRaw => 2u8,
+        .VerifiedStatic => 3u8,
+        .VerifiedLive => 4u8,
+    }
+}
+
+/// Confidence inheritance law: arithmetic inherits the lowest confidence of its operands.
+pub fn Confidence.min(a: Confidence, b: Confidence) -> Confidence {
+    if a < b { a } else { b }
+}
+
+pub fn Confidence.max(a: Confidence, b: Confidence) -> Confidence {
+    if a > b { a } else { b }
+}
+
+pub fn Confidence.at_least(c: Confidence, floor: Confidence) -> bool {
+    c >= floor
+}
+
+pub fn Confidence.as_str(c: Confidence) -> str {
+    match c {
+        .VerifiedLive => "verified_live",
+        .VerifiedStatic => "verified_static",
+        .ObservedRaw => "observed_raw",
+        .InferredBound => "inferred_bound",
+        .Hypothesis => "hypothesis",
+    }
+}
+
+pub fn Confidence.from_str(s: str) -> Option<Confidence> {
+    let t = s.trim()
+    if t == "verified_live" { .Some(.VerifiedLive) }
+    else if t == "verified_static" { .Some(.VerifiedStatic) }
+    else if t == "observed_raw" { .Some(.ObservedRaw) }
+    else if t == "inferred_bound" { .Some(.InferredBound) }
+    else if t == "hypothesis" { .Some(.Hypothesis) }
+    else { .None }
+}
+
+pub fn Confidence.parse(s: str) -> Confidence fails { YastrebError } {
+    match Confidence.from_str(s) {
+        .Some(c) => c,
+        .None => fail YastrebError.parse("unknown confidence level '$s'"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pointer Normalization Flags
+// ---------------------------------------------------------------------------
+
+/// Individual pointer canonicalization transformations and anomalies recorded during normalization.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PointerFlag {
+    Arm64ePacStripped,
+    Aarch64TbiStripped,
+    KernelSignExtended,
+    ArmThumbBitCleared,
+    @std.Json(rename: "canonicalized_x86_64")
+    CanonicalizedX8664,
+    MteTagStripped,
+    UnalignedPointer,
+    NonCanonicalInput,
+}
+
+pub fn PointerFlag.bit(f: PointerFlag) -> u32 {
+    match f {
+        .Arm64ePacStripped => 1u32 << 0u32,
+        .Aarch64TbiStripped => 1u32 << 1u32,
+        .KernelSignExtended => 1u32 << 2u32,
+        .ArmThumbBitCleared => 1u32 << 3u32,
+        .CanonicalizedX8664 => 1u32 << 4u32,
+        .MteTagStripped => 1u32 << 5u32,
+        .UnalignedPointer => 1u32 << 6u32,
+        .NonCanonicalInput => 1u32 << 7u32,
+    }
+}
+
+pub fn PointerFlag.as_str(f: PointerFlag) -> str {
+    match f {
+        .Arm64ePacStripped => "arm64e_pac_stripped",
+        .Aarch64TbiStripped => "aarch64_tbi_stripped",
+        .KernelSignExtended => "kernel_sign_extended",
+        .ArmThumbBitCleared => "arm_thumb_bit_cleared",
+        .CanonicalizedX8664 => "canonicalized_x86_64",
+        .MteTagStripped => "mte_tag_stripped",
+        .UnalignedPointer => "unaligned_pointer",
+        .NonCanonicalInput => "non_canonical_input",
+    }
+}
+
+pub fn PointerFlag.from_str(s: str) -> Option<PointerFlag> {
+    if s == "arm64e_pac_stripped" { .Some(.Arm64ePacStripped) }
+    else if s == "aarch64_tbi_stripped" { .Some(.Aarch64TbiStripped) }
+    else if s == "kernel_sign_extended" { .Some(.KernelSignExtended) }
+    else if s == "arm_thumb_bit_cleared" { .Some(.ArmThumbBitCleared) }
+    else if s == "canonicalized_x86_64" || s == "canonicalized_x8664" { .Some(.CanonicalizedX8664) }
+    else if s == "mte_tag_stripped" { .Some(.MteTagStripped) }
+    else if s == "unaligned_pointer" { .Some(.UnalignedPointer) }
+    else if s == "non_canonical_input" { .Some(.NonCanonicalInput) }
+    else { .None }
+}
+
+/// Compact `Copy` bitset of [[PointerFlag]] values that serializes as a deterministic JSON array
+/// of snake_case flag strings (e.g. `["arm64e_pac_stripped","aarch64_tbi_stripped"]`).
+@derive(Copy, Eq, Hash, Show)
+pub struct PointerFlags {
+    pub bits: u32 = 0u32,
+}
+
+pub fn PointerFlags.none() -> PointerFlags {
+    PointerFlags { bits: 0u32 }
+}
+
+pub fn PointerFlags.single(flag: PointerFlag) -> PointerFlags {
+    PointerFlags { bits: flag.bit() }
+}
+
+pub fn PointerFlags.with(f: PointerFlags, flag: PointerFlag) -> PointerFlags {
+    PointerFlags { bits: f.bits | flag.bit() }
+}
+
+pub fn PointerFlags.without(f: PointerFlags, flag: PointerFlag) -> PointerFlags {
+    PointerFlags { bits: f.bits & ~flag.bit() }
+}
+
+pub fn PointerFlags.union(a: PointerFlags, b: PointerFlags) -> PointerFlags {
+    PointerFlags { bits: a.bits | b.bits }
+}
+
+pub fn PointerFlags.has(f: PointerFlags, flag: PointerFlag) -> bool {
+    (f.bits & flag.bit()) != 0u32
+}
+
+pub fn PointerFlags.is_empty(f: PointerFlags) -> bool {
+    f.bits == 0u32
+}
+
+pub fn PointerFlags.to_flags(f: PointerFlags) -> Vec<PointerFlag> {
+    let out: Vec<PointerFlag> = []
+    if f.has(.Arm64ePacStripped) { out.push(.Arm64ePacStripped) }
+    if f.has(.Aarch64TbiStripped) { out.push(.Aarch64TbiStripped) }
+    if f.has(.KernelSignExtended) { out.push(.KernelSignExtended) }
+    if f.has(.ArmThumbBitCleared) { out.push(.ArmThumbBitCleared) }
+    if f.has(.CanonicalizedX8664) { out.push(.CanonicalizedX8664) }
+    if f.has(.MteTagStripped) { out.push(.MteTagStripped) }
+    if f.has(.UnalignedPointer) { out.push(.UnalignedPointer) }
+    if f.has(.NonCanonicalInput) { out.push(.NonCanonicalInput) }
+    move out
+}
+
+pub fn PointerFlags.to_names(f: PointerFlags) -> Vec<str> {
+    let out: Vec<str> = []
+    for flag in f.to_flags() {
+        out.push(flag.as_str())
+    }
+    move out
+}
+
+pub fn PointerFlags.from_flags(flags: Vec<PointerFlag>) -> PointerFlags {
+    let bits: u32 = 0u32
+    for flag in flags {
+        bits = bits | flag.bit()
+    }
+    PointerFlags { bits }
+}
+
+pub fn PointerFlags.from_names(names: Vec<str>) -> PointerFlags fails { YastrebError } {
+    let bits: u32 = 0u32
+    for name in names {
+        match PointerFlag.from_str(name) {
+            .Some(flag) => { bits = bits | flag.bit() },
+            .None => fail YastrebError.parse("unknown pointer flag '$name'"),
+        }
+    }
+    PointerFlags { bits }
+}
+
+pub fn PointerFlags.count(f: PointerFlags) -> u64 {
+    f.to_flags().len()
+}
+
+impl std.Json for PointerFlags {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let names = x.to_names()
+        std.Json.to_json<Vec<str>>(names, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PointerFlags fails { std.json.Bad } {
+        let start = at
+        let names = std.Json.from_json<Vec<str>>(bytes, mut at)?
+        let bits: u32 = 0u32
+        for name in names {
+            match PointerFlag.from_str(name) {
+                .Some(flag) => { bits = bits | flag.bit() },
+                .None => fail std.json.Bad { at: start, field: .None, expected: "PointerFlag", found: .Str },
+            }
+        }
+        PointerFlags { bits }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PointerFlags fails { std.json.Bad } {
+        let start = at
+        let names = std.Json.from_json_at<Vec<str>>(bytes, mut at, depth)?
+        let bits: u32 = 0u32
+        for name in names {
+            match PointerFlag.from_str(name) {
+                .Some(flag) => { bits = bits | flag.bit() },
+                .None => fail std.json.Bad { at: start, field: .None, expected: "PointerFlag", found: .Str },
+            }
+        }
+        PointerFlags { bits }
+    }
+    fn absent() -> PointerFlags fails { std.json.Bad } {
+        PointerFlags.none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Architecture Metadata
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ArchKind {
+    Arm64,
+    Arm64e,
+    @std.Json(rename: "x86_64")
+    X8664,
+    X86,
+    Arm32,
+    Riscv64,
+    Unknown,
+}
+
+pub fn ArchKind.as_str(a: ArchKind) -> str {
+    match a {
+        .Arm64 => "arm64",
+        .Arm64e => "arm64e",
+        .X8664 => "x86_64",
+        .X86 => "x86",
+        .Arm32 => "arm32",
+        .Riscv64 => "riscv64",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn ArchKind.from_str(s: str) -> Option<ArchKind> {
+    let t = s.trim()
+    if t == "arm64" || t == "aarch64" { .Some(.Arm64) }
+    else if t == "arm64e" { .Some(.Arm64e) }
+    else if t == "x86_64" || t == "x8664" || t == "amd64" { .Some(.X8664) }
+    else if t == "x86" || t == "i386" || t == "i686" { .Some(.X86) }
+    else if t == "arm32" || t == "arm" || t == "armv7" { .Some(.Arm32) }
+    else if t == "riscv64" { .Some(.Riscv64) }
+    else if t == "unknown" { .Some(.Unknown) }
+    else { .None }
+}
+
+pub fn ArchKind.default_pointer_bits(a: ArchKind) -> u8 {
+    match a {
+        .X86 | .Arm32 => 32u8,
+        .Arm64 | .Arm64e | .X8664 | .Riscv64 | .Unknown => 64u8,
+    }
+}
+
+pub fn ArchKind.default_insn_align(a: ArchKind) -> u64 {
+    match a {
+        .Arm64 | .Arm64e => 4u64,
+        .Arm32 | .Riscv64 => 2u64,
+        .X8664 | .X86 | .Unknown => 1u64,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Endianness {
+    Little,
+    Big,
+}
+
+/// Target architecture capabilities controlling canonicalization, PAC/TBI stripping, and alignment.
+@derive(Eq, Show, std.Json)
+pub struct ArchMeta {
+    pub arch: ArchKind,
+    pub endian: Endianness = .Little,
+    pub pointer_bits: u8 = 64u8,
+    pub va_bits: u8 = 48u8,
+    pub page_size: u64 = 4096u64,
+    pub insn_align: u64 = 4u64,
+    pub has_pac: bool = false,
+    pub has_tbi: bool = false,
+    pub has_mte: bool = false,
+    pub kernel_va_base: u64 = 0xffff_8000_0000_0000u64,
+    pub os: str = "",
+    pub abi: str = "",
+}
+
+pub fn ArchMeta.arm64e_ios() -> ArchMeta {
+    ArchMeta {
+        arch: .Arm64e,
+        endian: .Little,
+        pointer_bits: 64u8,
+        va_bits: 48u8,
+        page_size: 16384u64,
+        insn_align: 4u64,
+        has_pac: true,
+        has_tbi: true,
+        has_mte: false,
+        kernel_va_base: 0xffff_fff0_0000_0000u64,
+        os: "ios",
+        abi: "darwin-arm64e",
+    }
+}
+
+pub fn ArchMeta.arm64_linux() -> ArchMeta {
+    ArchMeta {
+        arch: .Arm64,
+        endian: .Little,
+        pointer_bits: 64u8,
+        va_bits: 48u8,
+        page_size: 4096u64,
+        insn_align: 4u64,
+        has_pac: false,
+        has_tbi: true,
+        has_mte: false,
+        kernel_va_base: 0xffff_8000_0000_0000u64,
+        os: "linux",
+        abi: "sysv-aarch64",
+    }
+}
+
+pub fn ArchMeta.x86_64_linux() -> ArchMeta {
+    ArchMeta {
+        arch: .X8664,
+        endian: .Little,
+        pointer_bits: 64u8,
+        va_bits: 48u8,
+        page_size: 4096u64,
+        insn_align: 1u64,
+        has_pac: false,
+        has_tbi: false,
+        has_mte: false,
+        kernel_va_base: 0xffff_8000_0000_0000u64,
+        os: "linux",
+        abi: "sysv-x86_64",
+    }
+}
+
+pub fn ArchMeta.x86_64_windows() -> ArchMeta {
+    ArchMeta {
+        arch: .X8664,
+        endian: .Little,
+        pointer_bits: 64u8,
+        va_bits: 48u8,
+        page_size: 4096u64,
+        insn_align: 1u64,
+        has_pac: false,
+        has_tbi: false,
+        has_mte: false,
+        kernel_va_base: 0xffff_8000_0000_0000u64,
+        os: "windows",
+        abi: "win64",
+    }
+}
+
+pub fn ArchMeta.aarch64_qemu() -> ArchMeta {
+    ArchMeta {
+        arch: .Arm64,
+        endian: .Little,
+        pointer_bits: 64u8,
+        va_bits: 48u8,
+        page_size: 4096u64,
+        insn_align: 4u64,
+        has_pac: false,
+        has_tbi: true,
+        has_mte: false,
+        kernel_va_base: 0xffff_8000_0000_0000u64,
+        os: "qemu-guest",
+        abi: "aarch64",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Permissions & Memory Regions
+// ---------------------------------------------------------------------------
+
+/// Parsed POSIX/Mach memory protection flags helper (wire format remains canonical string `"r-x"`).
+@derive(Copy, Eq, Hash, Show)
+pub struct Perms {
+    pub read: bool = false,
+    pub write: bool = false,
+    pub exec: bool = false,
+    pub shared: bool = false,
+}
+
+pub fn Perms.parse(s: str) -> Perms {
+    let read = s.contains("r") || s.contains("R")
+    let write = s.contains("w") || s.contains("W")
+    let exec = s.contains("x") || s.contains("X")
+    let shared = s.contains("s") || s.contains("S")
+    Perms { read, write, exec, shared }
+}
+
+pub fn Perms.to_rwx_str(p: Perms) -> str {
+    let r = if p.read { "r" } else { "-" }
+    let w = if p.write { "w" } else { "-" }
+    let x = if p.exec { "x" } else { "-" }
+    "$r$w$x"
+}
+
+/// One contiguous mapped memory region in a target's address space.
+@derive(Eq, Show, std.Json)
+pub struct MemoryRegion {
+    pub start: u64,
+    pub end: u64,
+    pub space: AddressSpace = .RuntimeVa,
+    pub perms: str,
+    pub file_offset: u64 = 0u64,
+    @std.Json(omit_empty: true) pub module: Option<str> = .None,
+    @std.Json(omit_empty: true) pub segment: Option<str> = .None,
+    @std.Json(omit_empty: true) pub section: Option<str> = .None,
+    @std.Json(omit_empty: true) pub tag: Option<str> = .None,
+    pub confidence: Confidence = .VerifiedLive,
+}
+
+pub fn MemoryRegion.size(r: MemoryRegion) -> u64 {
+    if r.end > r.start { r.end - r.start } else { 0u64 }
+}
+
+pub fn MemoryRegion.contains(r: MemoryRegion, addr: u64) -> bool {
+    addr >= r.start && addr < r.end
+}
+
+pub fn MemoryRegion.contains_range(r: MemoryRegion, addr: u64, len: u64) -> bool {
+    if len == 0u64 { return r.contains(addr) }
+    if addr < r.start || addr >= r.end { return false }
+    let avail = r.end - addr
+    len <= avail
+}
+
+pub fn MemoryRegion.is_readable(r: MemoryRegion) -> bool {
+    Perms.parse(r.perms).read
+}
+
+pub fn MemoryRegion.is_writable(r: MemoryRegion) -> bool {
+    Perms.parse(r.perms).write
+}
+
+pub fn MemoryRegion.is_executable(r: MemoryRegion) -> bool {
+    Perms.parse(r.perms).exec
+}
+
+// ---------------------------------------------------------------------------
+// Binary Modules, Segments, Sections, Symbols
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct SegmentInfo {
+    pub name: str,
+    pub static_va: u64,
+    pub mem_size: u64,
+    pub file_offset: u64,
+    pub file_size: u64,
+    pub perms: str,
+}
+
+pub fn SegmentInfo.contains_static_va(seg: SegmentInfo, va: u64) -> bool {
+    va >= seg.static_va && (va - seg.static_va) < seg.mem_size
+}
+
+pub fn SegmentInfo.contains_file_offset(seg: SegmentInfo, off: u64) -> bool {
+    off >= seg.file_offset && (off - seg.file_offset) < seg.file_size
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SectionInfo {
+    pub name: str,
+    pub segment: str,
+    pub static_va: u64,
+    pub size: u64,
+    pub file_offset: u64,
+    pub perms: str,
+}
+
+pub fn SectionInfo.contains_static_va(sec: SectionInfo, va: u64) -> bool {
+    va >= sec.static_va && (va - sec.static_va) < sec.size
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SymbolInfo {
+    pub name: str,
+    pub static_va: u64,
+    pub size: u64 = 0u64,
+    pub is_function: bool = true,
+    @std.Json(omit_empty: true) pub section: Option<str> = .None,
+}
+
+/// Metadata for a loaded binary image (ELF, Mach-O, PE, or live mapped module).
+@derive(Eq, Show, std.Json)
+pub struct ModuleInfo {
+    pub name: str,
+    pub path: str,
+    pub build_uuid: str,
+    pub format: str = "",
+    pub arch: ArchKind = .Unknown,
+    pub static_base: u64 = 0u64,
+    @std.Json(omit_empty: true) pub runtime_base: Option<u64> = .None,
+    pub size: u64 = 0u64,
+    @std.Json(omit_empty: true) pub slide: Option<i64> = .None,
+    pub segments: Vec<SegmentInfo> = [],
+    pub sections: Vec<SectionInfo> = [],
+    pub symbols: Vec<SymbolInfo> = [],
+    pub confidence: Confidence = .VerifiedStatic,
+}
+
+/// Computes the signed ASLR slide (`runtime_base - static_base`) if known.
+pub fn ModuleInfo.effective_slide(m: ModuleInfo) -> Option<i64> {
+    if m.slide is .Some(sl) { return .Some(sl) }
+    match m.runtime_base {
+        .Some(rb) => {
+            if rb >= m.static_base {
+                let d = rb - m.static_base
+                if d <= 9223372036854775807u64 { .Some(d.to_i64()) } else { .None }
+            } else {
+                let d = m.static_base - rb
+                if d <= 9223372036854775807u64 { .Some(0i64 - d.to_i64()) } else { .None }
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn ModuleInfo.contains_runtime_va(m: ModuleInfo, addr: u64) -> bool {
+    match m.runtime_base {
+        .Some(rb) => addr >= rb && (addr - rb) < m.size,
+        .None => false,
+    }
+}
+
+pub fn ModuleInfo.contains_static_va(m: ModuleInfo, addr: u64) -> bool {
+    if m.size > 0u64 && addr >= m.static_base && (addr - m.static_base) < m.size {
+        return true
+    }
+    for seg in m.segments {
+        if seg.contains_static_va(addr) { return true }
+    }
+    false
+}
+
+pub fn ModuleInfo.find_segment_for_static_va(m: ModuleInfo, va: u64) -> Option<SegmentInfo> {
+    for seg in m.segments {
+        if seg.contains_static_va(va) { return .Some(seg.clone()) }
+    }
+    .None
+}
+
+pub fn ModuleInfo.find_section_for_static_va(m: ModuleInfo, va: u64) -> Option<SectionInfo> {
+    for sec in m.sections {
+        if sec.contains_static_va(va) { return .Some(sec.clone()) }
+    }
+    .None
+}
+
+/// Finds the best-matching symbol containing or immediately preceding `va`, returning `(symbol, offset)`.
+pub fn ModuleInfo.find_symbol_at_static_va(m: ModuleInfo, va: u64) -> Option<(SymbolInfo, u64)> {
+    let best: Option<(SymbolInfo, u64)> = .None
+    for sym in m.symbols {
+        if va < sym.static_va { continue }
+        let off = va - sym.static_va
+        if sym.size > 0u64 && off >= sym.size { continue }
+        match best {
+            .None => { best = .Some((sym.clone(), off)) },
+            .Some((_, cur_off)) => {
+                if off < cur_off {
+                    best = .Some((sym.clone(), off))
+                }
+            },
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Core Anchor Schema
+// ---------------------------------------------------------------------------
+
+/// Coordinate-grounded address anchor stored in the Yastreb ledger.
+@derive(Eq, Show, std.Json)
+pub struct Anchor {
+    pub handle: str,
+    pub target: str,
+    pub epoch: u64,
+    pub space: AddressSpace,
+    pub raw_value: u64,
+    pub canonical_value: u64,
+    pub pointer_flags: PointerFlags = PointerFlags.none(),
+    pub confidence: Confidence,
+    pub provenance: str,
+    pub module: str,
+    pub build_uuid: str,
+    pub perms: str,
+    @std.Json(omit_empty: true) pub slide: Option<i64> = .None,
+    @std.Json(omit_empty: true) pub run: Option<str> = .None,
+    @std.Json(omit_empty: true) pub tag: Option<str> = .None,
+    @std.Json(omit_empty: true) pub symbol: Option<str> = .None,
+}
+
+/// Validates canonical anchor handle syntax (`@<non-empty-ident>`).
+pub fn Anchor.is_valid_handle(handle: str) -> bool {
+    if !handle.starts_with("@") || handle.len() < 2u64 { return false }
+    let bytes: [u8] = handle
+    for i in 1u64..bytes.len() {
+        let c = bytes[i]
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '.' || c == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn Anchor.canonical_hex(a: Anchor) -> str {
+    format_hex_u64(a.canonical_value)
+}
+
+pub fn Anchor.raw_hex(a: Anchor) -> str {
+    format_hex_u64(a.raw_value)
+}
+
+/// True when `a` lives in a dynamic runtime space and its epoch lags behind `current_epoch`.
+pub fn Anchor.is_stale(a: Anchor, current_epoch: u64) -> bool {
+    a.space.requires_epoch() && a.epoch != current_epoch
+}
+
+// ---------------------------------------------------------------------------
+// Registers
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct RegisterEntry {
+    pub name: str,
+    pub value: u64,
+    pub bits: u8 = 64u8,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RegisterSet {
+    pub arch: ArchKind,
+    @std.Json(omit_empty: true) pub thread_id: Option<u64> = .None,
+    pub regs: Vec<RegisterEntry> = [],
+}
+
+pub fn RegisterSet.new(arch: ArchKind) -> RegisterSet {
+    RegisterSet { arch }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    for i in 0u64..ab.len() {
+        let ca = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+pub fn RegisterSet.set(mut r: RegisterSet, name: str, value: u64) {
+    for entry in mut r.regs {
+        if ascii_eq_ignore_case(entry.name, name) {
+            entry.value = value
+            return
+        }
+    }
+    r.regs.push(RegisterEntry { name: name.clone(), value, bits: r.arch.default_pointer_bits() })
+}
+
+pub fn RegisterSet.get(r: RegisterSet, name: str) -> Option<u64> {
+    for entry in r.regs {
+        if ascii_eq_ignore_case(entry.name, name) {
+            return .Some(entry.value)
+        }
+    }
+    .None
+}
+
+pub fn RegisterSet.pc(r: RegisterSet) -> Option<u64> {
+    if r.get("pc") is .Some(v) { return .Some(v) }
+    if r.get("rip") is .Some(v) { return .Some(v) }
+    r.get("eip")
+}
+
+pub fn RegisterSet.sp(r: RegisterSet) -> Option<u64> {
+    if r.get("sp") is .Some(v) { return .Some(v) }
+    if r.get("rsp") is .Some(v) { return .Some(v) }
+    r.get("esp")
+}
+
+pub fn RegisterSet.fp(r: RegisterSet) -> Option<u64> {
+    if r.get("fp") is .Some(v) { return .Some(v) }
+    if r.get("x29") is .Some(v) { return .Some(v) }
+    if r.get("rbp") is .Some(v) { return .Some(v) }
+    r.get("ebp")
+}
+
+pub fn RegisterSet.lr(r: RegisterSet) -> Option<u64> {
+    if r.get("lr") is .Some(v) { return .Some(v) }
+    r.get("x30")
+}
+
+// ---------------------------------------------------------------------------
+// Translation, Identity, Classification
+// ---------------------------------------------------------------------------
+
+/// Result of translating an address between coordinate spaces (e.g. `static_va -> runtime_va`, `gva -> gpa`).
+@derive(Eq, Show, std.Json)
+pub struct TranslationResult {
+    pub input_value: u64,
+    pub from_space: AddressSpace,
+    pub output_value: u64,
+    pub to_space: AddressSpace,
+    pub mapped: bool,
+    pub perms: str = "",
+    pub page_size: u64 = 4096u64,
+    pub confidence: Confidence,
+    @std.Json(omit_empty: true) pub module: Option<str> = .None,
+    @std.Json(omit_empty: true) pub segment: Option<str> = .None,
+    @std.Json(omit_empty: true) pub slide: Option<i64> = .None,
+    @std.Json(omit_empty: true) pub provenance: Option<str> = .None,
+    pub pointer_flags: PointerFlags = PointerFlags.none(),
+}
+
+/// Identifies the attached runtime or blackbox target.
+@derive(Eq, Show, std.Json)
+pub struct TargetIdentity {
+    pub target: str,
+    pub provider_kind: str,
+    pub os: str,
+    pub arch: ArchKind,
+    @std.Json(omit_empty: true) pub pid: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub process_name: Option<str> = .None,
+    @std.Json(omit_empty: true) pub udid: Option<str> = .None,
+    @std.Json(omit_empty: true) pub machine: Option<str> = .None,
+    @std.Json(omit_empty: true) pub boot_uuid: Option<str> = .None,
+    @std.Json(omit_empty: true) pub main_build_uuid: Option<str> = .None,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AddressClass {
+    Code,
+    Rodata,
+    Data,
+    Heap,
+    Stack,
+    DyldSharedCache,
+    Kernel,
+    Mmio,
+    Mapped,
+    Unmapped,
+    Unknown,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AddressClassification {
+    pub address: u64,
+    pub space: AddressSpace,
+    pub class: AddressClass,
+    pub mapped: bool,
+    pub perms: str = "",
+    @std.Json(omit_empty: true) pub module: Option<str> = .None,
+    @std.Json(omit_empty: true) pub segment: Option<str> = .None,
+    @std.Json(omit_empty: true) pub section: Option<str> = .None,
+    @std.Json(omit_empty: true) pub symbol: Option<str> = .None,
+    pub confidence: Confidence = .ObservedRaw,
+}
+
+// ---------------------------------------------------------------------------
+// Verification & Conversion JSON Response Schema
+// ---------------------------------------------------------------------------
+
+/// Live/static context block embedded in [[VerifyReport]].
+@derive(Eq, Show, std.Json)
+pub struct VerifyContext {
+    @std.Json(omit_empty: true) pub segment: Option<str> = .None,
+    pub perms: str = "",
+    @std.Json(omit_empty: true) pub symbol: Option<str> = .None,
+    @std.Json(omit_empty: true) pub live_bytes: Option<str> = .None,
+    @std.Json(omit_empty: true) pub insn: Option<str> = .None,
+}
+
+/// Individual check outcome recorded in [[VerifyReport.checks]].
+@derive(Eq, Show, std.Json)
+pub struct VerifyCheck {
+    pub name: str,
+    pub passed: bool,
+    pub detail: str = "",
+}
+
+/// Canonical Yastreb verification and conversion response schema:
+/// `ok`, `epoch`, `handle`, `raw_input`, `canonical_value`, `space`, `confidence`,
+/// `module`, `build_uuid`, `slide`, `context` (`segment`, `perms`, `symbol`, `live_bytes`, `insn`),
+/// `checks`, `nudges` (plus optional `pointer_flags` when normalization modified the pointer).
+@derive(Eq, Show, std.Json)
+pub struct VerifyReport {
+    pub ok: bool,
+    pub epoch: u64,
+    @std.Json(omit_empty: true) pub handle: Option<str> = .None,
+    pub raw_input: str,
+    pub canonical_value: str,
+    pub space: AddressSpace,
+    pub confidence: Confidence,
+    pub module: str,
+    pub build_uuid: str,
+    @std.Json(omit_empty: true) pub slide: Option<i64> = .None,
+    pub context: VerifyContext,
+    pub checks: Vec<VerifyCheck> = [],
+    pub nudges: Vec<str> = [],
+    @std.Json(omit_empty: true) pub pointer_flags: Vec<PointerFlag> = [],
+}
+
+pub fn VerifyReport.canonical_u64(r: VerifyReport) -> u64 fails { YastrebError } {
+    parse_hex_u64(r.canonical_value)?
+}
+
+pub fn VerifyReport.all_checks_passed(r: VerifyReport) -> bool {
+    for chk in r.checks {
+        if !chk.passed { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Session Snapshot Record
+// ---------------------------------------------------------------------------
+
+/// Point-in-time captured state for one monotonic session epoch.
+@derive(Eq, Show, std.Json)
+pub struct SnapshotRecord {
+    pub epoch: u64,
+    pub target: str,
+    pub provider_kind: str,
+    pub timestamp_unix: u64 = 0u64,
+    pub arch: ArchMeta,
+    pub identity: TargetIdentity,
+    pub regions: Vec<MemoryRegion> = [],
+    pub modules: Vec<ModuleInfo> = [],
+    @std.Json(omit_empty: true) pub registers: Option<RegisterSet> = .None,
+    @std.Json(omit_empty: true) pub note: Option<str> = .None,
+}
+
+pub fn SnapshotRecord.find_region(snap: SnapshotRecord, space: AddressSpace, addr: u64) -> Option<MemoryRegion> {
+    for reg in snap.regions {
+        if reg.space == space && reg.contains(addr) {
+            return .Some(reg.clone())
+        }
+    }
+    .None
+}
+
+pub fn SnapshotRecord.find_module_by_name(snap: SnapshotRecord, name: str) -> Option<ModuleInfo> {
+    for m in snap.modules {
+        if m.name == name || m.path == name {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+pub fn SnapshotRecord.find_module_containing_runtime_va(snap: SnapshotRecord, addr: u64) -> Option<ModuleInfo> {
+    for m in snap.modules {
+        if m.contains_runtime_va(addr) {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}

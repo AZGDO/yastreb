@@ -1,0 +1,108 @@
+/// Blackbox evidence engine provider (grounded offline dumps, crashlogs, vmmap, /proc maps, binaries).
+/// Enforces `UNGROUNDED_BLACKBOX_LITERAL` when ungrounded numeric literals are supplied without evidence.
+namespace yastreb.providers.blackbox
+
+pub struct BlackboxProvider {
+    pub config: yastreb.ProviderConfig,
+    pub arch: yastreb.ArchMeta,
+    pub regions: Vec<yastreb.MemoryRegion> = [],
+    pub modules: Vec<yastreb.ModuleInfo> = [],
+}
+
+pub fn BlackboxProvider.from_config(config: yastreb.ProviderConfig) -> BlackboxProvider
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    let arch = match config.arch_override {
+        .Some(.Arm64e) => yastreb.ArchMeta.arm64e_ios(),
+        .Some(.Arm64) => yastreb.ArchMeta.arm64_linux(),
+        _ => yastreb.ArchMeta.x86_64_linux(),
+    }
+    BlackboxProvider { config: config.clone(), arch }
+}
+
+pub fn BlackboxProvider.get_memory_map(mut p: BlackboxProvider) -> Vec<yastreb.MemoryRegion>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    p.regions.clone()
+}
+
+pub fn BlackboxProvider.get_modules(mut p: BlackboxProvider) -> Vec<yastreb.ModuleInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    p.modules.clone()
+}
+
+pub fn BlackboxProvider.read_bytes(mut p: BlackboxProvider, space: yastreb.AddressSpace, addr: u64, _len: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    fail yastreb.YastrebError.unmapped_address(
+        yastreb.format_hex_u64(addr),
+        space.as_str(),
+        "blackbox provider has no backing dump bytes loaded for ${p.config.target}",
+    )
+}
+
+pub fn BlackboxProvider.translate(
+    mut p: BlackboxProvider,
+    from_space: yastreb.AddressSpace,
+    to_space: yastreb.AddressSpace,
+    addr: u64,
+) -> yastreb.TranslationResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    yastreb.translate_address_from_data(from_space, to_space, addr, p.modules, p.regions)?
+}
+
+pub fn BlackboxProvider.get_arch_meta(mut p: BlackboxProvider) -> yastreb.ArchMeta
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    p.arch.clone()
+}
+
+pub fn BlackboxProvider.get_registers(mut p: BlackboxProvider) -> yastreb.RegisterSet
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    yastreb.RegisterSet.new(p.arch.arch)
+}
+
+pub fn BlackboxProvider.get_target_identity(mut p: BlackboxProvider) -> yastreb.TargetIdentity
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    yastreb.TargetIdentity {
+        target: p.config.target.clone(),
+        provider_kind: "blackbox",
+        os: p.arch.os.clone(),
+        arch: p.arch.arch,
+    }
+}
+
+pub fn BlackboxProvider.classify_address(mut p: BlackboxProvider, space: yastreb.AddressSpace, addr: u64) -> yastreb.AddressClassification
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    yastreb.classify_address_from_data(space, addr, p.regions, p.modules)
+}
+
+pub fn BlackboxProvider.capture_snapshot(mut p: BlackboxProvider, epoch: u64) -> yastreb.SnapshotRecord
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    let identity = p.get_target_identity()?
+    yastreb.SnapshotRecord {
+        epoch,
+        target: identity.target.clone(),
+        provider_kind: "blackbox",
+        arch: p.arch.clone(),
+        identity,
+        regions: p.regions.clone(),
+        modules: p.modules.clone(),
+    }
+}

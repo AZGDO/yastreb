@@ -1,0 +1,19 @@
+/// Yastreb session ledger: monotonic epoch tracking, anchor registry, snapshot history,
+/// binary build-UUID verification, and deterministic JSON disk persistence.
+/// Wave 2 owner implements full ledger operations and rebase workflows.
+namespace yastreb.ledger
+
+@derive(Eq, Show, std.Json)
+pub struct Ledger {
+    pub schema_version: u64 = yastreb.YASTREB_SCHEMA_VERSION,
+    pub target: str = "",
+    pub epoch: u64 = 0u64,
+    @std.Json(omit_empty: true) pub provider: Option<yastreb.ProviderConfig> = .None,
+    pub anchors: Vec<yastreb.Anchor> = [],
+    pub modules: Vec<yastreb.ModuleInfo> = [],
+    pub snapshots: Vec<yastreb.SnapshotRecord> = [],
+}
+
+pub fn Ledger.new(target: str) -> Ledger {
+    Ledger { target: target.clone() }
+}

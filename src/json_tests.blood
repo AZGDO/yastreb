@@ -1,0 +1,66 @@
+/// Unit tests for Yastreb JSON helpers: parsing, error adaptation, deterministic canonical
+/// key-sorting, pretty printing, dynamic builders, and typed accessors.
+namespace yastreb.json_tests
+
+test "parse_json and decode_json adapt malformed input into YastrebError.ParseError" {
+    let ok_val = yastreb.parse_json(r#"{"epoch":4,"ok":true,"name":"yastreb"}"#)?
+    assert yastreb.json_req_u64(ok_val, "epoch")? == 4u64
+    assert yastreb.json_req_bool(ok_val, "ok")? == true
+    assert yastreb.json_req_str(ok_val, "name")? == "yastreb"
+    assert yastreb.json_opt_str(ok_val, "missing") is .None
+
+    let bad = try {
+        let _ = yastreb.parse_json(r#"{"unclosed": [1, 2}"#)?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .ParseError,
+    }
+    assert bad
+}
+
+test "canonicalize_value sorts nested object keys deterministically with last-key-wins" {
+    let raw = r#"{"z":1,"a":{"d":true,"b":[3,2],"c":"hi"},"m":null,"z":2}"#
+    let dom = yastreb.parse_json(raw)?
+    let canonical = yastreb.encode_canonical_value(dom)
+    assert canonical == r#"{"a":{"b":[3,2],"c":"hi","d":true},"m":null,"z":2}"#
+
+    let pretty = yastreb.encode_canonical_pretty_value(dom)
+    assert pretty.contains("\n  \"a\": {\n")
+    assert pretty.contains("\"z\": 2")
+}
+
+test "JsonObj and JsonArr builders construct clean objects and hex addresses" {
+    let arr = yastreb.JsonArr.new()
+    arr.push_str("mapped")
+    arr.push_u64(4096u64)
+    arr.push_bool(true)
+    arr.push_null()
+
+    let obj = yastreb.JsonObj.new()
+    obj.field_bool("ok", true)
+    obj.field_hex_u64("addr", 0x104204000u64)
+    obj.field_i64("slide", -0x1000i64)
+    obj.field_opt_str("present", .Some("yes"))
+    obj.field_opt_str("absent", .None)
+    obj.field_value("checks", arr.finish())
+
+    let built = obj.finish()
+    assert yastreb.json_req_bool(built, "ok")? == true
+    assert yastreb.json_req_addr_u64(built, "addr")? == 0x104204000u64
+    assert yastreb.json_req_i64(built, "slide")? == -4096i64
+    assert yastreb.json_req_str(built, "present")? == "yes"
+    assert yastreb.json_opt_str(built, "absent") is .None
+
+    // json_req_addr_u64 accepts both JSON integers and 0x hex strings.
+    let num_obj = yastreb.parse_json(r#"{"a":4096,"b":"0x1000"}"#)?
+    assert yastreb.json_req_addr_u64(num_obj, "a")? == 4096u64
+    assert yastreb.json_req_addr_u64(num_obj, "b")? == 4096u64
+}
+
+test "encode_canonical produces deterministic JSON for typed structs" {
+    let chk = yastreb.VerifyCheck { name: "mapped", passed: true, detail: "r-x" }
+    let canon = yastreb.encode_canonical(chk)?
+    assert canon == r#"{"detail":"r-x","name":"mapped","passed":true}"#
+    let formatted = yastreb.format_pretty_json(canon)?
+    assert formatted.contains("\"detail\": \"r-x\"")
+}

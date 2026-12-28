@@ -1,0 +1,89 @@
+/// Unit tests for Yastreb structured error codes, constructors, JSON encoding, and response envelopes.
+namespace yastreb.error_tests
+
+test "all ErrorCode variants round-trip through as_str, from_str, and SCREAMING_SNAKE_CASE JSON" {
+    let cases: Vec<(yastreb.ErrorCode, str)> = [
+        (.StaleEpochError, "STALE_EPOCH_ERROR"),
+        (.EpochMismatchError, "EPOCH_MISMATCH_ERROR"),
+        (.BinaryMismatchError, "BINARY_MISMATCH_ERROR"),
+        (.UngroundedBlackboxLiteral, "UNGROUNDED_BLACKBOX_LITERAL"),
+        (.AlignmentError, "ALIGNMENT_ERROR"),
+        (.SpaceMismatchError, "SPACE_MISMATCH_ERROR"),
+        (.UnmappedAddressError, "UNMAPPED_ADDRESS_ERROR"),
+        (.ProviderError, "PROVIDER_ERROR"),
+        (.TransportError, "TRANSPORT_ERROR"),
+        (.ParseError, "PARSE_ERROR"),
+        (.IoError, "IO_ERROR"),
+        (.NotFoundError, "NOT_FOUND_ERROR"),
+        (.InvalidArgumentError, "INVALID_ARGUMENT_ERROR"),
+        (.UnsupportedOperationError, "UNSUPPORTED_OPERATION_ERROR"),
+        (.OverflowError, "OVERFLOW_ERROR"),
+        (.VerificationFailedError, "VERIFICATION_FAILED_ERROR"),
+    ]
+    for (code, wire) in cases {
+        assert code.as_str() == wire
+        assert yastreb.ErrorCode.from_str(wire) == .Some(code)
+        let encoded = yastreb.encode_compact(code)
+        assert encoded == "\"$wire\""
+        let decoded: yastreb.ErrorCode = yastreb.decode_json(encoded)?
+        assert decoded == code
+        assert code.exit_code() != 0u8
+    }
+    assert yastreb.ErrorCode.from_str("NO_SUCH_ERROR") is .None
+}
+
+test "structured YastrebError constructors populate metadata and ErrorResponse nudges" {
+    let stale = yastreb.YastrebError.stale_epoch("@dyld_target_fn", 2u64, 5u64)
+    assert stale.code == .StaleEpochError
+    assert stale.handle == .Some("@dyld_target_fn")
+    assert stale.expected == .Some("5")
+    assert stale.actual == .Some("2")
+    assert stale.epoch == .Some(5u64)
+    assert stale.hint is .Some(_)
+
+    let resp = stale.to_response()
+    assert !resp.ok
+    assert resp.error.code == .StaleEpochError
+    assert resp.nudges.len() == 1u64
+
+    let json_text = yastreb.encode_compact(resp)
+    let dom = yastreb.parse_json(json_text)?
+    assert yastreb.json_req_bool(dom, "ok")? == false
+    let decoded: yastreb.ErrorResponse = yastreb.decode_json(json_text)?
+    assert decoded == resp
+}
+
+test "domain error constructors set exact codes and builder modifiers chain cleanly" {
+    let e1 = yastreb.YastrebError.epoch_mismatch("@a", 1u64, "@b", 2u64)
+    assert e1.code == .EpochMismatchError
+
+    let e2 = yastreb.YastrebError.binary_mismatch("SpringBoard", "uuid-a", "uuid-b")
+    assert e2.code == .BinaryMismatchError
+    assert e2.expected == .Some("uuid-a") && e2.actual == .Some("uuid-b")
+
+    let e3 = yastreb.YastrebError.ungrounded_blackbox_literal("0x100004000")
+    assert e3.code == .UngroundedBlackboxLiteral
+
+    let e4 = yastreb.YastrebError.alignment("0x100004002", 4u64, "arm64 insn")
+    assert e4.code == .AlignmentError
+
+    let e5 = yastreb.YastrebError.space_mismatch("runtime_va", "static_va", "verify")
+    assert e5.code == .SpaceMismatchError
+
+    let e6 = yastreb.YastrebError.unmapped_address("0xdeadbeef", "runtime_va", "no segment")
+    assert e6.code == .UnmappedAddressError
+
+    let e7 = yastreb.YastrebError.provider("disconnected")
+        .with_handle("@pc")
+        .with_epoch(9u64)
+        .with_hint("reconnect")
+        .with_mismatch("alive", "eof")
+        .with_details("socket closed")
+    assert e7.code == .ProviderError
+    assert e7.handle == .Some("@pc")
+    assert e7.epoch == .Some(9u64)
+    assert e7.hint == .Some("reconnect")
+    assert e7.expected == .Some("alive")
+    assert e7.actual == .Some("eof")
+    assert e7.details == .Some("socket closed")
+}

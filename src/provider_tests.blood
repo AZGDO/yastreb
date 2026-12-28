@@ -1,0 +1,123 @@
+/// Unit tests for PureRuntimeProvider trait, MockProvider, RuntimeProvider enum dispatch,
+/// ProviderRegistry URI parsing, address classification, and coordinate translation.
+namespace yastreb.provider_tests
+
+priv fn read_first_u32<P: yastreb.PureRuntimeProvider>(p: P, space: yastreb.AddressSpace, addr: u64) -> u32 fails { yastreb.YastrebError } {
+    let bs = p.read_bytes(space, addr, 4u64)?
+    std.bytes.load_u32_le(bs, 0u64)
+}
+
+test "MockProvider implements PureRuntimeProvider trait and resolves ARM64e iOS symbols and bytes" {
+    let mock = yastreb.MockProvider.default_arm64e_ios()
+    assert mock.provider_kind() == .Mock
+
+    // Generic pure trait dispatch works cleanly without Host services.
+    let insn_word = read_first_u32(mock, .RuntimeVa, 0x0000_0001_0420_4000u64)?
+    assert insn_word == 0xa9bf7bfdu32
+
+    // Classification enriches module, segment, section, perms, and symbol+offset.
+    let cls = mock.classify_address(.RuntimeVa, 0x0000_0001_0420_4004u64)?
+    assert cls.mapped
+    assert cls.class == .Code
+    assert cls.perms == "r-x"
+    assert cls.module == .Some("SpringBoard")
+    assert cls.segment == .Some("__TEXT")
+    assert cls.section == .Some("__text")
+    assert cls.symbol == .Some("_dyld_target_fn+0x4")
+
+    // Coordinate translations: runtime_va <-> static_va <-> rva <-> file
+    let to_static = mock.translate(.RuntimeVa, .StaticVa, 0x0000_0001_0420_4000u64)?
+    assert to_static.mapped && to_static.output_value == 0x0000_0001_0000_4000u64
+    assert to_static.slide == .Some(0x0420_0000i64)
+
+    let to_rva = mock.translate(.RuntimeVa, .Rva, 0x0000_0001_0420_4000u64)?
+    assert to_rva.output_value == 0x4000u64
+
+    let to_file = mock.translate(.StaticVa, .File, 0x0000_0001_0000_4000u64)?
+    assert to_file.output_value == 0x4000u64
+
+    let back_runtime = mock.translate(.File, .RuntimeVa, 0x4000u64)?
+    assert back_runtime.output_value == 0x0000_0001_0420_4000u64
+
+    // Unmapped memory read fails with UNMAPPED_ADDRESS_ERROR.
+    let unmapped = try {
+        let _ = mock.read_bytes(.RuntimeVa, 0xdead_beefu64, 4u64)?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .UnmappedAddressError,
+    }
+    assert unmapped
+}
+
+test "RuntimeProvider enum dispatch preserves state across errors and captures snapshots" {
+    provide { std.sys.Host } {
+        let cfg = yastreb.parse_target_uri("mock:linux")?
+        let prov = yastreb.open_provider(cfg)?
+        assert prov.kind() == .Mock
+
+        let id = prov.get_target_identity()?
+        assert id.arch == .X8664 && id.pid == .Some(1337u64)
+
+        let arch = prov.get_arch_meta()?
+        assert arch.arch == .X8664 && arch.insn_align == 1u64
+
+        let regs = prov.get_registers()?
+        assert regs.pc() == .Some(0x0000_5555_5555_5000u64)
+
+        // Trigger a failing call, then confirm `prov` remains intact afterwards.
+        let failed = try {
+            let _ = prov.read_bytes(.RuntimeVa, 0x1234u64, 8u64)?
+            false
+        } catch {
+            yastreb.YastrebError { code, .. } => code == .UnmappedAddressError,
+        }
+        assert failed
+
+        let bytes = prov.read_bytes(.RuntimeVa, 0x0000_5555_5555_5000u64, 4u64)?
+        assert bytes == [0xf3u8, 0x0fu8, 0x1eu8, 0xfau8]
+
+        let snap = prov.capture_snapshot(7u64)?
+        assert snap.epoch == 7u64
+        assert snap.regions.len() == 1u64
+        assert snap.modules.len() == 1u64
+        assert snap.find_module_by_name("target_bin") is .Some(_)
+
+        // SnapshotRecord round-trips cleanly through JSON.
+        let snap_json = yastreb.encode_compact(snap)
+        let decoded: yastreb.SnapshotRecord = yastreb.decode_json(snap_json)?
+        assert decoded == snap
+    }
+}
+
+test "parse_target_uri handles all 5 provider kinds cleanly" {
+    let linux_pid = yastreb.parse_target_uri("linux:pid=4812")?
+    assert linux_pid.kind == .Linux && linux_pid.pid == .Some(4812u64)
+
+    let linux_gdb = yastreb.parse_target_uri("linux:gdb://127.0.0.1:2345")?
+    assert linux_gdb.kind == .Linux && linux_gdb.host == .Some("127.0.0.1") && linux_gdb.port == .Some(2345u16)
+
+    let qemu_uri = yastreb.parse_target_uri("qemu:gdb://127.0.0.1:1234,qmp=unix:///tmp/qmp.sock")?
+    assert qemu_uri.kind == .Qemu
+        && qemu_uri.host == .Some("127.0.0.1")
+        && qemu_uri.port == .Some(1234u16)
+        && qemu_uri.qmp_socket == .Some("/tmp/qmp.sock")
+
+    let ios_uri = yastreb.parse_target_uri("ios:usb://00008130-ABCD,pid=4812,bundle=com.apple.springboard")?
+    assert ios_uri.kind == .Ios
+        && ios_uri.udid == .Some("00008130-ABCD")
+        && ios_uri.pid == .Some(4812u64)
+        && ios_uri.bundle_id == .Some("com.apple.springboard")
+
+    let bb_uri = yastreb.parse_target_uri("blackbox:/tmp/case01")?
+    assert bb_uri.kind == .Blackbox && bb_uri.evidence_dir == .Some("/tmp/case01")
+
+    assert yastreb.supported_provider_kinds().len() == 5u64
+
+    let bad = try {
+        let _ = yastreb.parse_target_uri("unknown:foo")?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .ParseError,
+    }
+    assert bad
+}

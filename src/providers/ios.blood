@@ -1,0 +1,104 @@
+/// iOS runtime provider (usbmuxd Unix socket + lockdownd + debugserver GDB RSP over ARM64e).
+/// Wave 2 owner implements device discovery, debugserver attachment, dyld image enumeration, and PAC metadata.
+namespace yastreb.providers.ios
+
+pub struct IosProvider {
+    pub config: yastreb.ProviderConfig,
+    pub arch: yastreb.ArchMeta,
+}
+
+pub fn IosProvider.from_config(config: yastreb.ProviderConfig) -> IosProvider
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    IosProvider { config: config.clone(), arch: yastreb.ArchMeta.arm64e_ios() }
+}
+
+pub fn IosProvider.get_memory_map(mut p: IosProvider) -> Vec<yastreb.MemoryRegion>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    fail yastreb.YastrebError.unsupported("IosProvider.get_memory_map not yet implemented for ${p.config.target}")
+}
+
+pub fn IosProvider.get_modules(mut p: IosProvider) -> Vec<yastreb.ModuleInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    fail yastreb.YastrebError.unsupported("IosProvider.get_modules not yet implemented for ${p.config.target}")
+}
+
+pub fn IosProvider.read_bytes(mut p: IosProvider, _space: yastreb.AddressSpace, _addr: u64, _len: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    fail yastreb.YastrebError.unsupported("IosProvider.read_bytes not yet implemented for ${p.config.target}")
+}
+
+pub fn IosProvider.translate(
+    mut p: IosProvider,
+    _from_space: yastreb.AddressSpace,
+    _to_space: yastreb.AddressSpace,
+    _addr: u64,
+) -> yastreb.TranslationResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    fail yastreb.YastrebError.unsupported("IosProvider.translate not yet implemented for ${p.config.target}")
+}
+
+pub fn IosProvider.get_arch_meta(mut p: IosProvider) -> yastreb.ArchMeta
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    p.arch.clone()
+}
+
+pub fn IosProvider.get_registers(mut p: IosProvider) -> yastreb.RegisterSet
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    fail yastreb.YastrebError.unsupported("IosProvider.get_registers not yet implemented for ${p.config.target}")
+}
+
+pub fn IosProvider.get_target_identity(mut p: IosProvider) -> yastreb.TargetIdentity
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    yastreb.TargetIdentity {
+        target: p.config.target.clone(),
+        provider_kind: "ios",
+        os: "ios",
+        arch: p.arch.arch,
+        pid: p.config.pid,
+        udid: p.config.udid.clone(),
+    }
+}
+
+pub fn IosProvider.classify_address(mut p: IosProvider, space: yastreb.AddressSpace, addr: u64) -> yastreb.AddressClassification
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    let regions = p.get_memory_map()?
+    let modules = p.get_modules()?
+    yastreb.classify_address_from_data(space, addr, regions, modules)
+}
+
+pub fn IosProvider.capture_snapshot(mut p: IosProvider, epoch: u64) -> yastreb.SnapshotRecord
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    let identity = p.get_target_identity()?
+    let arch = p.get_arch_meta()?
+    let regions = p.get_memory_map()?
+    let modules = p.get_modules()?
+    yastreb.SnapshotRecord {
+        epoch,
+        target: identity.target.clone(),
+        provider_kind: "ios",
+        arch,
+        identity,
+        regions,
+        modules,
+    }
+}

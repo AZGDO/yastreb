@@ -1,0 +1,107 @@
+/// Linux runtime provider (`/proc/<pid>/maps`, `/proc/<pid>/mem`, and GDB RSP fallback).
+/// Wave 2 owner implements live `/proc` parsing, ELF build-id discovery, and RSP transport integration.
+namespace yastreb.providers.linux
+
+pub struct LinuxProvider {
+    pub config: yastreb.ProviderConfig,
+    pub arch: yastreb.ArchMeta,
+}
+
+pub fn LinuxProvider.from_config(config: yastreb.ProviderConfig) -> LinuxProvider
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    let arch = match config.arch_override {
+        .Some(.Arm64) | .Some(.Arm64e) => yastreb.ArchMeta.arm64_linux(),
+        _ => yastreb.ArchMeta.x86_64_linux(),
+    }
+    LinuxProvider { config: config.clone(), arch }
+}
+
+pub fn LinuxProvider.get_memory_map(mut p: LinuxProvider) -> Vec<yastreb.MemoryRegion>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    fail yastreb.YastrebError.unsupported("LinuxProvider.get_memory_map not yet implemented for ${p.config.target}")
+}
+
+pub fn LinuxProvider.get_modules(mut p: LinuxProvider) -> Vec<yastreb.ModuleInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    fail yastreb.YastrebError.unsupported("LinuxProvider.get_modules not yet implemented for ${p.config.target}")
+}
+
+pub fn LinuxProvider.read_bytes(mut p: LinuxProvider, _space: yastreb.AddressSpace, _addr: u64, _len: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    fail yastreb.YastrebError.unsupported("LinuxProvider.read_bytes not yet implemented for ${p.config.target}")
+}
+
+pub fn LinuxProvider.translate(
+    mut p: LinuxProvider,
+    _from_space: yastreb.AddressSpace,
+    _to_space: yastreb.AddressSpace,
+    _addr: u64,
+) -> yastreb.TranslationResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    fail yastreb.YastrebError.unsupported("LinuxProvider.translate not yet implemented for ${p.config.target}")
+}
+
+pub fn LinuxProvider.get_arch_meta(mut p: LinuxProvider) -> yastreb.ArchMeta
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    p.arch.clone()
+}
+
+pub fn LinuxProvider.get_registers(mut p: LinuxProvider) -> yastreb.RegisterSet
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    fail yastreb.YastrebError.unsupported("LinuxProvider.get_registers not yet implemented for ${p.config.target}")
+}
+
+pub fn LinuxProvider.get_target_identity(mut p: LinuxProvider) -> yastreb.TargetIdentity
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    yastreb.TargetIdentity {
+        target: p.config.target.clone(),
+        provider_kind: "linux",
+        os: "linux",
+        arch: p.arch.arch,
+        pid: p.config.pid,
+    }
+}
+
+pub fn LinuxProvider.classify_address(mut p: LinuxProvider, space: yastreb.AddressSpace, addr: u64) -> yastreb.AddressClassification
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    let regions = p.get_memory_map()?
+    let modules = p.get_modules()?
+    yastreb.classify_address_from_data(space, addr, regions, modules)
+}
+
+pub fn LinuxProvider.capture_snapshot(mut p: LinuxProvider, epoch: u64) -> yastreb.SnapshotRecord
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    fails { yastreb.YastrebError }
+{
+    let identity = p.get_target_identity()?
+    let arch = p.get_arch_meta()?
+    let regions = p.get_memory_map()?
+    let modules = p.get_modules()?
+    yastreb.SnapshotRecord {
+        epoch,
+        target: identity.target.clone(),
+        provider_kind: "linux",
+        arch,
+        identity,
+        regions,
+        modules,
+    }
+}

@@ -1,0 +1,11 @@
+/// QEMU Machine Protocol (QMP) JSON client over TCP or Unix domain sockets.
+/// Wave 2 owner implements QMP greeting handshake, `qmp_capabilities`, `human-monitor-command`, and page-table queries.
+namespace yastreb.transport.qmp
+
+/// Encodes a QMP execute command JSON line.
+pub fn encode_qmp_command(execute: str) -> str {
+    let obj = yastreb.JsonObj.new()
+    obj.field_str("execute", execute)
+    let line = yastreb.encode_compact(obj.finish())
+    "$line\n"
+}

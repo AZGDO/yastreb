@@ -1,0 +1,229 @@
+/// Unit tests for Yastreb core types: AddressSpace, Confidence ordering & inheritance,
+/// PointerFlags JSON round-trip, Anchor schema, VerifyReport schema, RegisterSet, ModuleInfo,
+/// and hex/signed-offset/UUID utilities.
+namespace yastreb.types_tests
+
+test "AddressSpace covers all 7 coordinate spaces with exact JSON names and classifications" {
+    let spaces: Vec<(yastreb.AddressSpace, str, bool, bool)> = [
+        (.File, "file", false, false),
+        (.Rva, "rva", false, false),
+        (.StaticVa, "static_va", true, false),
+        (.RuntimeVa, "runtime_va", true, true),
+        (.Gva, "gva", true, true),
+        (.Gpa, "gpa", false, true),
+        (.Hva, "hva", true, true),
+    ]
+    for (sp, name, virt, live) in spaces {
+        assert sp.as_str() == name
+        assert yastreb.AddressSpace.parse(name)? == sp
+        assert sp.is_virtual() == virt
+        assert sp.is_live() == live
+        assert sp.is_static() == !live
+        assert sp.requires_epoch() == live
+        let encoded = yastreb.encode_compact(sp)
+        assert encoded == "\"$name\""
+        let decoded: yastreb.AddressSpace = yastreb.decode_json(encoded)?
+        assert decoded == sp
+    }
+    let bad = try { let _ = yastreb.AddressSpace.parse("physical")?; false } catch {
+        yastreb.YastrebError { code, .. } => code == .ParseError,
+    }
+    assert bad
+}
+
+test "Confidence enforces strict lattice ordering and arithmetic min inheritance" {
+    let live = yastreb.Confidence.VerifiedLive
+    let stat = yastreb.Confidence.VerifiedStatic
+    let obs = yastreb.Confidence.ObservedRaw
+    let inf = yastreb.Confidence.InferredBound
+    let hyp = yastreb.Confidence.Hypothesis
+
+    assert live > stat && stat > obs && obs > inf && inf > hyp
+    assert live.rank() == 4u8 && stat.rank() == 3u8 && obs.rank() == 2u8 && inf.rank() == 1u8 && hyp.rank() == 0u8
+    assert yastreb.Confidence.min(live, stat) == stat
+    assert yastreb.Confidence.min(stat, live) == stat
+    assert yastreb.Confidence.min(live, hyp) == hyp
+    assert yastreb.Confidence.min(obs, inf) == inf
+    assert yastreb.Confidence.max(hyp, obs) == obs
+    assert live.at_least(stat) && !obs.at_least(stat)
+
+    for (c, wire) in [
+        (live, "verified_live"),
+        (stat, "verified_static"),
+        (obs, "observed_raw"),
+        (inf, "inferred_bound"),
+        (hyp, "hypothesis"),
+    ] {
+        assert c.as_str() == wire
+        assert yastreb.Confidence.parse(wire)? == c
+        assert yastreb.encode_compact(c) == "\"$wire\""
+        let dec: yastreb.Confidence = yastreb.decode_json("\"$wire\"")?
+        assert dec == c
+    }
+}
+
+test "PointerFlags bitset operations and deterministic JSON array codec" {
+    let f = yastreb.PointerFlags.none()
+    assert f.is_empty() && f.count() == 0u64
+    let f1 = f.with(.Arm64ePacStripped).with(.Aarch64TbiStripped).with(.KernelSignExtended)
+    assert !f1.is_empty() && f1.count() == 3u64
+    assert f1.has(.Arm64ePacStripped)
+    assert f1.has(.Aarch64TbiStripped)
+    assert f1.has(.KernelSignExtended)
+    assert !f1.has(.ArmThumbBitCleared)
+
+    let encoded = yastreb.encode_compact(f1)
+    assert encoded == r#"["arm64e_pac_stripped","aarch64_tbi_stripped","kernel_sign_extended"]"#
+    let decoded: yastreb.PointerFlags = yastreb.decode_json(encoded)?
+    assert decoded == f1
+
+    let x86f = yastreb.PointerFlags.single(.CanonicalizedX8664)
+    assert yastreb.encode_compact(x86f) == r#"["canonicalized_x86_64"]"#
+    let x86_dec: yastreb.PointerFlags = yastreb.decode_json(r#"["canonicalized_x86_64"]"#)?
+    assert x86_dec == x86f
+
+    let removed = f1.without(.Aarch64TbiStripped)
+    assert !removed.has(.Aarch64TbiStripped) && removed.count() == 2u64
+}
+
+test "Anchor full schema JSON round-trip, handle validation, and epoch staleness" {
+    assert yastreb.Anchor.is_valid_handle("@dyld_target_fn")
+    assert yastreb.Anchor.is_valid_handle("@img:main.0")
+    assert !yastreb.Anchor.is_valid_handle("dyld_target_fn")
+    assert !yastreb.Anchor.is_valid_handle("@")
+    assert !yastreb.Anchor.is_valid_handle("@bad space")
+
+    let anchor = yastreb.Anchor {
+        handle: "@dyld_target_fn",
+        target: "iphone15-usb:pid=4812",
+        epoch: 3u64,
+        space: .RuntimeVa,
+        raw_value: 0xab12_0001_0420_4000u64,
+        canonical_value: 0x0000_0001_0420_4000u64,
+        pointer_flags: yastreb.PointerFlags.none().with(.Arm64ePacStripped).with(.Aarch64TbiStripped),
+        confidence: .VerifiedLive,
+        provenance: "debugserver:dyld_info",
+        module: "SpringBoard",
+        build_uuid: "11223344-5566-7788-99aa-bbccddeeff00",
+        perms: "r-x",
+        slide: .Some(0x0420_0000i64),
+        run: .Some("run-01"),
+        tag: .Some("entry"),
+        symbol: .Some("_dyld_target_fn"),
+    }
+    assert anchor.canonical_hex() == "0x104204000"
+    assert anchor.raw_hex() == "0xab12000104204000"
+    assert !anchor.is_stale(3u64)
+    assert anchor.is_stale(4u64)
+
+    let wire = yastreb.encode_compact(anchor)
+    let roundtrip: yastreb.Anchor = yastreb.decode_json(wire)?
+    assert roundtrip == anchor
+
+    // Static anchor is never stale across runtime epochs.
+    let static_anchor = yastreb.Anchor { space: .StaticVa, ..anchor }
+    assert !static_anchor.is_stale(99u64)
+}
+
+test "VerifyReport encodes exact required JSON response schema" {
+    let report = yastreb.VerifyReport {
+        ok: true,
+        epoch: 3u64,
+        handle: .Some("@dyld_target_fn"),
+        raw_input: "0xab12000104204000",
+        canonical_value: "0x104204000",
+        space: .RuntimeVa,
+        confidence: .VerifiedLive,
+        module: "SpringBoard",
+        build_uuid: "11223344-5566-7788-99aa-bbccddeeff00",
+        slide: .Some(0x0420_0000i64),
+        context: yastreb.VerifyContext {
+            segment: .Some("__TEXT"),
+            perms: "r-x",
+            symbol: .Some("_dyld_target_fn"),
+            live_bytes: .Some("fd7bbfa9"),
+            insn: .Some("stp x29, x30, [sp, #-0x10]!"),
+        },
+        checks: [
+            yastreb.VerifyCheck { name: "epoch_fresh", passed: true, detail: "epoch 3" },
+            yastreb.VerifyCheck { name: "mapped", passed: true, detail: "__TEXT r-x" },
+        ],
+        nudges: ["PAC stripped from raw_input; anchor @dyld_target_fn stores canonical address"],
+        pointer_flags: [.Arm64ePacStripped],
+    }
+
+    assert report.canonical_u64()? == 0x104204000u64
+    assert report.all_checks_passed()
+
+    let json_text = yastreb.encode_compact(report)
+    let dom = yastreb.parse_json(json_text)?
+    assert yastreb.json_req_bool(dom, "ok")? == true
+    assert yastreb.json_req_u64(dom, "epoch")? == 3u64
+    assert yastreb.json_req_str(dom, "handle")? == "@dyld_target_fn"
+    assert yastreb.json_req_str(dom, "raw_input")? == "0xab12000104204000"
+    assert yastreb.json_req_str(dom, "canonical_value")? == "0x104204000"
+    assert yastreb.json_req_str(dom, "space")? == "runtime_va"
+    assert yastreb.json_req_str(dom, "confidence")? == "verified_live"
+    assert yastreb.json_req_str(dom, "module")? == "SpringBoard"
+    assert yastreb.json_req_str(dom, "build_uuid")? == "11223344-5566-7788-99aa-bbccddeeff00"
+    assert yastreb.json_req_i64(dom, "slide")? == 0x0420_0000i64
+    assert dom.get_view("context") is .Some(ctx)
+        && yastreb.json_req_str(ctx.clone(), "segment")? == "__TEXT"
+        && yastreb.json_req_str(ctx.clone(), "perms")? == "r-x"
+        && yastreb.json_req_str(ctx.clone(), "symbol")? == "_dyld_target_fn"
+        && yastreb.json_req_str(ctx.clone(), "live_bytes")? == "fd7bbfa9"
+        && yastreb.json_req_str(ctx.clone(), "insn")? == "stp x29, x30, [sp, #-0x10]!"
+    assert dom.get_view("checks") is .Some(chks) && chks.len() == 2u64
+    assert dom.get_view("nudges") is .Some(ndgs) && ndgs.len() == 1u64
+
+    let decoded: yastreb.VerifyReport = yastreb.decode_json(json_text)?
+    assert decoded == report
+}
+
+test "hex, signed offset, byte slice, and UUID formatting and parsing" {
+    assert yastreb.format_hex_u64(0u64) == "0x0"
+    assert yastreb.format_hex_u64(0x104204000u64) == "0x104204000"
+    assert yastreb.format_hex_u64_padded(0xabcu64, 8u64) == "0x00000abc"
+    assert yastreb.format_signed_hex(0x20i64) == "+0x20"
+    assert yastreb.format_signed_hex(-0x10i64) == "-0x10"
+    assert yastreb.format_signed_hex(0i64) == "+0x0"
+
+    assert yastreb.parse_hex_u64("0x10420_4000")? == 0x104204000u64
+    assert yastreb.parse_hex_u64("DEADbeef")? == 0xdeadbeefu64
+    assert yastreb.parse_u64_auto("4096")? == 4096u64
+    assert yastreb.parse_u64_auto("0x1000")? == 4096u64
+    assert yastreb.parse_signed_offset("+0x20")? == 32i64
+    assert yastreb.parse_signed_offset("-0x10")? == -16i64
+    assert yastreb.parse_signed_offset("-42")? == -42i64
+
+    let bytes = yastreb.parse_bytes_hex("fd 7b bf a9")?
+    assert bytes == [0xfdu8, 0x7bu8, 0xbfu8, 0xa9u8]
+    assert yastreb.format_bytes_hex(bytes) == "fd7bbfa9"
+
+    let uuid = yastreb.format_uuid_16([
+        0x11u8, 0x22u8, 0x33u8, 0x44u8,
+        0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xaau8, 0xbbu8, 0xccu8,
+        0xddu8, 0xeeu8, 0xffu8, 0x00u8,
+    ])?
+    assert uuid == "11223344-5566-7788-99aa-bbccddeeff00"
+}
+
+test "RegisterSet case-insensitive lookup and ArchKind x86_64 JSON wire format" {
+    let regs = yastreb.RegisterSet.new(.Arm64e)
+    regs.set("PC", 0x104204000u64)
+    regs.set("SP", 0x16fceb000u64)
+    regs.set("x29", 0x16fceb020u64)
+    regs.set("x30", 0x104204080u64)
+    assert regs.pc() == .Some(0x104204000u64)
+    assert regs.sp() == .Some(0x16fceb000u64)
+    assert regs.fp() == .Some(0x16fceb020u64)
+    assert regs.lr() == .Some(0x104204080u64)
+    regs.set("pc", 0x104204004u64)
+    assert regs.get("PC") == .Some(0x104204004u64)
+    assert regs.regs.len() == 4u64
+
+    assert yastreb.encode_compact(yastreb.ArchKind.X8664) == "\"x86_64\""
+    let dec_arch: yastreb.ArchKind = yastreb.decode_json("\"x86_64\"")?
+    assert dec_arch == .X8664
+}

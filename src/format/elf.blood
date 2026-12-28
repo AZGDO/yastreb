@@ -1,0 +1,11 @@
+/// Pure-Blood ELF32/ELF64 binary parser (PT_LOAD segments, sections, GNU build-id, symtab/dynsym).
+/// Wave 2 owner implements full bounds-checked parsing into `yastreb.ModuleInfo`.
+namespace yastreb.format.elf
+
+/// Parses an ELF binary buffer into a [[yastreb.ModuleInfo]] record.
+pub fn parse_elf(bytes: [u8], name: str, path: str) -> yastreb.ModuleInfo fails { yastreb.YastrebError } {
+    if bytes.len() < 4u64 || bytes[0] != 0x7fu8 || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F' {
+        fail yastreb.YastrebError.parse("not a valid ELF binary: $path")
+    }
+    fail yastreb.YastrebError.unsupported("ELF parser Wave 2 implementation pending for $name")
+}
