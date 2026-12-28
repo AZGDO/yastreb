@@ -1,7 +1,1177 @@
-/// Apple usbmuxd + lockdownd pure-Blood protocol client over Unix domain sockets.
-/// Wave 2 owner implements binary/plist framing, device listing, port forwarding, and debugserver attachment.
+/// Apple usbmuxd v1 plist protocol client + CoreDevice / pymobiledevice3 tunnel resolver
+/// in 100% pure Blood over Unix domain sockets and TCP sockets.
 namespace yastreb.transport.usbmux
 
 pub const DEFAULT_USBMUX_SOCKET: str = "/var/run/usbmuxd"
 pub const USBMUX_PROTOCOL_PLIST: u32 = 1u32
 pub const USBMUX_MSG_PLIST: u32 = 8u32
+pub const USBMUX_HEADER_LEN: u64 = 16u64
+pub const USBMUX_MAX_PACKET_LEN: u64 = 16777216u64
+pub const DEFAULT_LOCKDOWN_PORT: u16 = 62078u16
+
+// ---------------------------------------------------------------------------
+// usbmuxd v1 Binary Framing (16-byte Little-Endian Header + XML Plist Body)
+// ---------------------------------------------------------------------------
+
+/// 16-byte little-endian `usbmuxd` v1 binary packet header.
+@derive(Copy, Eq, Show)
+pub struct UsbmuxHeader {
+    pub length: u32,
+    pub version: u32,
+    pub message: u32,
+    pub tag: u32,
+}
+
+/// Complete decoded `usbmuxd` v1 plist packet (header + UTF-8 XML plist payload).
+@derive(Eq, Show)
+pub struct UsbmuxPacket {
+    pub header: UsbmuxHeader,
+    pub body: str,
+}
+
+/// Converts a 16-bit TCP port from host byte order to network byte order (`htons`),
+/// as required by `usbmuxd` `Connect` `PortNumber` plist integers.
+pub fn htons_u16(port: u16) -> u16 {
+    ((port & 0x00ffu16) << 8u16) | ((port >> 8u16) & 0x00ffu16)
+}
+
+/// Encodes an XML plist payload with the 16-byte little-endian `usbmuxd` v1 header.
+pub fn encode_packet(tag: u32, plist_xml: str) -> Vec<u8> fails { yastreb.YastrebError } {
+    let body_bytes: [u8] = plist_xml
+    let total_len_u64 = USBMUX_HEADER_LEN + body_bytes.len()
+    if total_len_u64 > USBMUX_MAX_PACKET_LEN {
+        fail yastreb.YastrebError.transport("usbmuxd packet length $total_len_u64 exceeds maximum $USBMUX_MAX_PACKET_LEN")
+    }
+    let out = std.bytes.Bytes.with_capacity(total_len_u64)
+    out.push_u32_le(total_len_u64.to_u32())
+    out.push_u32_le(USBMUX_PROTOCOL_PLIST)
+    out.push_u32_le(USBMUX_MSG_PLIST)
+    out.push_u32_le(tag)
+    out.push_bytes(body_bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a 16-byte little-endian `usbmuxd` v1 packet header.
+pub fn decode_header(bytes: [u8]) -> UsbmuxHeader fails { yastreb.YastrebError } {
+    if bytes.len() < USBMUX_HEADER_LEN {
+        fail yastreb.YastrebError.parse("usbmuxd header truncated: expected 16 bytes, got ${bytes.len()}")
+    }
+    let length = std.bytes.load_u32_le(bytes, 0u64)
+    let version = std.bytes.load_u32_le(bytes, 4u64)
+    let message = std.bytes.load_u32_le(bytes, 8u64)
+    let tag = std.bytes.load_u32_le(bytes, 12u64)
+    if length.to_u64() < USBMUX_HEADER_LEN {
+        fail yastreb.YastrebError.parse("invalid usbmuxd packet length $length (< 16)")
+    }
+    if length.to_u64() > USBMUX_MAX_PACKET_LEN {
+        fail yastreb.YastrebError.parse("usbmuxd packet length $length exceeds limit $USBMUX_MAX_PACKET_LEN")
+    }
+    UsbmuxHeader { length, version, message, tag }
+}
+
+/// Decodes a complete raw `usbmuxd` v1 packet (16-byte header + UTF-8 XML plist body).
+pub fn decode_packet(bytes: [u8]) -> UsbmuxPacket fails { yastreb.YastrebError } {
+    let header = decode_header(bytes)?
+    let expected_len = header.length.to_u64()
+    if bytes.len() < expected_len {
+        fail yastreb.YastrebError.parse("usbmuxd packet truncated: expected $expected_len bytes, got ${bytes.len()}")
+    }
+    let body_buf = std.bytes.Bytes.with_capacity(expected_len - USBMUX_HEADER_LEN)
+    for i in USBMUX_HEADER_LEN..expected_len {
+        body_buf.push_byte(bytes[i])
+    }
+    let body = try { std.bytes.Bytes.into_str(move body_buf)? } catch {
+        std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in usbmuxd plist body at byte $at"),
+    }
+    UsbmuxPacket { header, body }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Pure-Blood Apple XML Plist AST, Encoder, and Parser
+// ---------------------------------------------------------------------------
+
+/// Representation of Apple XML property list values used by `usbmuxd`.
+@derive(Eq, Show)
+pub enum PlistValue {
+    Str(str),
+    Int(i64),
+    Bool(bool),
+    Data(str),
+    Array(Vec<PlistValue>),
+    Dict(Vec<(str, PlistValue)>),
+}
+
+pub fn PlistValue.dict_get(v: PlistValue, key: str) -> Option<PlistValue> {
+    match v {
+        .Dict(entries) => {
+            for (k, val) in entries {
+                if k == key {
+                    return .Some(val.clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn PlistValue.as_str(v: PlistValue) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn PlistValue.as_i64(v: PlistValue) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn unescape_xml_entities(raw_text: str) -> str {
+    let raw: [u8] = raw_text
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == '&' {
+            let semi_opt: Option<u64> = .None
+            let j = i + 1u64
+            while j < raw.len() && j <= i + 12u64 {
+                if raw[j] == ';' {
+                    semi_opt = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if semi_opt is .Some(semi) {
+                let ent: view str = raw_text[(i + 1u64)..semi]
+                let ent_s = ent.to_owned()
+                if ent_s == "amp" {
+                    out.push_byte('&')
+                    i = semi + 1u64
+                    continue
+                } else if ent_s == "lt" {
+                    out.push_byte('<')
+                    i = semi + 1u64
+                    continue
+                } else if ent_s == "gt" {
+                    out.push_byte('>')
+                    i = semi + 1u64
+                    continue
+                } else if ent_s == "quot" {
+                    out.push_byte('"')
+                    i = semi + 1u64
+                    continue
+                } else if ent_s == "apos" {
+                    out.push_byte('\'')
+                    i = semi + 1u64
+                    continue
+                } else if ent_s.starts_with("#x") || ent_s.starts_with("#X") {
+                    let hex_body: view str = ent_s[2u64..ent_s.len()]
+                    let code_res: Result<u64, yastreb.YastrebError> = try yastreb.parse_hex_u64(hex_body.to_owned())
+                    if code_res is .Ok(code) {
+                        if code <= 0x7fu64 {
+                            out.push_byte(code.to_u8())
+                            i = semi + 1u64
+                            continue
+                        }
+                    }
+                } else if ent_s.starts_with("#") {
+                    let dec_body: view str = ent_s[1u64..ent_s.len()]
+                    let code_res: Result<u64, yastreb.YastrebError> = try yastreb.parse_u64_auto(dec_body.to_owned())
+                    if code_res is .Ok(code) {
+                        if code <= 0x7fu64 {
+                            out.push_byte(code.to_u8())
+                            i = semi + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn write_plist_value(mut out: std.bytes.Bytes, v: PlistValue) {
+    match v {
+        .Str(s) => {
+            out.push_str("<string>")
+            push_xml_escaped(mut out, s)
+            out.push_str("</string>")
+        }
+        .Int(n) => {
+            out.push_str("<integer>")
+            out.push_i64(n)
+            out.push_str("</integer>")
+        }
+        .Bool(b) => {
+            if b { out.push_str("<true/>") } else { out.push_str("<false/>") }
+        }
+        .Data(d) => {
+            out.push_str("<data>")
+            out.push_str(d)
+            out.push_str("</data>")
+        }
+        .Array(items) => {
+            out.push_str("<array>")
+            for item in items {
+                write_plist_value(mut out, item)
+            }
+            out.push_str("</array>")
+        }
+        .Dict(entries) => {
+            out.push_str("<dict>")
+            for (k, val) in entries {
+                out.push_str("<key>")
+                push_xml_escaped(mut out, k)
+                out.push_str("</key>")
+                write_plist_value(mut out, val)
+            }
+            out.push_str("</dict>")
+        }
+    }
+}
+
+/// Encodes a [[PlistValue]] as a complete Apple XML property list document.
+pub fn encode_plist(value: PlistValue) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push_str("<plist version=\"1.0\">\n")
+    write_plist_value(mut out, value)
+    out.push_str("\n</plist>\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn is_xml_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn starts_at(bytes: [u8], pos: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if pos + lb.len() > bytes.len() { return false }
+    for i in 0u64..lb.len() {
+        if bytes[pos + i] != lb[i] { return false }
+    }
+    true
+}
+
+priv fn find_sub_from(bytes: [u8], start: u64, needle: str) -> Option<u64> {
+    let nb: [u8] = needle
+    if nb.is_empty() { return .Some(start) }
+    if start + nb.len() > bytes.len() { return .None }
+    let limit = bytes.len() - nb.len()
+    let i = start
+    while i <= limit {
+        let matched = for j in 0u64..nb.len() {
+            if bytes[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn skip_xml_ignorable(bytes: [u8], mut pos: u64) fails { yastreb.YastrebError } {
+    while pos < bytes.len() {
+        while pos < bytes.len() && is_xml_ws(bytes[pos]) {
+            pos += 1u64
+        }
+        if starts_at(bytes, pos, "<?") {
+            match find_sub_from(bytes, pos + 2u64, "?>") {
+                .Some(end_idx) => { pos = end_idx + 2u64 },
+                .None => fail yastreb.YastrebError.parse("unterminated XML processing instruction"),
+            }
+        } else if starts_at(bytes, pos, "<!--") {
+            match find_sub_from(bytes, pos + 4u64, "-->") {
+                .Some(end_idx) => { pos = end_idx + 3u64 },
+                .None => fail yastreb.YastrebError.parse("unterminated XML comment"),
+            }
+        } else if starts_at(bytes, pos, "<!") {
+            let p = pos + 2u64
+            let bracket_depth: u64 = 0u64
+            let found_end = false
+            while p < bytes.len() {
+                if bytes[p] == '[' {
+                    bracket_depth += 1u64
+                } else if bytes[p] == ']' && bracket_depth > 0u64 {
+                    bracket_depth -= 1u64
+                } else if bytes[p] == '>' && bracket_depth == 0u64 {
+                    pos = p + 1u64
+                    found_end = true
+                    break
+                }
+                p += 1u64
+            }
+            if !found_end {
+                fail yastreb.YastrebError.parse("unterminated XML DOCTYPE declaration")
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv struct OpenTag {
+    pub name: str,
+    pub self_closing: bool,
+}
+
+priv fn read_open_tag(text: str, bytes: [u8], mut pos: u64) -> OpenTag fails { yastreb.YastrebError } {
+    skip_xml_ignorable(bytes, mut pos)?
+    if pos >= bytes.len() || bytes[pos] != '<' {
+        fail yastreb.YastrebError.parse("expected '<' in XML plist at byte $pos")
+    }
+    if pos + 1u64 < bytes.len() && bytes[pos + 1u64] == '/' {
+        fail yastreb.YastrebError.parse("unexpected closing tag in XML plist at byte $pos")
+    }
+    pos += 1u64
+    let name_start = pos
+    while pos < bytes.len() && !is_xml_ws(bytes[pos]) && bytes[pos] != '>' && bytes[pos] != '/' {
+        pos += 1u64
+    }
+    if pos == name_start {
+        fail yastreb.YastrebError.parse("empty XML tag name at byte $pos")
+    }
+    let name_view: view str = text[name_start..pos]
+    let name = name_view.to_owned()
+
+    // Skip optional attributes up to '>' or '/>'.
+    let in_quote: u8 = 0u8
+    let self_closing = false
+    let closed = false
+    while pos < bytes.len() {
+        let b = bytes[pos]
+        if in_quote != 0u8 {
+            if b == in_quote { in_quote = 0u8 }
+            pos += 1u64
+        } else if b == '"' || b == '\'' {
+            in_quote = b
+            pos += 1u64
+        } else if b == '/' && pos + 1u64 < bytes.len() && bytes[pos + 1u64] == '>' {
+            self_closing = true
+            pos += 2u64
+            closed = true
+            break
+        } else if b == '>' {
+            pos += 1u64
+            closed = true
+            break
+        } else {
+            pos += 1u64
+        }
+    }
+    if !closed {
+        fail yastreb.YastrebError.parse("unterminated XML opening tag '<$name>'")
+    }
+    OpenTag { name, self_closing }
+}
+
+priv fn expect_close_tag(bytes: [u8], mut pos: u64, tag_name: str) fails { yastreb.YastrebError } {
+    skip_xml_ignorable(bytes, mut pos)?
+    let close_lit = "</$tag_name>"
+    if !starts_at(bytes, pos, close_lit) {
+        fail yastreb.YastrebError.parse("expected closing tag '$close_lit' at byte $pos")
+    }
+    pos += close_lit.len()
+}
+
+priv fn read_tag_text_until_close(text: str, bytes: [u8], mut pos: u64, tag_name: str) -> str fails { yastreb.YastrebError } {
+    let close_lit = "</$tag_name>"
+    match find_sub_from(bytes, pos, close_lit) {
+        .Some(end_idx) => {
+            let content: view str = text[pos..end_idx]
+            let s = content.to_owned()
+            pos = end_idx + close_lit.len()
+            s
+        }
+        .None => fail yastreb.YastrebError.parse("missing closing tag '$close_lit'"),
+    }
+}
+
+priv fn parse_plist_int(raw_text: str) -> i64 fails { yastreb.YastrebError } {
+    let s = raw_text.trim()
+    if s.is_empty() {
+        fail yastreb.YastrebError.parse("empty <integer> element in XML plist")
+    }
+    let signed_res: Result<i64, yastreb.YastrebError> = try yastreb.parse_signed_offset(s)
+    match signed_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            // Fall back to unsigned 64-bit parsing for large location/flags integers.
+            let u = yastreb.parse_u64_auto(s)?
+            u.to_i64()
+        }
+    }
+}
+
+priv fn parse_plist_node(text: str, bytes: [u8], mut pos: u64, depth: u64) -> PlistValue fails { yastreb.YastrebError } {
+    if depth > 64u64 {
+        fail yastreb.YastrebError.parse("XML plist nesting exceeds maximum depth (64)")
+    }
+    let tag = read_open_tag(text, bytes, mut pos)?
+    if tag.name == "plist" {
+        if tag.self_closing {
+            fail yastreb.YastrebError.parse("empty <plist/> document")
+        }
+        let inner = parse_plist_node(text, bytes, mut pos, depth + 1u64)?
+        expect_close_tag(bytes, mut pos, "plist")?
+        return inner
+    }
+    if tag.name == "dict" {
+        if tag.self_closing {
+            return .Dict([])
+        }
+        let entries: Vec<(str, PlistValue)> = []
+        loop {
+            skip_xml_ignorable(bytes, mut pos)?
+            if starts_at(bytes, pos, "</dict>") {
+                pos += 7u64
+                break
+            }
+            let key_tag = read_open_tag(text, bytes, mut pos)?
+            if key_tag.name != "key" {
+                fail yastreb.YastrebError.parse("expected <key> inside <dict>, found '<${key_tag.name}>'")
+            }
+            let key_name = if key_tag.self_closing {
+                ""
+            } else {
+                unescape_xml_entities(read_tag_text_until_close(text, bytes, mut pos, "key")?)
+            }
+            let val = parse_plist_node(text, bytes, mut pos, depth + 1u64)?
+            entries.push((move key_name, move val))
+        }
+        return .Dict(move entries)
+    }
+    if tag.name == "array" {
+        if tag.self_closing {
+            return .Array([])
+        }
+        let items: Vec<PlistValue> = []
+        loop {
+            skip_xml_ignorable(bytes, mut pos)?
+            if starts_at(bytes, pos, "</array>") {
+                pos += 8u64
+                break
+            }
+            let item = parse_plist_node(text, bytes, mut pos, depth + 1u64)?
+            items.push(move item)
+        }
+        return .Array(move items)
+    }
+    if tag.name == "string" {
+        if tag.self_closing { return .Str("") }
+        let raw = read_tag_text_until_close(text, bytes, mut pos, "string")?
+        return .Str(unescape_xml_entities(raw))
+    }
+    if tag.name == "integer" {
+        if tag.self_closing {
+            fail yastreb.YastrebError.parse("self-closing <integer/> is invalid in XML plist")
+        }
+        let raw = read_tag_text_until_close(text, bytes, mut pos, "integer")?
+        return .Int(parse_plist_int(raw)?)
+    }
+    if tag.name == "true" {
+        if !tag.self_closing {
+            expect_close_tag(bytes, mut pos, "true")?
+        }
+        return .Bool(true)
+    }
+    if tag.name == "false" {
+        if !tag.self_closing {
+            expect_close_tag(bytes, mut pos, "false")?
+        }
+        return .Bool(false)
+    }
+    if tag.name == "data" {
+        if tag.self_closing { return .Data("") }
+        let raw = read_tag_text_until_close(text, bytes, mut pos, "data")?
+        return .Data(raw.trim())
+    }
+    if tag.name == "real" || tag.name == "date" {
+        if tag.self_closing { return .Str("") }
+        let raw = read_tag_text_until_close(text, bytes, mut pos, tag.name)?
+        return .Str(raw.trim())
+    }
+    fail yastreb.YastrebError.parse("unsupported XML plist tag '<${tag.name}>'")
+}
+
+/// Parses an Apple XML property list document into a [[PlistValue]].
+pub fn parse_plist(xml: str) -> PlistValue fails { yastreb.YastrebError } {
+    let bytes: [u8] = xml
+    let pos: u64 = 0u64
+    parse_plist_node(xml, bytes, mut pos, 0u64)?
+}
+
+// ---------------------------------------------------------------------------
+// usbmuxd Plist Message Builders & Structured Response Parsers
+// ---------------------------------------------------------------------------
+
+/// Connected iOS device descriptor returned by `usbmuxd` `ListDevices`.
+@derive(Eq, Show, std.Json)
+pub struct UsbmuxDevice {
+    pub device_id: u32,
+    pub serial_number: str,
+    pub connection_type: str,
+    pub product_id: u32 = 0u32,
+    pub location_id: u64 = 0u64,
+}
+
+/// Result status returned by `usbmuxd` (`Number == 0` indicates success).
+@derive(Eq, Show, std.Json)
+pub struct UsbmuxResult {
+    pub message_type: str,
+    pub number: i64,
+}
+
+pub fn UsbmuxResult.is_ok(r: UsbmuxResult) -> bool {
+    r.number == 0i64
+}
+
+pub fn UsbmuxResult.error_label(r: UsbmuxResult) -> str {
+    if r.number == 0i64 { "OK" }
+    else if r.number == 1i64 { "BadCommand" }
+    else if r.number == 2i64 { "BadDev" }
+    else if r.number == 3i64 { "ConnRefused" }
+    else if r.number == 5i64 { "BadVersion" }
+    else { "Error(${r.number})" }
+}
+
+/// Builds the `usbmuxd` XML plist body for `ListDevices`.
+pub fn build_list_devices_plist() -> str {
+    let entries: Vec<(str, PlistValue)> = [
+        ("BundleID", .Str("io.yastreb.cli")),
+        ("ClientVersionString", .Str("yastreb-0.1.0")),
+        ("MessageType", .Str("ListDevices")),
+        ("ProgName", .Str("yastreb")),
+        ("kLibUSBMuxVersion", .Int(3i64)),
+    ]
+    encode_plist(.Dict(move entries))
+}
+
+/// Builds the `usbmuxd` XML plist body for `Connect` (converting `port` to network byte order).
+pub fn build_connect_plist(device_id: u32, port: u16) -> str {
+    let port_be = htons_u16(port)
+    let entries: Vec<(str, PlistValue)> = [
+        ("BundleID", .Str("io.yastreb.cli")),
+        ("ClientVersionString", .Str("yastreb-0.1.0")),
+        ("DeviceID", .Int(device_id.to_i64())),
+        ("MessageType", .Str("Connect")),
+        ("PortNumber", .Int(port_be.to_u64().to_i64())),
+        ("ProgName", .Str("yastreb")),
+        ("kLibUSBMuxVersion", .Int(3i64)),
+    ]
+    encode_plist(.Dict(move entries))
+}
+
+/// Parses a `usbmuxd` `ListDevices` plist XML body into `Vec<UsbmuxDevice>`.
+pub fn parse_device_list_plist(xml: str) -> Vec<UsbmuxDevice> fails { yastreb.YastrebError } {
+    let root = parse_plist(xml)?
+    let list_val = match root.dict_get("DeviceList") {
+        .Some(v) => v,
+        .None => fail yastreb.YastrebError.parse("usbmuxd ListDevices reply missing 'DeviceList'"),
+    }
+    let items = match list_val {
+        .Array(arr) => arr,
+        _ => fail yastreb.YastrebError.parse("usbmuxd 'DeviceList' is not an <array>"),
+    }
+    let devices: Vec<UsbmuxDevice> = []
+    for item in items {
+        let top_dev_id: Option<u32> = match item.dict_get("DeviceID") {
+            .Some(v) => match v.as_i64() {
+                .Some(n) => if n >= 0i64 { .Some(n.to_u64().to_u32()) } else { .None },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let props = match item.dict_get("Properties") {
+            .Some(p) => p,
+            .None => item.clone(),
+        }
+        let dev_id: u32 = match props.dict_get("DeviceID") {
+            .Some(v) => match v.as_i64() {
+                .Some(n) => n.to_u64().to_u32(),
+                .None => top_dev_id ?? 0u32,
+            },
+            .None => top_dev_id ?? 0u32,
+        }
+        let serial = match props.dict_get("SerialNumber") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        if serial.is_empty() && dev_id == 0u32 {
+            continue
+        }
+        let conn_type = match props.dict_get("ConnectionType") {
+            .Some(v) => v.as_str() ?? "USB",
+            .None => "USB",
+        }
+        let product_id: u32 = match props.dict_get("ProductID") {
+            .Some(v) => match v.as_i64() {
+                .Some(n) => n.to_u64().to_u32(),
+                .None => 0u32,
+            },
+            .None => 0u32,
+        }
+        let location_id: u64 = match props.dict_get("LocationID") {
+            .Some(v) => match v.as_i64() {
+                .Some(n) => n.to_u64(),
+                .None => 0u64,
+            },
+            .None => 0u64,
+        }
+        devices.push(UsbmuxDevice {
+            device_id: dev_id,
+            serial_number: serial,
+            connection_type: conn_type,
+            product_id,
+            location_id,
+        })
+    }
+    move devices
+}
+
+/// Parses a `usbmuxd` `Result` plist XML body (`MessageType == "Result"`, `Number`).
+pub fn parse_result_plist(xml: str) -> UsbmuxResult fails { yastreb.YastrebError } {
+    let root = parse_plist(xml)?
+    let msg_type = match root.dict_get("MessageType") {
+        .Some(v) => v.as_str() ?? "Result",
+        .None => "Result",
+    }
+    let num = match root.dict_get("Number") {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n,
+            .None => fail yastreb.YastrebError.parse("usbmuxd Result 'Number' is not an <integer>"),
+        },
+        .None => fail yastreb.YastrebError.parse("usbmuxd Result plist missing 'Number'"),
+    }
+    UsbmuxResult { message_type: msg_type, number: num }
+}
+
+// ---------------------------------------------------------------------------
+// Socket I/O for usbmuxd Over Unix Domain Socket or TCP Loopback
+// ---------------------------------------------------------------------------
+
+/// Transport location for reaching `usbmuxd` itself (default `/var/run/usbmuxd` or custom Unix/TCP).
+@derive(Eq, Show)
+pub enum UsbmuxTransport {
+    UnixSocket { path: str },
+    Tcp { host: str, port: u16 },
+}
+
+priv fn parse_tcp_socket_addr(host: str, port: u16) -> std.sys.SocketAddr fails { yastreb.YastrebError } {
+    let normalized = if host == "localhost" { "127.0.0.1" } else { host }
+    try { std.sys.SocketAddr.parse_ip(normalized, port)? } catch {
+        std.Malformed { .. } => fail yastreb.YastrebError.invalid_argument("invalid TCP host '$host' (expected IPv4/IPv6 address or 'localhost')"),
+    }
+}
+
+priv fn dial_usbmux_fd(transport: UsbmuxTransport) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Unix }
+    fails { yastreb.YastrebError }
+{
+    match transport {
+        .UnixSocket { path } => {
+            try { std.sys.Unix.connect(path)? } catch {
+                e => fail yastreb.YastrebError.transport("failed to connect to usbmuxd unix socket '$path': $e"),
+            }
+        }
+        .Tcp { host, port } => {
+            let addr = parse_tcp_socket_addr(host, port)?
+            try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))? } catch {
+                e => fail yastreb.YastrebError.transport("failed to connect to usbmuxd TCP $host:$port: $e"),
+            }
+        }
+    }
+}
+
+priv fn recv_exact_bytes(fd: std.os.Fd, count: u64) -> std.bytes.Bytes
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let buf = std.bytes.Bytes.with_capacity(count)
+    while buf.len() < count {
+        let want = count - buf.len()
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, want)? } catch {
+            e => fail yastreb.YastrebError.transport("usbmuxd socket read failed: $e"),
+        }
+        if n == 0u64 {
+            fail yastreb.YastrebError.transport("usbmuxd socket closed unexpectedly (read ${buf.len()}/$count bytes)")
+        }
+    }
+    move buf
+}
+
+/// Sends a framed `usbmuxd` v1 plist packet over an open socket descriptor.
+pub fn send_packet(fd: std.os.Fd, tag: u32, plist_xml: str)
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let frame = encode_packet(tag, plist_xml)?
+    try { std.sys.Net.send(fd, frame)? } catch {
+        e => fail yastreb.YastrebError.transport("usbmuxd socket write failed: $e"),
+    }
+}
+
+/// Reads a single framed `usbmuxd` v1 plist packet from an open socket descriptor.
+pub fn recv_packet(fd: std.os.Fd) -> UsbmuxPacket
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let hdr_bytes = recv_exact_bytes(fd, USBMUX_HEADER_LEN)?
+    let header = decode_header(hdr_bytes.view_of())?
+    let body_len = header.length.to_u64() - USBMUX_HEADER_LEN
+    let body_bytes = recv_exact_bytes(fd, body_len)?
+    let full = std.bytes.Bytes.with_capacity(header.length.to_u64())
+    full.push_bytes(hdr_bytes.view_of())
+    full.push_bytes(body_bytes.view_of())
+    decode_packet(full.view_of())?
+}
+
+/// Queries `usbmuxd` for all currently attached iOS devices (`ListDevices`).
+pub fn list_devices(transport: UsbmuxTransport) -> Vec<UsbmuxDevice>
+    needs { std.sys.Net, std.sys.Unix }
+    fails { yastreb.YastrebError }
+{
+    let fd = dial_usbmux_fd(transport)?
+    defer std.sys.Net.close_quiet(move fd)
+    let req = build_list_devices_plist()
+    send_packet(fd, 1u32, req)?
+    let reply = recv_packet(fd)?
+    parse_device_list_plist(reply.body)?
+}
+
+/// Opens a `usbmuxd` TCP tunnel to `port` on `device_id`, returning the live tunneled socket `Fd`.
+pub fn connect_device_port(transport: UsbmuxTransport, device_id: u32, port: u16) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Unix }
+    fails { yastreb.YastrebError }
+{
+    let fd = dial_usbmux_fd(transport)?
+    let req = build_connect_plist(device_id, port)
+    let reply_res: Result<UsbmuxPacket, yastreb.YastrebError> = try {
+        send_packet(fd, 2u32, req)?
+        recv_packet(fd)?
+    }
+    let reply = match move reply_res {
+        .Ok(pkt) => pkt,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let status_res: Result<UsbmuxResult, yastreb.YastrebError> = try parse_result_plist(reply.body)
+    let status = match move status_res {
+        .Ok(st) => st,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    if !status.is_ok() {
+        std.sys.Net.close_quiet(move fd)
+        fail yastreb.YastrebError.transport(
+            "usbmuxd Connect to device_id=$device_id port=$port failed: ${status.error_label()} (code ${status.number})",
+        )
+    }
+    move fd
+}
+
+priv fn ascii_eq_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    for i in 0u64..ab.len() {
+        let ca = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+/// Resolves an attached device by optional `udid` (preferring USB when `udid` is `.None`)
+/// and opens a tunneled `usbmuxd` connection to `port`.
+pub fn connect_udid_port(
+    transport: UsbmuxTransport,
+    udid: Option<str>,
+    port: u16,
+) -> (std.os.Fd, UsbmuxDevice)
+    needs { std.sys.Net, std.sys.Unix }
+    fails { yastreb.YastrebError }
+{
+    let devices = list_devices(transport)?
+    if devices.is_empty() {
+        fail yastreb.YastrebError.not_found("no iOS devices reported by usbmuxd")
+    }
+    let selected: Option<UsbmuxDevice> = .None
+    match udid {
+        .Some(want_udid) => {
+            for dev in devices {
+                if ascii_eq_icase(dev.serial_number, want_udid) {
+                    selected = .Some(dev.clone())
+                    break
+                }
+            }
+            if selected is .None {
+                fail yastreb.YastrebError.not_found("iOS device UDID '$want_udid' not found in usbmuxd device list")
+            }
+        }
+        .None => {
+            // Prefer USB attachment if multiple entries exist.
+            for dev in devices {
+                if ascii_eq_icase(dev.connection_type, "USB") {
+                    selected = .Some(dev.clone())
+                    break
+                }
+            }
+            if selected is .None {
+                selected = .Some(devices[0].clone())
+            }
+        }
+    }
+    let dev = match selected {
+        .Some(d) => d,
+        .None => fail yastreb.YastrebError.not_found("no iOS device selected"),
+    }
+    let fd = connect_device_port(transport, dev.device_id, port)?
+    (move fd, dev)
+}
+
+// ---------------------------------------------------------------------------
+// CoreDevice / pymobiledevice3 Tunnel URI & Endpoint Resolution
+// ---------------------------------------------------------------------------
+
+/// Parsed `pymobiledevice3` developer-service / CoreDevice tunnel descriptor.
+@derive(Eq, Show, std.Json)
+pub struct PymobiledeviceTunnelInfo {
+    pub address: str,
+    pub port: u16,
+    @std.Json(omit_empty: true) pub udid: Option<str> = .None,
+    @std.Json(omit_empty: true) pub rsd_port: Option<u16> = .None,
+    @std.Json(omit_empty: true) pub service: Option<str> = .None,
+}
+
+/// Resolved transport endpoint for connecting to Apple `debugserver` / LLDB stub.
+@derive(Eq, Show)
+pub enum DebugserverEndpoint {
+    Tcp { host: str, port: u16 },
+    Unix { path: str },
+    Usbmux {
+        usbmux_transport: UsbmuxTransport,
+        udid: Option<str>,
+        port: u16,
+    },
+}
+
+priv fn strip_prefix_opt(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) {
+        let tail: view str = s[prefix.len()..s.len()]
+        .Some(tail.to_owned())
+    } else {
+        .None
+    }
+}
+
+priv fn strip_ios_scheme(s: str) -> str {
+    if strip_prefix_opt(s, "ios-lldb:") is .Some(rest) { return rest }
+    if strip_prefix_opt(s, "ios-ips:") is .Some(rest) { return rest }
+    if strip_prefix_opt(s, "ios:") is .Some(rest) { return rest }
+    s.clone()
+}
+
+priv fn parse_host_port_spec(spec: str) -> (str, u16) fails { yastreb.YastrebError } {
+    let trimmed = spec.trim()
+    // Handle bracketed IPv6: `[::1]:1234`
+    if trimmed.starts_with("[") {
+        let close = try { std.text.split_once(trimmed, "]:")? } catch {
+            NotFound { .. } => fail yastreb.YastrebError.parse("invalid IPv6 host:port '$spec'"),
+        }
+        let host_view: view str = close.before[1u64..close.before.len()]
+        let port_u64 = yastreb.parse_u64_auto(close.after)?
+        if port_u64 > 65535u64 {
+            fail yastreb.YastrebError.parse("TCP port out of range: '${close.after}'")
+        }
+        return (host_view.to_owned(), port_u64.to_u16())
+    }
+    let pair = try { std.text.rsplit_once(trimmed, ":")? } catch {
+        NotFound { .. } => fail yastreb.YastrebError.parse("expected host:port in '$spec'"),
+    }
+    let port_u64 = yastreb.parse_u64_auto(pair.after)?
+    if port_u64 > 65535u64 {
+        fail yastreb.YastrebError.parse("TCP port out of range: '${pair.after}'")
+    }
+    (pair.before.clone(), port_u64.to_u16())
+}
+
+priv fn extract_tunnel_obj(obj: std.json.Value, fallback_udid: Option<str>) -> Option<PymobiledeviceTunnelInfo> {
+    let addr_opt = yastreb.json_opt_str(obj, "address")
+    let addr_opt = if addr_opt is .Some(_) { addr_opt } else { yastreb.json_opt_str(obj, "host") }
+    let addr_opt = if addr_opt is .Some(_) { addr_opt } else { yastreb.json_opt_str(obj, "tunnel-address") }
+    let addr_opt = if addr_opt is .Some(_) { addr_opt } else { yastreb.json_opt_str(obj, "rsd_address") }
+
+    let port_opt = yastreb.json_opt_u64(obj, "port")
+    let port_opt = if port_opt is .Some(_) { port_opt } else { yastreb.json_opt_u64(obj, "debugserver_port") }
+    let port_opt = if port_opt is .Some(_) { port_opt } else { yastreb.json_opt_u64(obj, "tunnel-port") }
+    let port_opt = if port_opt is .Some(_) { port_opt } else { yastreb.json_opt_u64(obj, "rsd_port") }
+
+    match (addr_opt, port_opt) {
+        (.Some(address), .Some(port_u64)) => {
+            if port_u64 > 65535u64 { return .None }
+            let udid: Option<str> = match yastreb.json_opt_str(obj, "udid") {
+                .Some(u) => .Some(u),
+                .None => fallback_udid.clone(),
+            }
+            let rsd_port: Option<u16> = match yastreb.json_opt_u64(obj, "rsd_port") {
+                .Some(p) => if p <= 65535u64 { .Some(p.to_u16()) } else { .None },
+                .None => .None,
+            }
+            let service = yastreb.json_opt_str(obj, "service")
+            .Some(PymobiledeviceTunnelInfo {
+                address,
+                port: port_u64.to_u16(),
+                udid,
+                rsd_port,
+                service,
+            })
+        }
+        _ => .None,
+    }
+}
+
+/// Parses `pymobiledevice3` developer-service or `tunneld` JSON metadata into a [[PymobiledeviceTunnelInfo]].
+/// Supports flat objects (`address`/`host`/`tunnel-address` + `port`/`debugserver_port`/`tunnel-port`),
+/// `{"tunnels": [...]}`, and `tunneld` UDID-keyed maps (`{"<udid>": [{"tunnel-address": ..., "tunnel-port": ...}]}`).
+pub fn parse_pymobiledevice3_tunnel_json(text: str) -> PymobiledeviceTunnelInfo fails { yastreb.YastrebError } {
+    let doc = yastreb.parse_json(text)?
+    if extract_tunnel_obj(doc, .None) is .Some(info) {
+        return info
+    }
+    // Check `{"tunnels": [ ... ]}` shape.
+    if doc.get_view("tunnels") is .Some(tunnels_val) {
+        let n = tunnels_val.len()
+        for i in 0u64..n {
+            if tunnels_val.at_view(i) is .Some(entry) {
+                if extract_tunnel_obj(entry, .None) is .Some(info) {
+                    return info
+                }
+            }
+        }
+    }
+    // Check `tunneld` map shape: `{"<udid>": [{ "tunnel-address": "...", "tunnel-port": ... }]}`.
+    match doc {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0u64..n {
+                let k = keys.get(i).clone()
+                let v = values.get(i)
+                if extract_tunnel_obj(v, .Some(k.clone())) is .Some(info) {
+                    return info
+                }
+                if v.is_array() && v.len() > 0u64 {
+                    if v.at_view(0u64) is .Some(first) {
+                        if extract_tunnel_obj(first, .Some(k.clone())) is .Some(info) {
+                            return info
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    fail yastreb.YastrebError.parse("pymobiledevice3 tunnel JSON missing address/port fields")
+}
+
+/// Parses a direct CoreDevice / debugserver endpoint URI:
+/// - `tcp://host:port` or `gdb://host:port`
+/// - `unix:///path/to.sock` or `unix:/path/to.sock`
+/// - `usbmux://<udid>:<port>` (or `usbmux://:<port>` for first attached USB device)
+pub fn parse_endpoint_uri(uri: str, usbmux_socket: Option<str>) -> DebugserverEndpoint fails { yastreb.YastrebError } {
+    let trimmed = uri.trim()
+    let raw = strip_ios_scheme(trimmed)
+    if strip_prefix_opt(raw, "tcp://") is .Some(hp) {
+        let (host, port) = parse_host_port_spec(hp)?
+        return .Tcp { host, port }
+    }
+    if strip_prefix_opt(raw, "gdb://") is .Some(hp) {
+        let (host, port) = parse_host_port_spec(hp)?
+        return .Tcp { host, port }
+    }
+    if strip_prefix_opt(raw, "unix://") is .Some(sp) {
+        if sp.is_empty() {
+            fail yastreb.YastrebError.parse("empty unix socket path in '$uri'")
+        }
+        return .Unix { path: sp }
+    }
+    if strip_prefix_opt(raw, "unix:") is .Some(sp) {
+        if sp.is_empty() {
+            fail yastreb.YastrebError.parse("empty unix socket path in '$uri'")
+        }
+        return .Unix { path: sp }
+    }
+    if strip_prefix_opt(raw, "usbmux://") is .Some(spec) {
+        let pair = try { std.text.rsplit_once(spec, ":")? } catch {
+            NotFound { .. } => fail yastreb.YastrebError.parse("usbmux URI '$uri' must have form usbmux://<udid>:<port>"),
+        }
+        let port_u64 = yastreb.parse_u64_auto(pair.after)?
+        if port_u64 > 65535u64 {
+            fail yastreb.YastrebError.parse("usbmux port out of range: '${pair.after}'")
+        }
+        let udid: Option<str> = if pair.before.trim().is_empty() {
+            .None
+        } else {
+            .Some(pair.before.trim())
+        }
+        let mux_path = match usbmux_socket {
+            .Some(s) => s.clone(),
+            .None => DEFAULT_USBMUX_SOCKET,
+        }
+        return .Usbmux {
+            usbmux_transport: .UnixSocket { path: mux_path },
+            udid,
+            port: port_u64.to_u16(),
+        }
+    }
+    fail yastreb.YastrebError.parse("unrecognized iOS endpoint URI '$uri' (expected tcp://, gdb://, unix:, or usbmux://)")
+}
+
+/// Resolves a [[DebugserverEndpoint]] from a [[yastreb.ProviderConfig]] (handling `tcp://`, `gdb://`,
+/// `unix:`, `usbmux://`, `usb://`, and optional `pymobiledevice3` JSON tunnel descriptors).
+pub fn resolve_endpoint_from_config(config: yastreb.ProviderConfig) -> DebugserverEndpoint
+    needs { std.sys.Fs }
+    fails { yastreb.YastrebError }
+{
+    if config.host is .Some(h) {
+        if config.port is .Some(pt) {
+            return .Tcp { host: h.clone(), port: pt }
+        }
+    }
+
+    // Check if target or evidence_dir references a pymobiledevice3 tunnel JSON file.
+    let target_body = strip_ios_scheme(config.target.trim())
+    if strip_prefix_opt(target_body, "tunnel://") is .Some(tpath) {
+        let json_text = try { std.sys.Fs.read_text(tpath)? } catch {
+            std.sys.IoError { kind, path: p } => fail yastreb.YastrebError.io("failed to read tunnel JSON '$p': $kind"),
+            std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in tunnel JSON at byte $at"),
+        }
+        let info = parse_pymobiledevice3_tunnel_json(json_text)?
+        return .Tcp { host: info.address, port: info.port }
+    }
+    if config.evidence_dir is .Some(ev) {
+        if ev.ends_with(".json") {
+            let json_text = try { std.sys.Fs.read_text(ev)? } catch {
+                std.sys.IoError { kind, path: p } => fail yastreb.YastrebError.io("failed to read tunnel JSON '$p': $kind"),
+                std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in tunnel JSON at byte $at"),
+            }
+            let info = parse_pymobiledevice3_tunnel_json(json_text)?
+            return .Tcp { host: info.address, port: info.port }
+        }
+    }
+
+    // Check comma-separated parts in `config.target` for explicit `tcp://`, `usbmux://`, `unix:`, `port=`, `mux=`.
+    let parts = target_body.split(",")
+    let mux_sock: Option<str> = config.socket_path.clone()
+    let explicit_port: Option<u16> = config.port
+    for part in parts {
+        let p = part.trim()
+        if strip_prefix_opt(p, "mux=") is .Some(ms) {
+            mux_sock = .Some(ms)
+        } else if strip_prefix_opt(p, "port=") is .Some(ps) {
+            let pv = yastreb.parse_u64_auto(ps)?
+            if pv <= 65535u64 { explicit_port = .Some(pv.to_u16()) }
+        }
+    }
+    for part in parts {
+        let p = part.trim()
+        if p.starts_with("tcp://") || p.starts_with("gdb://") || p.starts_with("usbmux://") {
+            return parse_endpoint_uri(p, mux_sock)?
+        }
+        if p.starts_with("unix:") && !p.starts_with("unix://") {
+            return parse_endpoint_uri(p, mux_sock)?
+        }
+    }
+
+    if config.udid is .Some(ud) {
+        let mux_path = mux_sock ?? DEFAULT_USBMUX_SOCKET
+        return .Usbmux {
+            usbmux_transport: .UnixSocket { path: mux_path },
+            udid: .Some(ud.clone()),
+            port: explicit_port ?? DEFAULT_LOCKDOWN_PORT,
+        }
+    }
+
+    if config.socket_path is .Some(sp) {
+        if sp.contains("usbmux") {
+            return .Usbmux {
+                usbmux_transport: .UnixSocket { path: sp.clone() },
+                udid: .None,
+                port: explicit_port ?? DEFAULT_LOCKDOWN_PORT,
+            }
+        }
+        return .Unix { path: sp.clone() }
+    }
+
+    if target_body.starts_with("usb:") || target_body.starts_with("usb://") {
+        return .Usbmux {
+            usbmux_transport: .UnixSocket { path: DEFAULT_USBMUX_SOCKET },
+            udid: .None,
+            port: explicit_port ?? DEFAULT_LOCKDOWN_PORT,
+        }
+    }
+
+    fail yastreb.YastrebError.invalid_argument(
+        "cannot resolve iOS debugserver endpoint from target '${config.target}' (use tcp://host:port, gdb://host:port, unix:/path, usbmux://<udid>:<port>, or an .ips crash report)",
+    )
+}
+
+/// Opens a connected socket descriptor to `endpoint` (TCP, Unix socket, or `usbmuxd` tunnel).
+pub fn open_debugserver_fd(endpoint: DebugserverEndpoint) -> (std.os.Fd, Option<UsbmuxDevice>)
+    needs { std.sys.Net, std.sys.Unix }
+    fails { yastreb.YastrebError }
+{
+    match endpoint {
+        .Tcp { host, port } => {
+            let addr = parse_tcp_socket_addr(host, port)?
+            let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))? } catch {
+                e => fail yastreb.YastrebError.transport("failed to connect to debugserver TCP $host:$port: $e"),
+            }
+            (move fd, .None)
+        }
+        .Unix { path } => {
+            let fd = try { std.sys.Unix.connect(path)? } catch {
+                e => fail yastreb.YastrebError.transport("failed to connect to debugserver unix socket '$path': $e"),
+            }
+            (move fd, .None)
+        }
+        .Usbmux { usbmux_transport, udid, port } => {
+            let (fd, dev) = connect_udid_port(usbmux_transport, udid, port)?
+            (move fd, .Some(dev))
+        }
+    }
+}
