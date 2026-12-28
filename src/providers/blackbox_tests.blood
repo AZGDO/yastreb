@@ -1,0 +1,610 @@
+/// Comprehensive unit and persistence tests for the pure-Blood Blackbox Evidence & Constraint Engine.
+namespace yastreb.providers.blackbox
+
+test "blackbox observation ingestion, auto handles, and anchor synchronization" {
+    let p = BlackboxProvider.new("blackbox:router-uart", yastreb.ArchMeta.x86_64_linux())
+
+    let o1 = p.observe(0x7f8a_1240_c830u64, "crash_pc", 1u64)?
+    assert o1.handle == "@obs_1"
+    assert o1.raw_value == 0x7f8a_1240_c830u64
+    assert o1.canonical_value == 0x7f8a_1240_c830u64
+    assert o1.pointer_flags.is_empty()
+    assert o1.tag == "crash_pc"
+    assert o1.run == 1u64
+    assert o1.confidence == .ObservedRaw
+    assert o1.effective_space() == .RuntimeVa
+    assert o1.page_offset(PAGE_SIZE_4K) == 0x830u64
+    assert o1.page_base(PAGE_SIZE_4K) == 0x7f8a_1240_c000u64
+
+    let o2 = p.observe_with_options(
+        .Some("@custom_gva"),
+        0xffff_8880_0012_3450u64,
+        "kernel_ptr",
+        1u64,
+        "uart_dump",
+        "panic frame",
+        .Some(.Gva),
+    )?
+    assert o2.handle == "@custom_gva"
+    assert o2.effective_space() == .Gva
+    assert o2.provenance == "uart_dump"
+    assert o2.note == "panic frame"
+
+    // Synchronized anchor matches observation metadata.
+    let anc1 = match p.get_anchor("@obs_1") {
+        .Some(a) => a,
+        .None => fail yastreb.YastrebError.not_found("missing @obs_1 anchor"),
+    }
+    assert anc1.epoch == 1u64
+    assert anc1.canonical_value == 0x7f8a_1240_c830u64
+    assert anc1.confidence == .ObservedRaw
+    assert anc1.run == .Some("1")
+    assert anc1.tag == .Some("crash_pc")
+
+    // Duplicate handle is rejected cleanly.
+    let dup: Result<Observation, yastreb.YastrebError> = try p.observe_with_options(
+        .Some("@custom_gva"),
+        0x7f8a_1240_0000u64,
+        "dup",
+        1u64,
+        "test",
+        "",
+        .None,
+    )
+    assert dup is .Err(yastreb.YastrebError { code: .InvalidArgumentError, .. })
+
+    // Invalid handle syntax is rejected cleanly.
+    let bad: Result<Observation, yastreb.YastrebError> = try p.observe_with_options(
+        .Some("@bad handle!"),
+        0x7f8a_1240_0000u64,
+        "bad",
+        1u64,
+        "test",
+        "",
+        .None,
+    )
+    assert bad is .Err(yastreb.YastrebError { code: .InvalidArgumentError, .. })
+    assert p.list_observations().len() == 2u64
+    assert p.list_observations_for_run(1u64).len() == 2u64
+    assert p.list_anchors().len() == 2u64
+}
+
+test "blackbox cross-run page-offset invariant detector (4KB spec example and inconsistency)" {
+    let p = BlackboxProvider.new("blackbox:spec-case", yastreb.ArchMeta.x86_64_linux())
+
+    // Exact spec example:
+    // @obs_1 = 0x7f8a1240c830 (--tag "crash_pc" --run 1)
+    // @obs_2 = 0x7f8a12400140 (--tag "stack_ret" --run 1)
+    // @obs_3 = 0x7f910420c830 (--tag "crash_pc" --run 2)
+    let o1 = p.observe(0x7f8a_1240_c830u64, "crash_pc", 1u64)?
+    let o2 = p.observe(0x7f8a_1240_0140u64, "stack_ret", 1u64)?
+    let o3 = p.observe(0x7f91_0420_c830u64, "crash_pc", 2u64)?
+    assert o1.handle == "@obs_1"
+    assert o2.handle == "@obs_2"
+    assert o3.handle == "@obs_3"
+
+    let invs = p.detect_invariants()?
+    assert invs.len() == 1u64
+    let inv = invs[0u64]
+    assert inv.tag == "crash_pc"
+    assert inv.page_offset == 0x830u64
+    assert inv.page_offset_hex == "0x830"
+    assert inv.page_size == 4096u64
+    assert inv.run_count == 2u64
+    assert inv.runs == [1u64, 2u64]
+    assert inv.handles == ["@obs_1", "@obs_3"]
+    assert inv.is_consistent == true
+    assert inv.invariant_tag == "consistent_across_runs(n=2)"
+    assert inv.confidence == .ObservedRaw
+
+    // Single-run tag has no cross-run invariant yet.
+    assert p.detect_invariants_for_tag("stack_ret")? is .None
+
+    // Adding a 3rd consistent run upgrades tag to n=3.
+    let _ = p.observe(0x7f00_9910_5830u64, "crash_pc", 3u64)?
+    let inv3 = match p.detect_invariants_for_tag("crash_pc")? {
+        .Some(v) => v,
+        .None => fail yastreb.YastrebError.not_found("expected crash_pc invariant"),
+    }
+    assert inv3.is_consistent == true
+    assert inv3.run_count == 3u64
+    assert inv3.invariant_tag == "consistent_across_runs(n=3)"
+
+    // Inconsistent page offsets across runs are flagged explicitly.
+    let _ = p.observe(0x7f8a_1240_0123u64, "heap_buf", 1u64)?
+    let _ = p.observe(0x7f91_0420_0456u64, "heap_buf", 2u64)?
+    let bad_inv = match p.detect_invariants_for_tag("heap_buf")? {
+        .Some(v) => v,
+        .None => fail yastreb.YastrebError.not_found("expected heap_buf invariant"),
+    }
+    assert bad_inv.is_consistent == false
+    assert bad_inv.invariant_tag == "inconsistent_across_runs"
+    assert bad_inv.observed_offsets == [0x123u64, 0x456u64]
+}
+
+test "blackbox 16KB page-size mode for invariants and region rounding" {
+    let p = BlackboxProvider.with_arch("blackbox:ios-device", .Arm64e, PAGE_SIZE_16K)?
+    assert p.page_size == 0x4000u64
+
+    // Same 16KB page offset (0x3830) across two runs.
+    let _ = p.observe(0x0000_0001_0420_f830u64, "fault_pc", 1u64)?
+    let _ = p.observe(0x0000_0001_0840_b830u64, "fault_pc", 2u64)?
+    let inv_ok = match p.detect_invariants_for_tag("fault_pc")? {
+        .Some(v) => v,
+        .None => fail yastreb.YastrebError.not_found("missing fault_pc invariant"),
+    }
+    assert inv_ok.page_size == 0x4000u64
+    assert inv_ok.page_offset == 0x3830u64
+    assert inv_ok.page_offset_hex == "0x3830"
+    assert inv_ok.is_consistent == true
+    assert inv_ok.invariant_tag == "consistent_across_runs(n=2)"
+
+    // Addresses sharing 4KB offset (0x830) but DIFFERENT 16KB offsets (0x830 vs 0x1830):
+    // must be flagged inconsistent under 16KB pages!
+    let _ = p.observe(0x0000_0001_0420_c830u64, "subpage_ptr", 1u64)?
+    let _ = p.observe(0x0000_0001_0840_d830u64, "subpage_ptr", 2u64)?
+    let inv_16k = match p.detect_invariants_for_tag("subpage_ptr")? {
+        .Some(v) => v,
+        .None => fail yastreb.YastrebError.not_found("missing subpage_ptr invariant"),
+    }
+    assert inv_16k.is_consistent == false
+    assert inv_16k.invariant_tag == "inconsistent_across_runs"
+    assert inv_16k.observed_offsets == [0x830u64, 0x1830u64]
+
+    // Switching to 4KB pages makes those two subpage_ptr observations consistent (0x830).
+    p.set_page_size(PAGE_SIZE_4K)?
+    let inv_4k = match p.detect_invariants_for_tag("subpage_ptr")? {
+        .Some(v) => v,
+        .None => fail yastreb.YastrebError.not_found("missing subpage_ptr 4k invariant"),
+    }
+    assert inv_4k.is_consistent == true
+    assert inv_4k.page_offset == 0x830u64
+
+    // Switching back to 16KB pages checks 16KB region rounding.
+    p.set_page_size(PAGE_SIZE_16K)?
+    let r1 = p.infer_regions_for_run(1u64)?
+    assert r1.len() == 1u64
+    // Observations in run 1: 0x10420c830 and 0x10420f830 -> both lie in 16KB page [0x10420c000 .. >=0x104210000]
+    assert r1[0u64].start == 0x0000_0001_0420_c000u64
+    assert r1[0u64].end == 0x0000_0001_0421_0000u64
+    assert r1[0u64].range_label == "[0x10420c000 .. >=0x104210000]"
+
+    // Non-power-of-two page_size is rejected.
+    let bad_ps: Result<BlackboxProvider, yastreb.YastrebError> = try BlackboxProvider.with_arch("bad", .Arm64, 3000u64)
+    assert bad_ps is .Err(yastreb.YastrebError { code: .InvalidArgumentError, .. })
+}
+
+test "blackbox intra-run exact signed delta and cross-run EPOCH_MISMATCH_ERROR" {
+    let p = BlackboxProvider.new("blackbox:delta-spec", yastreb.ArchMeta.x86_64_linux())
+
+    let _ = p.observe(0x7f8a_1240_c830u64, "crash_pc", 1u64)?
+    let _ = p.observe(0x7f8a_1240_0140u64, "stack_ret", 1u64)?
+    let _ = p.observe(0x7f91_0420_c830u64, "crash_pc", 2u64)?
+
+    // Positive intra-run delta: @obs_1 - @obs_2 == +0xc6f0
+    let d_pos = p.delta_between("@obs_1", "@obs_2")?
+    assert d_pos.delta == 0xc6f0i64
+    assert d_pos.delta_hex == "+0xc6f0"
+    assert d_pos.abs_delta == 0xc6f0u64
+    assert d_pos.run == 1u64
+    assert d_pos.confidence == .ObservedRaw
+
+    // Negative intra-run delta: @obs_2 - @obs_1 == -0xc6f0
+    let d_neg = p.delta_between("@obs_2", "@obs_1")?
+    assert d_neg.delta == -0xc6f0i64
+    assert d_neg.delta_hex == "-0xc6f0"
+    assert d_neg.abs_delta == 0xc6f0u64
+
+    // Cross-run subtraction MUST hard-fail with EPOCH_MISMATCH_ERROR!
+    let cross: Result<ObservationDelta, yastreb.YastrebError> = try p.delta_between("@obs_1", "@obs_3")
+    match cross {
+        .Err(e) => {
+            assert e.code == .EpochMismatchError
+            assert e.code.as_str() == "EPOCH_MISMATCH_ERROR"
+            assert e.expected == .Some("1")
+            assert e.actual == .Some("2")
+        }
+        .Ok(_) => fail yastreb.YastrebError.verification_failed("cross-run subtraction should have failed"),
+    }
+
+    // Space mismatch within same run fails with SPACE_MISMATCH_ERROR.
+    let _ = p.observe_with_options(.Some("@gpa_1"), 0x4000_1000u64, "phys", 1u64, "test", "", .Some(.Gpa))?
+    let sp_err: Result<ObservationDelta, yastreb.YastrebError> = try p.delta_between("@obs_1", "@gpa_1")
+    assert sp_err is .Err(yastreb.YastrebError { code: .SpaceMismatchError, .. })
+
+    // Derive an offset from an observed handle.
+    let derived = p.derive_offset("@obs_1", 0x20i64)?
+    assert derived.canonical_value == 0x7f8a_1240_c850u64
+    assert derived.epoch == 1u64
+    assert derived.confidence == .ObservedRaw
+}
+
+test "blackbox pointer clustering into inferred anonymous regions and get_memory_map" {
+    let p = BlackboxProvider.new("blackbox:cluster-spec", yastreb.ArchMeta.x86_64_linux())
+
+    // Spec clustering example: 0x7f8a12400140 and 0x7f8a1240c830 -> [0x7f8a12400000 .. >=0x7f8a1240d000]
+    let _ = p.observe(0x7f8a_1240_c830u64, "crash_pc", 1u64)?
+    let _ = p.observe(0x7f8a_1240_0140u64, "stack_ret", 1u64)?
+    // Distant stack region in same run -> separate anon_region_1
+    let _ = p.observe(0x7ffd_1000_2080u64, "sp", 1u64)?
+    // Run 2 observation -> never merged with run 1 -> anon_region_2
+    let _ = p.observe(0x7f91_0420_c830u64, "crash_pc", 2u64)?
+
+    let inferred = p.infer_regions()?
+    assert inferred.len() == 3u64
+
+    let r0 = inferred[0u64]
+    assert r0.name == "anon_region_0"
+    assert r0.tag == "inferred_bound:anon_region_0"
+    assert r0.run == 1u64
+    assert r0.start == 0x7f8a_1240_0000u64
+    assert r0.end == 0x7f8a_1240_d000u64
+    assert r0.range_label == "[0x7f8a12400000 .. >=0x7f8a1240d000]"
+    assert r0.observation_count == 2u64
+    assert r0.handles == ["@obs_2", "@obs_1"]
+    assert r0.confidence == .InferredBound
+
+    let r1 = inferred[1u64]
+    assert r1.name == "anon_region_1"
+    assert r1.tag == "inferred_bound:anon_region_1"
+    assert r1.run == 1u64
+    assert r1.start == 0x7ffd_1000_2000u64
+    assert r1.end == 0x7ffd_1000_3000u64
+
+    let r2 = inferred[2u64]
+    assert r2.name == "anon_region_2"
+    assert r2.tag == "inferred_bound:anon_region_2"
+    assert r2.run == 2u64
+    assert r2.start == 0x7f91_0420_c000u64
+    assert r2.end == 0x7f91_0420_d000u64
+
+    // get_memory_map() exposes inferred regions with InferredBound confidence.
+    let mem_map = p.get_memory_map()?
+    assert mem_map.len() == 3u64
+    assert mem_map[0u64].start == 0x7f8a_1240_0000u64
+    assert mem_map[0u64].end == 0x7f8a_1240_d000u64
+    assert mem_map[0u64].tag == .Some("inferred_bound:anon_region_0")
+    assert mem_map[0u64].confidence == .InferredBound
+
+    // classify_address maps an interior address into anon_region_0 with InferredBound confidence.
+    let cls = p.classify_address(.RuntimeVa, 0x7f8a_1240_5000u64)?
+    assert cls.mapped == true
+    assert cls.module == .Some("anon_region_0")
+    assert cls.confidence == .InferredBound
+
+    // Narrowing cluster_window splits 0x7f8a12400140 and 0x7f8a1240c830 (gap 0xc6f0 > 0x4000).
+    p.set_cluster_window(0x4000u64)?
+    let split_r1 = p.infer_regions_for_run(1u64)?
+    assert split_r1.len() == 3u64
+}
+
+test "blackbox ARM64e PAC and AArch64 TBI auto-stripping on observations" {
+    let p = BlackboxProvider.new("blackbox:iphone-arm64e", yastreb.ArchMeta.arm64e_ios())
+
+    // Signed ARM64e user pointers from spec:
+    // 0x804200018a2144b0 -> 0x000000018a2144b0
+    // 0x9c21000180042100 -> 0x0000000180042100
+    let o1 = p.observe(0x8042_0001_8a21_44b0u64, "objc_call", 1u64)?
+    assert o1.raw_value == 0x8042_0001_8a21_44b0u64
+    assert o1.canonical_value == 0x0000_0001_8a21_44b0u64
+    assert o1.pointer_flags.has(.Arm64ePacStripped)
+    assert o1.pointer_flags.has(.Aarch64TbiStripped)
+    assert !o1.pointer_flags.has(.KernelSignExtended)
+
+    let o2 = p.observe(0x9c21_0001_8004_2100u64, "dispatch_fn", 1u64)?
+    assert o2.raw_value == 0x9c21_0001_8004_2100u64
+    assert o2.canonical_value == 0x0000_0001_8004_2100u64
+    assert o2.pointer_flags.has(.Arm64ePacStripped)
+
+    // Signed ARM64e kernel pointer (bit 55 == 1): sign-extends upper bits to 0xffff...
+    let okern = p.observe(0xa5c3_fff0_1234_5678u64, "kern_pc", 1u64)?
+    assert okern.raw_value == 0xa5c3_fff0_1234_5678u64
+    assert okern.canonical_value == 0xffff_fff0_1234_5678u64
+    assert okern.pointer_flags.has(.Arm64ePacStripped)
+    assert okern.pointer_flags.has(.KernelSignExtended)
+
+    // Clean canonical ARM64e pointer stays untouched with empty pointer_flags.
+    let oclean = p.observe(0x0000_0001_8a21_44b0u64, "clean_ptr", 1u64)?
+    assert oclean.canonical_value == 0x0000_0001_8a21_44b0u64
+    assert oclean.pointer_flags.is_empty()
+
+    // Intra-run delta between PAC-signed pointers computes canonical delta cleanly!
+    let o_same = p.observe(0x4120_0001_8a21_0000u64, "base_hint", 1u64)?
+    assert o_same.canonical_value == 0x0000_0001_8a21_0000u64
+    let d = p.delta_between(o1.handle, o_same.handle)?
+    assert d.delta == 0x44b0i64
+    assert d.delta_hex == "+0x44b0"
+
+    // Cross-run invariant works across different PAC signatures for the same function!
+    let o1_run2 = p.observe(0x3719_0001_9241_44b0u64, "objc_call", 2u64)?
+    assert o1_run2.canonical_value == 0x0000_0001_9241_44b0u64
+    let inv = match p.detect_invariants_for_tag("objc_call")? {
+        .Some(v) => v,
+        .None => fail yastreb.YastrebError.not_found("missing objc_call invariant"),
+    }
+    assert inv.is_consistent == true
+    assert inv.page_offset == 0x4b0u64
+    assert inv.invariant_tag == "consistent_across_runs(n=2)"
+
+    // Non-PAC AArch64 Linux strips only TBI top byte (bits 63..56).
+    let p_arm64 = BlackboxProvider.new("blackbox:linux-arm64", yastreb.ArchMeta.arm64_linux())
+    let tbi_obs = p_arm64.observe(0xb400_5555_5555_4830u64, "hwasan_ptr", 1u64)?
+    assert tbi_obs.canonical_value == 0x0000_5555_5555_4830u64
+    assert tbi_obs.pointer_flags.has(.Aarch64TbiStripped)
+    assert !tbi_obs.pointer_flags.has(.Arm64ePacStripped)
+
+    // Verify normalize_blackbox_pointer emits helpful info nudge.
+    let norm = normalize_blackbox_pointer(0x8042_0001_8a21_44b0u64, yastreb.ArchMeta.arm64e_ios(), .None)
+    assert norm.modified == true
+    assert norm.nudge is .Some(_)
+}
+
+test "blackbox anti-hallucination gate UNGROUNDED_BLACKBOX_LITERAL and hypothesis downgrade" {
+    let p = BlackboxProvider.new("blackbox:strict-gate", yastreb.ArchMeta.x86_64_linux())
+    let o1 = p.observe(0x7f8a_1240_c830u64, "crash_pc", 1u64)?
+
+    // Literals <= 0x1000 are permitted as small offsets.
+    let small0 = p.check_literal_grounding(0u64, .None, false)?
+    assert small0.grounded == true
+    assert small0.is_offset == true
+    assert small0.is_hypothesis == false
+
+    let boundary = p.check_literal_grounding(0x1000u64, .None, false)?
+    assert boundary.grounded == true
+    assert boundary.is_offset == true
+
+    // Raw literal > 0x1000 without observed derivation or --hypothesis MUST fail UNGROUNDED_BLACKBOX_LITERAL.
+    let just_over: Result<GroundingDecision, yastreb.YastrebError> = try p.check_literal_grounding(0x1001u64, .None, false)
+    assert just_over is .Err(yastreb.YastrebError { code: .UngroundedBlackboxLiteral, .. })
+
+    let guessed: Result<GroundingDecision, yastreb.YastrebError> = try p.check_literal_str_grounding("0x7f8a12400000", .None, false)
+    match guessed {
+        .Err(e) => {
+            assert e.code == .UngroundedBlackboxLiteral
+            assert e.code.as_str() == "UNGROUNDED_BLACKBOX_LITERAL"
+            assert e.hint is .Some(_)
+        }
+        .Ok(_) => fail yastreb.YastrebError.verification_failed("expected UNGROUNDED_BLACKBOX_LITERAL"),
+    }
+
+    // With is_hypothesis == true (--hypothesis), allowed as untested Hypothesis with warning nudge.
+    let hyp = p.check_literal_grounding(0x7f8a_1240_0000u64, .None, true)?
+    assert hyp.grounded == false
+    assert hyp.is_hypothesis == true
+    assert hyp.confidence == .Hypothesis
+    assert hyp.nudge is .Some(_)
+
+    // Derived from an observed handle is grounded at ObservedRaw.
+    let derived = p.check_literal_grounding(0x7f8a_1240_c840u64, .Some(o1.handle), false)?
+    assert derived.grounded == true
+    assert derived.is_hypothesis == false
+    assert derived.confidence == .ObservedRaw
+    assert derived.derived_from == .Some("@obs_1")
+
+    // Referencing a nonexistent handle without --hypothesis fails UNGROUNDED_BLACKBOX_LITERAL.
+    let ghost: Result<GroundingDecision, yastreb.YastrebError> = try p.check_literal_grounding(0x7f8a_1240_c840u64, .Some("@obs_999"), false)
+    assert ghost is .Err(yastreb.YastrebError { code: .UngroundedBlackboxLiteral, .. })
+
+    // register_hypothesis records an explicit @hyp_1 anchor without polluting inferred regions.
+    let rec = p.register_hypothesis(0x5555_0000_0000u64, "guessed_base", 1u64, "pie guess")?
+    assert rec.anchor.handle == "@hyp_1"
+    assert rec.anchor.confidence == .Hypothesis
+    assert !rec.nudge.is_empty()
+    assert p.list_observations().len() == 1u64
+    assert p.infer_regions()?.len() == 1u64
+
+    // Grounding check derived from @hyp_1 preserves Confidence.Hypothesis.
+    let from_hyp = p.check_literal_grounding(0x5555_0000_0100u64, .Some("@hyp_1"), false)?
+    assert from_hyp.confidence == .Hypothesis
+    assert from_hyp.is_hypothesis == true
+    assert from_hyp.nudge is .Some(_)
+}
+
+test "blackbox JSON evidence persistence round-trip across CLI invocations (MemFs)" {
+    provide { std.sys.MemFs } {
+        // Invocation 1: directory-based evidence_dir accumulates run 1 observations.
+        let cfg = yastreb.parse_target_uri("blackbox:/cases/router_crash")?
+        let p1 = BlackboxProvider.from_config(cfg)?
+        p1.set_arch(yastreb.ArchMeta.arm64e_ios())?
+        p1.set_cluster_window(0x0080_0000u64)?
+        p1.set_pac_mask(0xffff_0000_0000_0000u64)
+
+        let _ = p1.observe(0x8042_0001_8a21_c830u64, "crash_pc", 1u64)?
+        let _ = p1.observe(0x0000_0001_8a21_0140u64, "stack_ret", 1u64)?
+        let saved_path = p1.save_evidence(.None)?
+        assert saved_path == "/cases/router_crash/blackbox-evidence.json"
+
+        // Invocation 2: fresh BlackboxProvider.from_config auto-loads persisted JSON and appends run 2!
+        let p2 = BlackboxProvider.from_config(cfg)?
+        assert p2.arch.arch == .Arm64e
+        assert p2.page_size == PAGE_SIZE_16K
+        assert p2.cluster_window == 0x0080_0000u64
+        assert p2.pac_mask_override == .Some(0xffff_0000_0000_0000u64)
+        assert p2.list_observations().len() == 2u64
+
+        let o3 = p2.observe(0x9c21_0001_9241_c830u64, "crash_pc", 2u64)?
+        assert o3.handle == "@obs_3"
+        assert o3.canonical_value == 0x0000_0001_9241_c830u64
+        let _ = p2.save_evidence(.None)?
+
+        // Invocation 3: reload into standalone JSON file check + verify invariants and regions survived!
+        let standalone_path = "/cases/export.json"
+        let written = p2.save_evidence(.Some(standalone_path.clone()))?
+        assert written == standalone_path
+
+        let p3 = BlackboxProvider.new("blackbox:reloaded", yastreb.ArchMeta.x86_64_linux())
+        let loaded_count = p3.load_evidence(.Some(standalone_path.clone()))?
+        assert loaded_count == 3u64
+        assert p3.page_size == PAGE_SIZE_16K
+
+        let invs = p3.detect_invariants()?
+        assert invs.len() == 1u64
+        assert invs[0u64].page_offset == 0x830u64
+        assert invs[0u64].invariant_tag == "consistent_across_runs(n=2)"
+
+        let d = p3.delta_between("@obs_1", "@obs_2")?
+        assert d.delta == 0xc6f0i64
+        assert p3.get_memory_map()?.len() == 2u64
+    }
+}
+
+test "blackbox JSON evidence persistence round-trip on real disk TempDir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "yastreb-bb")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let ev_file = std.path.join(dir.path(), "session.json")
+        let cfg = yastreb.ProviderConfig {
+            kind: .Blackbox,
+            target: "blackbox:$ev_file",
+            evidence_dir: .Some(ev_file.clone()),
+        }
+        let p1 = BlackboxProvider.from_config(cfg)?
+        let _ = p1.observe(0x7f8a_1240_c830u64, "crash_pc", 1u64)?
+        let _ = p1.save_evidence(.None)?
+
+        let p2 = BlackboxProvider.from_config(cfg)?
+        assert p2.list_observations().len() == 1u64
+        assert p2.list_observations()[0u64].canonical_value == 0x7f8a_1240_c830u64
+    }
+}
+
+test "blackbox UART and crash log text ingestion with auto-tags and cross-run invariants" {
+    let p = BlackboxProvider.new("blackbox:uart-logs", yastreb.ArchMeta.x86_64_linux())
+
+    let run1_log = "[0.120] kernel panic: err=0x0 flags=0x4\n[0.121] pc=0x7f8a1240c830 lr=0x7f8a12400140 sp=0x7ffd10002080\n[0.122] fault at 0x7f8a1240c840\n[0.123] Backtrace frame #0: 0x7f8a1240c830\n0x7f8a12401000 0x7f8a12402000\n"
+    let obs_r1 = p.ingest_log_text(run1_log, 1u64)?
+    // err=0x0 and flags=0x4 (<= 0x1000) are skipped; 7 real pointers are ingested.
+    assert obs_r1.len() == 7u64
+    assert obs_r1[0u64].tag == "pc"
+    assert obs_r1[0u64].canonical_value == 0x7f8a_1240_c830u64
+    assert obs_r1[1u64].tag == "lr"
+    assert obs_r1[1u64].canonical_value == 0x7f8a_1240_0140u64
+    assert obs_r1[2u64].tag == "sp"
+    assert obs_r1[2u64].canonical_value == 0x7ffd_1000_2080u64
+    assert obs_r1[3u64].tag == "fault"
+    assert obs_r1[3u64].canonical_value == 0x7f8a_1240_c840u64
+    assert obs_r1[4u64].tag == "frame_0"
+    assert obs_r1[5u64].tag == "log_line_5"
+    assert obs_r1[6u64].tag == "log_line_5_1"
+
+    // Register values extracted from crash logs populate registers snapshot.
+    assert p.registers.pc() == .Some(0x7f8a_1240_c830u64)
+    assert p.registers.sp() == .Some(0x7ffd_1000_2080u64)
+    assert p.registers.lr() == .Some(0x7f8a_1240_0140u64)
+
+    // Ingest run 2 log with ASLR shift and verify automatic cross-run page-offset invariance!
+    let run2_log = "[0.210] pc=0x7f910420c830 lr=0x7f9104200140\n"
+    let obs_r2 = p.ingest_log_text(run2_log, 2u64)?
+    assert obs_r2.len() == 2u64
+
+    let pc_inv = match p.detect_invariants_for_tag("pc")? {
+        .Some(v) => v,
+        .None => fail yastreb.YastrebError.not_found("missing pc invariant"),
+    }
+    assert pc_inv.is_consistent == true
+    assert pc_inv.page_offset == 0x830u64
+    assert pc_inv.invariant_tag == "consistent_across_runs(n=2)"
+
+    let lr_inv = match p.detect_invariants_for_tag("lr")? {
+        .Some(v) => v,
+        .None => fail yastreb.YastrebError.not_found("missing lr invariant"),
+    }
+    assert lr_inv.is_consistent == true
+    assert lr_inv.page_offset == 0x140u64
+
+    // ARM64e crash log auto-strips PAC bits during ingestion.
+    let p_ios = BlackboxProvider.new("blackbox:ios-log", yastreb.ArchMeta.arm64e_ios())
+    let ios_obs = p_ios.ingest_log_text("x0: 0x804200018a2144b0 pc: 0x9c21000180042100", 1u64)?
+    assert ios_obs.len() == 2u64
+    assert ios_obs[0u64].canonical_value == 0x0000_0001_8a21_44b0u64
+    assert ios_obs[0u64].pointer_flags.has(.Arm64ePacStripped)
+    assert ios_obs[1u64].canonical_value == 0x0000_0001_8004_2100u64
+}
+
+test "blackbox RuntimeProvider enum dispatch compatibility" {
+    provide { std.sys.Host } {
+        let cfg = yastreb.parse_target_uri("blackbox:arm64e-case")?
+        let rp = yastreb.open_provider(cfg)?
+        assert rp.kind() == .Blackbox
+
+        let arch = rp.get_arch_meta()?
+        assert arch.arch == .Arm64e
+        assert arch.page_size == PAGE_SIZE_16K
+
+        let id = rp.get_target_identity()?
+        assert id.provider_kind == "blackbox"
+        assert id.arch == .Arm64e
+
+        assert rp.get_memory_map()?.is_empty()
+        assert rp.get_modules()?.is_empty()
+        let regs = rp.get_registers()?
+        assert regs.arch == .Arm64e
+
+        let snap = rp.capture_snapshot(1u64)?
+        assert snap.epoch == 1u64
+        assert snap.provider_kind == "blackbox"
+
+        let rd: Result<Vec<u8>, yastreb.YastrebError> = try rp.read_bytes(.RuntimeVa, 0x1_0000_0000u64, 4u64)
+        assert rd is .Err(yastreb.YastrebError { code: .UnmappedAddressError, .. })
+    }
+}
+
+test "blackbox translate with PAC stripping and custom PAC mask override" {
+    let p = BlackboxProvider.new("blackbox:pac-translate", yastreb.ArchMeta.arm64e_ios())
+    let _ = p.observe(0x8042_0001_8a21_44b0u64, "objc_msg", 1u64)?
+
+    // Identity runtime_va translation strips PAC bits and classifies inside inferred anon_region_0.
+    let tr = p.translate(.RuntimeVa, .RuntimeVa, 0x8042_0001_8a21_44b0u64)?
+    assert tr.output_value == 0x0000_0001_8a21_44b0u64
+    assert tr.mapped == true
+    assert tr.page_size == PAGE_SIZE_16K
+    assert tr.confidence == .InferredBound
+    assert tr.module == .Some("anon_region_0")
+    assert tr.pointer_flags.has(.Arm64ePacStripped)
+
+    // Custom 39-bit VA PAC mask (e.g. NT_ARM_PAC_MASK = 0xffffff8000000000).
+    let p39 = BlackboxProvider.new("blackbox:arm64-va39", yastreb.ArchMeta.arm64_linux())
+    p39.set_pac_mask(0xffff_ff80_0000_0000u64)
+    let o39 = p39.observe(0x5210_0080_1234_5678u64, "va39_ptr", 1u64)?
+    assert o39.canonical_value == 0x0000_0000_1234_5678u64
+    assert o39.pointer_flags.has(.Arm64ePacStripped)
+}
+
+test "blackbox edge cases: empty state, page boundary, u64 saturation, overflow errors, bad JSON" {
+    let empty = BlackboxProvider.new("blackbox:empty", yastreb.ArchMeta.x86_64_linux())
+    assert empty.detect_invariants()?.is_empty()
+    assert empty.infer_regions()?.is_empty()
+    assert empty.get_memory_map()?.is_empty()
+
+    // Exact page-aligned observation still yields a 1-page region [start .. >=start+page_size].
+    let _ = empty.observe(0x7f8a_1240_c000u64, "aligned_pc", 1u64)?
+    let regs = empty.infer_regions()?
+    assert regs.len() == 1u64
+    assert regs[0u64].start == 0x7f8a_1240_c000u64
+    assert regs[0u64].end == 0x7f8a_1240_d000u64
+
+    // Address near u64::MAX saturates end cleanly without trapping overflow.
+    let hi = empty.observe(0xffff_ffff_ffff_f800u64, "hi_kern", 1u64)?
+    let lo = empty.observe(0x0000_0000_0000_2000u64, "lo_user", 1u64)?
+    let all_regs = empty.infer_regions()?
+    assert all_regs[all_regs.len() - 1u64].end == std.u64.MAX
+
+    // Delta exceeding i64::MAX fails cleanly with OverflowError instead of trapping.
+    let ov_delta: Result<ObservationDelta, yastreb.YastrebError> = try empty.delta_between(hi.handle, lo.handle)
+    assert ov_delta is .Err(yastreb.YastrebError { code: .OverflowError, .. })
+
+    // derive_offset underflow & overflow fail cleanly with OverflowError.
+    let under: Result<yastreb.Anchor, yastreb.YastrebError> = try empty.derive_offset(lo.handle, -0x5000i64)
+    assert under is .Err(yastreb.YastrebError { code: .OverflowError, .. })
+    let over: Result<yastreb.Anchor, yastreb.YastrebError> = try empty.derive_offset(hi.handle, 0x1000i64)
+    assert over is .Err(yastreb.YastrebError { code: .OverflowError, .. })
+
+    // Malformed evidence JSON fails cleanly with ParseError.
+    let bad_json: Result<(), yastreb.YastrebError> = try empty.apply_evidence_json("{not valid json")
+    assert bad_json is .Err(yastreb.YastrebError { code: .ParseError, .. })
+
+    // Missing evidence_dir fails cleanly on resolve_evidence_path.
+    let no_path: Result<str, yastreb.YastrebError> = try empty.resolve_evidence_path(.None)
+    assert no_path is .Err(yastreb.YastrebError { code: .InvalidArgumentError, .. })
+}

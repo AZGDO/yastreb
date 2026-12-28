@@ -1,44 +1,1450 @@
-/// Blackbox evidence engine provider (grounded offline dumps, crashlogs, vmmap, /proc maps, binaries).
-/// Enforces `UNGROUNDED_BLACKBOX_LITERAL` when ungrounded numeric literals are supplied without evidence.
+/// Blackbox Evidence & Constraint Engine (100% pure Blood, zero external dependencies).
+///
+/// Supports coordinate-grounded analysis when no binary, symbols, or live memory read channel
+/// are available:
+/// - Observation ingestion (`observe`, `observe_with_options`) with automatic ARM64e PAC /
+///   AArch64 TBI stripping preserving both `raw_value` and `canonical_value`, synced into `Anchor`s
+/// - Cross-run page-offset invariant detection (`detect_invariants`) over 4KB / 16KB pages
+/// - Intra-run exact signed deltas (`delta_between`) with hard `EPOCH_MISMATCH_ERROR` cross-run guard
+/// - Pointer clustering into page-aligned inferred anonymous regions (`infer_regions` / `get_memory_map`)
+/// - Hard anti-hallucination gate (`check_literal_grounding`) enforcing `UNGROUNDED_BLACKBOX_LITERAL`
+///   and explicit `--hypothesis` downgrade to `Confidence.Hypothesis`
+/// - Raw UART / crash / telemetry log pointer ingestion (`ingest_log_text`)
+/// - Deterministic JSON persistence (`save_evidence` / `load_evidence`) across CLI invocations
 namespace yastreb.providers.blackbox
+
+pub const BLACKBOX_SCHEMA_VERSION: u64 = 1u64
+pub const DEFAULT_CLUSTER_WINDOW: u64 = 0x0100_0000u64 // 16 MiB
+pub const LITERAL_OFFSET_MAX: u64 = 0x1000u64          // <= 4KB allowed as literal offsets
+pub const EVIDENCE_FILENAME: str = "blackbox-evidence.json"
+pub const PAGE_SIZE_4K: u64 = 4096u64
+pub const PAGE_SIZE_16K: u64 = 16384u64
+
+// ---------------------------------------------------------------------------
+// Core Blackbox Evidence & Analysis Types
+// ---------------------------------------------------------------------------
+
+/// Result of normalizing a raw observed pointer according to target arch capabilities (PAC/TBI).
+@derive(Eq, Show, std.Json)
+pub struct NormalizedBlackboxPointer {
+    pub raw_value: u64,
+    pub canonical_value: u64,
+    pub pointer_flags: yastreb.PointerFlags = yastreb.PointerFlags.none(),
+    pub modified: bool = false,
+    @std.Json(omit_empty: true) pub nudge: Option<str> = .None,
+}
+
+/// One raw runtime pointer observation captured in blackbox mode for a specific execution run.
+@derive(Eq, Show, std.Json)
+pub struct Observation {
+    pub handle: str,
+    pub raw_value: u64,
+    pub canonical_value: u64,
+    pub pointer_flags: yastreb.PointerFlags = yastreb.PointerFlags.none(),
+    pub tag: str,
+    pub run: u64,
+    pub confidence: yastreb.Confidence = .ObservedRaw,
+    pub provenance: str = "blackbox_observe",
+    @std.Json(omit_empty: true) pub note: str = "",
+    @std.Json(omit_empty: true) pub space: Option<yastreb.AddressSpace> = .None,
+}
+
+pub fn Observation.effective_space(o: Observation) -> yastreb.AddressSpace {
+    match o.space {
+        .Some(sp) => sp,
+        .None => .RuntimeVa,
+    }
+}
+
+pub fn Observation.page_offset(o: Observation, page_size: u64) -> u64 {
+    if page_size == 0u64 { return 0u64 }
+    o.canonical_value & (page_size - 1u64)
+}
+
+pub fn Observation.page_base(o: Observation, page_size: u64) -> u64 {
+    if page_size == 0u64 { return o.canonical_value }
+    o.canonical_value & ~(page_size - 1u64)
+}
+
+pub fn Observation.to_anchor(o: Observation, target: str) -> yastreb.Anchor {
+    yastreb.Anchor {
+        handle: o.handle.clone(),
+        target: target.clone(),
+        epoch: o.run,
+        space: o.effective_space(),
+        raw_value: o.raw_value,
+        canonical_value: o.canonical_value,
+        pointer_flags: o.pointer_flags,
+        confidence: o.confidence,
+        provenance: o.provenance.clone(),
+        module: "",
+        build_uuid: "",
+        perms: "---",
+        run: .Some("${o.run}"),
+        tag: if o.tag.is_empty() { .None } else { .Some(o.tag.clone()) },
+    }
+}
+
+/// Cross-run page-offset invariance summary for one observation `tag` observed across `k >= 2` runs.
+@derive(Eq, Show, std.Json)
+pub struct PageOffsetInvariant {
+    pub tag: str,
+    pub page_offset: u64,
+    pub page_offset_hex: str,
+    pub page_size: u64,
+    pub run_count: u64,
+    pub runs: Vec<u64> = [],
+    pub handles: Vec<str> = [],
+    pub observed_offsets: Vec<u64> = [],
+    pub is_consistent: bool,
+    pub invariant_tag: str,
+    pub confidence: yastreb.Confidence = .ObservedRaw,
+}
+
+/// Exact intra-run signed delta between two observed pointers (`lhs - rhs`).
+@derive(Eq, Show, std.Json)
+pub struct ObservationDelta {
+    pub lhs_handle: str,
+    pub rhs_handle: str,
+    pub run: u64,
+    pub space: yastreb.AddressSpace,
+    pub delta: i64,
+    pub delta_hex: str,
+    pub abs_delta: u64,
+    pub confidence: yastreb.Confidence,
+}
+
+/// Page-aligned anonymous memory region inferred by clustering pointers within the same run.
+@derive(Eq, Show, std.Json)
+pub struct InferredRegion {
+    pub name: str,
+    pub tag: str,
+    pub run: u64,
+    pub space: yastreb.AddressSpace,
+    pub start: u64,
+    pub end: u64,
+    pub start_hex: str,
+    pub end_hex: str,
+    pub range_label: str,
+    pub page_size: u64,
+    pub min_observed: u64,
+    pub max_observed: u64,
+    pub observation_count: u64,
+    pub handles: Vec<str> = [],
+    pub confidence: yastreb.Confidence = .InferredBound,
+}
+
+pub fn InferredRegion.to_memory_region(ir: InferredRegion) -> yastreb.MemoryRegion {
+    yastreb.MemoryRegion {
+        start: ir.start,
+        end: ir.end,
+        space: ir.space,
+        perms: "---",
+        file_offset: 0u64,
+        module: .Some(ir.name.clone()),
+        segment: .None,
+        section: .None,
+        tag: .Some(ir.tag.clone()),
+        confidence: .InferredBound,
+    }
+}
+
+/// Outcome of the hard anti-hallucination gate (`check_literal_grounding`).
+@derive(Eq, Show, std.Json)
+pub struct GroundingDecision {
+    pub value: u64,
+    pub value_hex: str,
+    pub grounded: bool,
+    pub is_offset: bool,
+    pub is_hypothesis: bool,
+    pub confidence: yastreb.Confidence,
+    @std.Json(omit_empty: true) pub derived_from: Option<str> = .None,
+    @std.Json(omit_empty: true) pub nudge: Option<str> = .None,
+}
+
+/// Explicitly registered untested hypothesis anchor (`--hypothesis`) paired with its warning nudge.
+@derive(Eq, Show, std.Json)
+pub struct HypothesisRecord {
+    pub anchor: yastreb.Anchor,
+    pub nudge: str,
+}
+
+/// Deterministic JSON persistence container for accumulating blackbox evidence across CLI commands.
+@derive(Eq, Show, std.Json)
+pub struct BlackboxEvidenceStore {
+    pub schema_version: u64 = BLACKBOX_SCHEMA_VERSION,
+    pub target: str = "",
+    pub arch: yastreb.ArchMeta,
+    pub page_size: u64 = PAGE_SIZE_4K,
+    pub cluster_window: u64 = DEFAULT_CLUSTER_WINDOW,
+    @std.Json(omit_empty: true) pub pac_mask_override: Option<u64> = .None,
+    pub next_obs_id: u64 = 1u64,
+    pub next_hyp_id: u64 = 1u64,
+    pub observations: Vec<Observation> = [],
+    pub anchors: Vec<yastreb.Anchor> = [],
+    pub modules: Vec<yastreb.ModuleInfo> = [],
+    pub registers: yastreb.RegisterSet,
+}
+
+// ---------------------------------------------------------------------------
+// Pointer Normalization (ARM64e PAC / AArch64 TBI / Kernel Sign-Extension)
+// ---------------------------------------------------------------------------
+
+/// Validates that `page_size` is a power of two and at least 256 bytes (e.g. `0x1000` or `0x4000`).
+pub fn validate_page_size(page_size: u64) fails { yastreb.YastrebError } {
+    if page_size < 256u64 || (page_size & (page_size - 1u64)) != 0u64 {
+        fail yastreb.YastrebError.invalid_argument(
+            "invalid page_size ${yastreb.format_hex_u64(page_size)}: must be a power of two >= 0x100 (e.g. 0x1000 or 0x4000)",
+        )
+    }
+}
+
+priv fn high_va_mask(va_bits: u8) -> u64 {
+    if va_bits == 0u8 || va_bits >= 64u8 {
+        return 0u64
+    }
+    let low_mask = (1u64 << va_bits.to_u64()) - 1u64
+    ~low_mask
+}
+
+/// Normalizes a raw pointer according to `arch` (auto-stripping ARM64e PAC and AArch64 TBI bits
+/// while respecting bit 55 user/kernel sign-extension). Preserves `raw_value` unchanged.
+pub fn normalize_blackbox_pointer(
+    raw: u64,
+    arch: yastreb.ArchMeta,
+    pac_mask_override: Option<u64>,
+) -> NormalizedBlackboxPointer {
+    if arch.has_pac || pac_mask_override is .Some(_) {
+        let mask: u64 = match pac_mask_override {
+            .Some(m) => m,
+            .None => high_va_mask(arch.va_bits),
+        }
+        let bit55: u64 = 1u64 << 55u64
+        let is_kernel = (raw & bit55) != 0u64
+        // Never overwrite bit 55 itself when stripping/sign-extending high bits.
+        let effective_mask = mask & ~bit55
+        let canonical = if is_kernel { raw | effective_mask } else { raw & ~effective_mask }
+        if canonical != raw {
+            let flags = yastreb.PointerFlags.single(.Arm64ePacStripped)
+            let top_byte_mask: u64 = 0xff00_0000_0000_0000u64
+            let expected_top = if is_kernel { top_byte_mask } else { 0u64 }
+            if arch.has_tbi && (raw & top_byte_mask) != expected_top {
+                flags = flags.with(.Aarch64TbiStripped)
+            }
+            if is_kernel {
+                flags = flags.with(.KernelSignExtended)
+            }
+            let raw_hex = yastreb.format_hex_u64(raw)
+            let can_hex = yastreb.format_hex_u64(canonical)
+            return NormalizedBlackboxPointer {
+                raw_value: raw,
+                canonical_value: canonical,
+                pointer_flags: flags,
+                modified: true,
+                nudge: .Some("[INFO] Stripped arm64e PAC/TBI bits from $raw_hex -> $can_hex."),
+            }
+        }
+        return NormalizedBlackboxPointer {
+            raw_value: raw,
+            canonical_value: raw,
+            pointer_flags: yastreb.PointerFlags.none(),
+            modified: false,
+            nudge: .None,
+        }
+    }
+
+    if arch.has_tbi {
+        let top_byte_mask: u64 = 0xff00_0000_0000_0000u64
+        let bit55: u64 = 1u64 << 55u64
+        let is_kernel = (raw & bit55) != 0u64
+        let canonical = if is_kernel { raw | top_byte_mask } else { raw & ~top_byte_mask }
+        if canonical != raw {
+            let flags = yastreb.PointerFlags.single(.Aarch64TbiStripped)
+            if is_kernel {
+                flags = flags.with(.KernelSignExtended)
+            }
+            let raw_hex = yastreb.format_hex_u64(raw)
+            let can_hex = yastreb.format_hex_u64(canonical)
+            return NormalizedBlackboxPointer {
+                raw_value: raw,
+                canonical_value: canonical,
+                pointer_flags: flags,
+                modified: true,
+                nudge: .Some("[INFO] Stripped aarch64 TBI bits from $raw_hex -> $can_hex."),
+            }
+        }
+    }
+
+    NormalizedBlackboxPointer {
+        raw_value: raw,
+        canonical_value: raw,
+        pointer_flags: yastreb.PointerFlags.none(),
+        modified: false,
+        nudge: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BlackboxProvider State & Configuration
+// ---------------------------------------------------------------------------
 
 pub struct BlackboxProvider {
     pub config: yastreb.ProviderConfig,
     pub arch: yastreb.ArchMeta,
     pub regions: Vec<yastreb.MemoryRegion> = [],
     pub modules: Vec<yastreb.ModuleInfo> = [],
+    pub page_size: u64 = PAGE_SIZE_4K,
+    pub cluster_window: u64 = DEFAULT_CLUSTER_WINDOW,
+    pub observations: Vec<Observation> = [],
+    pub anchors: Vec<yastreb.Anchor> = [],
+    pub next_obs_id: u64 = 1u64,
+    pub next_hyp_id: u64 = 1u64,
+    pub registers: yastreb.RegisterSet = yastreb.RegisterSet.new(.X8664),
+    pub pac_mask_override: Option<u64> = .None,
 }
 
+priv fn arch_meta_for_kind(kind: yastreb.ArchKind) -> yastreb.ArchMeta {
+    match kind {
+        .Arm64e => yastreb.ArchMeta.arm64e_ios(),
+        .Arm64 => yastreb.ArchMeta.arm64_linux(),
+        .X8664 => yastreb.ArchMeta.x86_64_linux(),
+        other => yastreb.ArchMeta {
+            arch: other,
+            pointer_bits: other.default_pointer_bits(),
+            insn_align: other.default_insn_align(),
+            page_size: PAGE_SIZE_4K,
+        },
+    }
+}
+
+priv fn infer_arch_from_config(config: yastreb.ProviderConfig) -> yastreb.ArchMeta {
+    match config.arch_override {
+        .Some(k) => arch_meta_for_kind(k),
+        .None => {
+            let lower = std.text.ascii_lower_str(config.target)
+            if lower.contains("arm64e") || lower.contains("ios") {
+                yastreb.ArchMeta.arm64e_ios()
+            } else if lower.contains("arm64") || lower.contains("aarch64") {
+                yastreb.ArchMeta.arm64_linux()
+            } else {
+                yastreb.ArchMeta.x86_64_linux()
+            }
+        }
+    }
+}
+
+/// Constructs an in-memory blackbox provider with explicit target name and `ArchMeta`.
+pub fn BlackboxProvider.new(target: str, arch: yastreb.ArchMeta) -> BlackboxProvider {
+    let arch_kind = arch.arch
+    let page_sz = if arch.page_size >= 256u64 { arch.page_size } else { PAGE_SIZE_4K }
+    BlackboxProvider {
+        config: yastreb.ProviderConfig {
+            kind: .Blackbox,
+            target: target.clone(),
+            arch_override: .Some(arch_kind),
+        },
+        arch: arch.clone(),
+        page_size: page_sz,
+        cluster_window: DEFAULT_CLUSTER_WINDOW,
+        registers: yastreb.RegisterSet.new(arch_kind),
+    }
+}
+
+/// Constructs an in-memory blackbox provider for `arch_kind` and validated `page_size` (e.g. 4096 or 16384).
+pub fn BlackboxProvider.with_arch(
+    target: str,
+    arch_kind: yastreb.ArchKind,
+    page_size: u64,
+) -> BlackboxProvider fails { yastreb.YastrebError } {
+    validate_page_size(page_size)?
+    let arch = arch_meta_for_kind(arch_kind)
+    arch.page_size = page_size
+    BlackboxProvider.new(target, arch)
+}
+
+/// Opens a `BlackboxProvider` from a `ProviderConfig`, auto-loading persisted JSON evidence if present.
 pub fn BlackboxProvider.from_config(config: yastreb.ProviderConfig) -> BlackboxProvider
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
+    needs { std.sys.Fs }
     fails { yastreb.YastrebError }
 {
-    let arch = match config.arch_override {
-        .Some(.Arm64e) => yastreb.ArchMeta.arm64e_ios(),
-        .Some(.Arm64) => yastreb.ArchMeta.arm64_linux(),
-        _ => yastreb.ArchMeta.x86_64_linux(),
+    let arch = infer_arch_from_config(config)
+    let page_sz = if arch.page_size >= 256u64 { arch.page_size } else { PAGE_SIZE_4K }
+    let arch_kind = arch.arch
+    let p = BlackboxProvider {
+        config: config.clone(),
+        arch,
+        page_size: page_sz,
+        cluster_window: DEFAULT_CLUSTER_WINDOW,
+        registers: yastreb.RegisterSet.new(arch_kind),
     }
-    BlackboxProvider { config: config.clone(), arch }
+    if config.evidence_dir is .Some(dir) && !dir.trim().is_empty() {
+        let ev_path = p.resolve_evidence_path(.None)?
+        let found = try { std.sys.Fs.exists(ev_path)? } catch {
+            e => fail yastreb.YastrebError.from_io(e, "checking blackbox evidence '$ev_path'"),
+        }
+        if found {
+            let _ = p.load_evidence(.None)?
+        }
+    }
+    move p
 }
+
+/// Updates architecture metadata (and page size / register arch) and refreshes inferred regions.
+pub fn BlackboxProvider.set_arch(mut p: BlackboxProvider, arch: yastreb.ArchMeta) fails { yastreb.YastrebError } {
+    validate_page_size(arch.page_size)?
+    p.arch = arch.clone()
+    p.page_size = arch.page_size
+    p.registers.arch = arch.arch
+    p.sync_inferred_regions()?
+}
+
+/// Updates target page size (`4096`/`0x1000` or `16384`/`0x4000`, etc.) and refreshes inferred regions.
+pub fn BlackboxProvider.set_page_size(mut p: BlackboxProvider, page_size: u64) fails { yastreb.YastrebError } {
+    validate_page_size(page_size)?
+    p.page_size = page_size
+    p.arch.page_size = page_size
+    p.sync_inferred_regions()?
+}
+
+/// Updates the clustering window (maximum gap in bytes between adjacent pointers in a cluster).
+pub fn BlackboxProvider.set_cluster_window(mut p: BlackboxProvider, window: u64) fails { yastreb.YastrebError } {
+    if window == 0u64 {
+        fail yastreb.YastrebError.invalid_argument("cluster_window must be > 0")
+    }
+    p.cluster_window = window
+    p.sync_inferred_regions()?
+}
+
+/// Overrides the PAC/TBI bitmask (e.g. from `NT_ARM_PAC_MASK`).
+pub fn BlackboxProvider.set_pac_mask(mut p: BlackboxProvider, mask: u64) {
+    p.pac_mask_override = .Some(mask)
+}
+
+// ---------------------------------------------------------------------------
+// Observation Ingestion & Anchor Synchronization
+// ---------------------------------------------------------------------------
+
+priv fn handle_exists(p: BlackboxProvider, handle: str) -> bool {
+    for o in p.observations {
+        if o.handle == handle { return true }
+    }
+    for a in p.anchors {
+        if a.handle == handle { return true }
+    }
+    false
+}
+
+priv fn allocate_obs_handle(mut p: BlackboxProvider) -> str {
+    while true {
+        let candidate = "@obs_${p.next_obs_id}"
+        p.next_obs_id += 1u64
+        if !handle_exists(p, candidate) {
+            return candidate
+        }
+    }
+    "@obs_0"
+}
+
+priv fn allocate_hyp_handle(mut p: BlackboxProvider) -> str {
+    while true {
+        let candidate = "@hyp_${p.next_hyp_id}"
+        p.next_hyp_id += 1u64
+        if !handle_exists(p, candidate) {
+            return candidate
+        }
+    }
+    "@hyp_0"
+}
+
+priv fn sync_anchor_for_observation(mut p: BlackboxProvider, obs: Observation) {
+    let anc = obs.to_anchor(p.config.target)
+    for existing in mut p.anchors {
+        if existing.handle == anc.handle {
+            existing = move anc
+            return
+        }
+    }
+    p.anchors.push(move anc)
+}
+
+/// Records a raw observed runtime address for `tag` and `run`, auto-stripping ARM64e PAC/TBI bits,
+/// syncing its `Anchor` representation, and refreshing inferred anonymous regions.
+pub fn BlackboxProvider.observe(
+    mut p: BlackboxProvider,
+    raw_value: u64,
+    tag: str,
+    run: u64,
+) -> Observation fails { yastreb.YastrebError } {
+    p.observe_with_options(.None, raw_value, tag, run, "blackbox_observe", "", .None)?
+}
+
+/// Records a raw observation with full control over handle, provenance, note, and coordinate space.
+pub fn BlackboxProvider.observe_with_options(
+    mut p: BlackboxProvider,
+    handle_opt: Option<str>,
+    raw_value: u64,
+    tag: str,
+    run: u64,
+    provenance: str,
+    note: str,
+    space: Option<yastreb.AddressSpace>,
+) -> Observation fails { yastreb.YastrebError } {
+    let handle = match handle_opt {
+        .Some(h) => {
+            let trimmed = h.trim()
+            if trimmed.is_empty() {
+                allocate_obs_handle(mut p)
+            } else {
+                let normalized = if trimmed.starts_with("@") { trimmed } else { "@$trimmed" }
+                if !yastreb.Anchor.is_valid_handle(normalized) {
+                    fail yastreb.YastrebError.invalid_argument("invalid blackbox observation handle '$h'")
+                }
+                if handle_exists(p, normalized) {
+                    fail yastreb.YastrebError.invalid_argument("blackbox handle '$normalized' already exists")
+                }
+                normalized
+            }
+        }
+        .None => allocate_obs_handle(mut p),
+    }
+
+    let eff_space: yastreb.AddressSpace = match space {
+        .Some(sp) => sp,
+        .None => .RuntimeVa,
+    }
+    let norm = if eff_space.is_virtual() {
+        normalize_blackbox_pointer(raw_value, p.arch, p.pac_mask_override)
+    } else {
+        NormalizedBlackboxPointer {
+            raw_value,
+            canonical_value: raw_value,
+            pointer_flags: yastreb.PointerFlags.none(),
+            modified: false,
+            nudge: .None,
+        }
+    }
+
+    let prov = if provenance.trim().is_empty() { "blackbox_observe" } else { provenance.clone() }
+    let obs = Observation {
+        handle: handle.clone(),
+        raw_value: norm.raw_value,
+        canonical_value: norm.canonical_value,
+        pointer_flags: norm.pointer_flags,
+        tag: tag.trim(),
+        run,
+        confidence: .ObservedRaw,
+        provenance: prov,
+        note: note.clone(),
+        space,
+    }
+
+    p.observations.push(obs.clone())
+    sync_anchor_for_observation(mut p, obs)
+    p.sync_inferred_regions()?
+    move obs
+}
+
+pub fn BlackboxProvider.get_observation(p: BlackboxProvider, handle: str) -> Option<Observation> {
+    for obs in p.observations {
+        if obs.handle == handle {
+            return .Some(obs.clone())
+        }
+    }
+    .None
+}
+
+pub fn BlackboxProvider.get_anchor(p: BlackboxProvider, handle: str) -> Option<yastreb.Anchor> {
+    for a in p.anchors {
+        if a.handle == handle {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+pub fn BlackboxProvider.list_observations(p: BlackboxProvider) -> Vec<Observation> {
+    p.observations.clone()
+}
+
+pub fn BlackboxProvider.list_observations_for_run(p: BlackboxProvider, run: u64) -> Vec<Observation> {
+    let out: Vec<Observation> = []
+    for obs in p.observations {
+        if obs.run == run {
+            out.push(obs.clone())
+        }
+    }
+    move out
+}
+
+pub fn BlackboxProvider.list_anchors(p: BlackboxProvider) -> Vec<yastreb.Anchor> {
+    p.anchors.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Run Page-Offset Invariant Detector
+// ---------------------------------------------------------------------------
+
+priv fn vec_contains_u64(xs: Vec<u64>, target: u64) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn compute_invariant_for_tag(
+    observations: Vec<Observation>,
+    tag: str,
+    page_size: u64,
+) -> Option<PageOffsetInvariant> {
+    if tag.is_empty() { return .None }
+    let runs: Vec<u64> = []
+    let handles: Vec<str> = []
+    let offsets: Vec<u64> = []
+    let first_offset: Option<u64> = .None
+
+    for obs in observations {
+        if obs.tag != tag { continue }
+        if !vec_contains_u64(runs, obs.run) {
+            runs.push(obs.run)
+        }
+        handles.push(obs.handle.clone())
+        let off = obs.page_offset(page_size)
+        if first_offset is .None {
+            first_offset = .Some(off)
+        }
+        if !vec_contains_u64(offsets, off) {
+            offsets.push(off)
+        }
+    }
+
+    let k = runs.len()
+    if k < 2u64 { return .None }
+
+    runs.sort()
+    offsets.sort()
+    let primary_off = match first_offset {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let is_consistent = offsets.len() == 1u64
+    let invariant_tag = if is_consistent {
+        "consistent_across_runs(n=$k)"
+    } else {
+        "inconsistent_across_runs"
+    }
+
+    .Some(PageOffsetInvariant {
+        tag: tag.clone(),
+        page_offset: primary_off,
+        page_offset_hex: yastreb.format_hex_u64(primary_off),
+        page_size,
+        run_count: k,
+        runs,
+        handles,
+        observed_offsets: offsets,
+        is_consistent,
+        invariant_tag,
+        confidence: .ObservedRaw,
+    })
+}
+
+/// Groups observations by `tag` across distinct `run`s (`k >= 2`) and detects low page-offset
+/// invariants (`addr & (page_size - 1)`), flagging `"consistent_across_runs(n=$k)"` or
+/// `"inconsistent_across_runs"`.
+pub fn BlackboxProvider.detect_invariants(p: BlackboxProvider) -> Vec<PageOffsetInvariant>
+    fails { yastreb.YastrebError }
+{
+    validate_page_size(p.page_size)?
+    let seen_tags: Vec<str> = []
+    for obs in p.observations {
+        if !obs.tag.is_empty() && !vec_contains_str(seen_tags, obs.tag) {
+            seen_tags.push(obs.tag.clone())
+        }
+    }
+    let out: Vec<PageOffsetInvariant> = []
+    for tag in seen_tags {
+        if compute_invariant_for_tag(p.observations, tag, p.page_size) is .Some(inv) {
+            out.push(move inv)
+        }
+    }
+    move out
+}
+
+/// Computes the cross-run page-offset invariant for one specific `tag` (`.None` if seen in `< 2` runs).
+pub fn BlackboxProvider.detect_invariants_for_tag(
+    p: BlackboxProvider,
+    tag: str,
+) -> Option<PageOffsetInvariant> fails { yastreb.YastrebError } {
+    validate_page_size(p.page_size)?
+    compute_invariant_for_tag(p.observations, tag.trim(), p.page_size)
+}
+
+// ---------------------------------------------------------------------------
+// Intra-Run Exact Deltas & Cross-Run Guard
+// ---------------------------------------------------------------------------
+
+/// Computes exact signed delta `lhs - rhs` between two observations.
+/// Hard-fails with `EPOCH_MISMATCH_ERROR` if `lhs` and `rhs` come from different runs!
+pub fn BlackboxProvider.delta_between(
+    p: BlackboxProvider,
+    lhs_handle: str,
+    rhs_handle: str,
+) -> ObservationDelta fails { yastreb.YastrebError } {
+    let lhs = match p.get_observation(lhs_handle) {
+        .Some(o) => o,
+        .None => fail yastreb.YastrebError.not_found("blackbox observation handle '$lhs_handle' not found"),
+    }
+    let rhs = match p.get_observation(rhs_handle) {
+        .Some(o) => o,
+        .None => fail yastreb.YastrebError.not_found("blackbox observation handle '$rhs_handle' not found"),
+    }
+
+    if lhs.run != rhs.run {
+        fail yastreb.YastrebError.epoch_mismatch(lhs.handle, lhs.run, rhs.handle, rhs.run)
+            .with_hint(
+                "blackbox observations from different runs (run ${lhs.run} vs run ${rhs.run}) cannot be subtracted under ASLR; compare page offsets instead",
+            )
+    }
+
+    let lhs_space = lhs.effective_space()
+    let rhs_space = rhs.effective_space()
+    if lhs_space != rhs_space {
+        fail yastreb.YastrebError.space_mismatch(lhs_space.as_str(), rhs_space.as_str(), "blackbox delta_between")
+    }
+
+    let i64_max_u64: u64 = 9223372036854775807u64
+    let i64_min_mag: u64 = 9223372036854775808u64
+
+    let (delta, abs_delta): (i64, u64) = if lhs.canonical_value >= rhs.canonical_value {
+        let diff = lhs.canonical_value - rhs.canonical_value
+        if diff > i64_max_u64 {
+            fail yastreb.YastrebError.overflow("delta between ${lhs.handle} and ${rhs.handle} overflows i64")
+        }
+        (diff.to_i64(), diff)
+    } else {
+        let diff = rhs.canonical_value - lhs.canonical_value
+        if diff > i64_min_mag {
+            fail yastreb.YastrebError.overflow("delta between ${lhs.handle} and ${rhs.handle} underflows i64")
+        }
+        let signed = if diff == i64_min_mag { std.i64.MIN } else { 0i64 - diff.to_i64() }
+        (signed, diff)
+    }
+
+    let conf = yastreb.Confidence.min(lhs.confidence, rhs.confidence)
+    ObservationDelta {
+        lhs_handle: lhs.handle,
+        rhs_handle: rhs.handle,
+        run: lhs.run,
+        space: lhs_space,
+        delta,
+        delta_hex: yastreb.format_signed_hex(delta),
+        abs_delta,
+        confidence: conf,
+    }
+}
+
+/// Derives an offset address anchored to an existing blackbox handle (`base + offset`) in the same run.
+pub fn BlackboxProvider.derive_offset(
+    p: BlackboxProvider,
+    base_handle: str,
+    offset: i64,
+) -> yastreb.Anchor fails { yastreb.YastrebError } {
+    let base = match p.get_anchor(base_handle) {
+        .Some(a) => a,
+        .None => fail yastreb.YastrebError.not_found("blackbox handle '$base_handle' not found"),
+    }
+    let next_val: u64 = if offset >= 0i64 {
+        let add = offset.to_u64()
+        if add > std.u64.MAX - base.canonical_value {
+            fail yastreb.YastrebError.overflow("pointer addition overflow deriving from ${base.handle}")
+        }
+        base.canonical_value + add
+    } else {
+        let sub = if offset == std.i64.MIN { 9223372036854775808u64 } else { (0i64 - offset).to_u64() }
+        if sub > base.canonical_value {
+            fail yastreb.YastrebError.overflow("pointer subtraction underflow deriving from ${base.handle}")
+        }
+        base.canonical_value - sub
+    }
+    yastreb.Anchor {
+        handle: "${base.handle}${yastreb.format_signed_hex(offset)}",
+        target: base.target,
+        epoch: base.epoch,
+        space: base.space,
+        raw_value: next_val,
+        canonical_value: next_val,
+        pointer_flags: base.pointer_flags,
+        confidence: base.confidence,
+        provenance: "derived_from:${base.handle}",
+        module: base.module,
+        build_uuid: base.build_uuid,
+        perms: base.perms,
+        run: base.run,
+        tag: base.tag,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pointer Clustering & Inferred Anonymous Regions
+// ---------------------------------------------------------------------------
+
+priv fn space_sort_key(sp: yastreb.AddressSpace) -> u64 {
+    match sp {
+        .RuntimeVa => 0u64,
+        .Gva => 1u64,
+        .Gpa => 2u64,
+        .Hva => 3u64,
+        .StaticVa => 4u64,
+        .Rva => 5u64,
+        .File => 6u64,
+    }
+}
+
+priv fn round_up_next_page(addr: u64, page_size: u64) -> u64 {
+    let base = addr & ~(page_size - 1u64)
+    if base <= std.u64.MAX - page_size {
+        base + page_size
+    } else {
+        std.u64.MAX
+    }
+}
+
+priv fn infer_regions_filtered(
+    p: BlackboxProvider,
+    run_filter: Option<u64>,
+) -> Vec<InferredRegion> fails { yastreb.YastrebError } {
+    validate_page_size(p.page_size)?
+    if p.cluster_window == 0u64 {
+        fail yastreb.YastrebError.invalid_argument("cluster_window must be > 0")
+    }
+
+    // Collect filtered observations sorted deterministically by (run, space, canonical_value, handle).
+    let items: Vec<Observation> = []
+    for obs in p.observations {
+        if run_filter is .Some(rf) && obs.run != rf {
+            continue
+        }
+        items.push(obs.clone())
+    }
+    if items.is_empty() {
+        return []
+    }
+
+    items.sort_by { (a: Observation, b: Observation) -> Ordering =>
+        let r_cmp = a.run.cmp(b.run)
+        if r_cmp != .Equal { return r_cmp }
+        let s_cmp = space_sort_key(a.effective_space()).cmp(space_sort_key(b.effective_space()))
+        if s_cmp != .Equal { return s_cmp }
+        let v_cmp = a.canonical_value.cmp(b.canonical_value)
+        if v_cmp != .Equal { return v_cmp }
+        a.handle.cmp(b.handle)
+    }
+
+    let out: Vec<InferredRegion> = []
+    let page_mask = p.page_size - 1u64
+    let region_idx: u64 = 0u64
+    let i: u64 = 0u64
+    let n = items.len()
+
+    while i < n {
+        let first = items[i]
+        let cur_run = first.run
+        let cur_space = first.effective_space()
+        let min_addr = first.canonical_value
+        let max_addr = first.canonical_value
+        let handles: Vec<str> = [first.handle.clone()]
+        let j = i + 1u64
+
+        while j < n {
+            let next = items[j]
+            if next.run != cur_run || next.effective_space() != cur_space {
+                break
+            }
+            let gap = next.canonical_value - max_addr
+            if gap > p.cluster_window {
+                break
+            }
+            max_addr = next.canonical_value
+            handles.push(next.handle.clone())
+            j += 1u64
+        }
+
+        let start = min_addr & ~page_mask
+        let end = round_up_next_page(max_addr, p.page_size)
+        let start_hex = yastreb.format_hex_u64(start)
+        let end_hex = yastreb.format_hex_u64(end)
+        let name = "anon_region_$region_idx"
+        let tag = "inferred_bound:$name"
+        let range_label = "[$start_hex .. >=$end_hex]"
+        let count = handles.len()
+
+        out.push(InferredRegion {
+            name,
+            tag,
+            run: cur_run,
+            space: cur_space,
+            start,
+            end,
+            start_hex,
+            end_hex,
+            range_label,
+            page_size: p.page_size,
+            min_observed: min_addr,
+            max_observed: max_addr,
+            observation_count: count,
+            handles,
+            confidence: .InferredBound,
+        })
+
+        region_idx += 1u64
+        i = j
+    }
+
+    move out
+}
+
+/// Clusters observed pointers within each run into page-aligned anonymous regions
+/// (`anon_region_0`, `anon_region_1`, ...) tagged `"inferred_bound:anon_region_N"`
+/// with `Confidence.InferredBound`.
+pub fn BlackboxProvider.infer_regions(p: BlackboxProvider) -> Vec<InferredRegion>
+    fails { yastreb.YastrebError }
+{
+    infer_regions_filtered(p, .None)?
+}
+
+/// Clusters observed pointers belonging to `run` into page-aligned anonymous regions.
+pub fn BlackboxProvider.infer_regions_for_run(p: BlackboxProvider, run: u64) -> Vec<InferredRegion>
+    fails { yastreb.YastrebError }
+{
+    infer_regions_filtered(p, .Some(run))?
+}
+
+priv fn is_inferred_anon_region(mem_reg: yastreb.MemoryRegion) -> bool {
+    match mem_reg.tag {
+        .Some(t) => t.starts_with("inferred_bound:anon_region_"),
+        .None => false,
+    }
+}
+
+priv fn BlackboxProvider.sync_inferred_regions(mut p: BlackboxProvider) fails { yastreb.YastrebError } {
+    let preserved: Vec<yastreb.MemoryRegion> = []
+    for existing in p.regions {
+        if !is_inferred_anon_region(existing) {
+            preserved.push(existing.clone())
+        }
+    }
+    let inferred = p.infer_regions()?
+    for ir in inferred {
+        preserved.push(ir.to_memory_region())
+    }
+    p.regions = move preserved
+}
+
+// ---------------------------------------------------------------------------
+// Hard Anti-Hallucination Gate & Explicit Hypothesis Registration
+// ---------------------------------------------------------------------------
+
+/// Enforces the Blackbox Anti-Hallucination Gate:
+/// - Values `<= 0x1000` are permitted as small offsets.
+/// - Values derived from an existing observed/anchored handle are permitted with that handle's confidence.
+/// - Any raw literal `> 0x1000` NOT derived from an observed handle fails with
+///   `UNGROUNDED_BLACKBOX_LITERAL` unless `is_hypothesis == true` (`--hypothesis`), in which case
+///   it is allowed only at `Confidence.Hypothesis` with an explicit warning nudge.
+pub fn BlackboxProvider.check_literal_grounding(
+    p: BlackboxProvider,
+    value: u64,
+    derived_from_handle: Option<str>,
+    is_hypothesis: bool,
+) -> GroundingDecision fails { yastreb.YastrebError } {
+    let val_hex = yastreb.format_hex_u64(value)
+
+    if derived_from_handle is .Some(handle) {
+        if p.get_observation(handle) is .Some(obs) {
+            return GroundingDecision {
+                value,
+                value_hex: val_hex,
+                grounded: true,
+                is_offset: false,
+                is_hypothesis: false,
+                confidence: obs.confidence,
+                derived_from: .Some(obs.handle),
+                nudge: .None,
+            }
+        }
+        if p.get_anchor(handle) is .Some(anc) {
+            let is_hyp = anc.confidence == .Hypothesis
+            let nudge: Option<str> = if is_hyp {
+                .Some("[WARN] Value $val_hex is derived from untested hypothesis ${anc.handle} (confidence: hypothesis); verify against a runtime observation.")
+            } else {
+                .None
+            }
+            return GroundingDecision {
+                value,
+                value_hex: val_hex,
+                grounded: !is_hyp,
+                is_offset: false,
+                is_hypothesis: is_hyp,
+                confidence: anc.confidence,
+                derived_from: .Some(anc.handle),
+                nudge,
+            }
+        }
+        if !is_hypothesis {
+            fail yastreb.YastrebError.ungrounded_blackbox_literal(val_hex)
+                .with_handle(handle)
+                .with_details("referenced handle '$handle' does not exist in blackbox observations")
+        }
+    }
+
+    if value <= LITERAL_OFFSET_MAX {
+        return GroundingDecision {
+            value,
+            value_hex: val_hex,
+            grounded: true,
+            is_offset: true,
+            is_hypothesis: false,
+            confidence: .ObservedRaw,
+            derived_from: .None,
+            nudge: .None,
+        }
+    }
+
+    if is_hypothesis {
+        return GroundingDecision {
+            value,
+            value_hex: val_hex,
+            grounded: false,
+            is_offset: false,
+            is_hypothesis: true,
+            confidence: .Hypothesis,
+            derived_from: .None,
+            nudge: .Some(
+                "[WARN] Ungrounded literal $val_hex accepted as untested hypothesis (--hypothesis, confidence: hypothesis); verify against a runtime observation before building further deductions.",
+            ),
+        }
+    }
+
+    fail yastreb.YastrebError.ungrounded_blackbox_literal(val_hex)
+        .with_hint(
+            "record the pointer with `yastreb anchor observe $val_hex --run <N>` first, derive from an existing @obs_* handle, or pass `--hypothesis`",
+        )
+}
+
+/// Parses a hex or decimal literal string and applies `check_literal_grounding`.
+pub fn BlackboxProvider.check_literal_str_grounding(
+    p: BlackboxProvider,
+    literal_str: str,
+    derived_from_handle: Option<str>,
+    is_hypothesis: bool,
+) -> GroundingDecision fails { yastreb.YastrebError } {
+    let val = yastreb.parse_u64_auto(literal_str)?
+    p.check_literal_grounding(val, derived_from_handle, is_hypothesis)?
+}
+
+/// Registers an explicit untested `--hypothesis` anchor (`Confidence.Hypothesis`) without polluting
+/// verified observations or inferred anonymous regions.
+pub fn BlackboxProvider.register_hypothesis(
+    mut p: BlackboxProvider,
+    raw_value: u64,
+    tag: str,
+    run: u64,
+    note: str,
+) -> HypothesisRecord fails { yastreb.YastrebError } {
+    let decision = p.check_literal_grounding(raw_value, .None, true)?
+    let handle = allocate_hyp_handle(mut p)
+    let norm = normalize_blackbox_pointer(raw_value, p.arch, p.pac_mask_override)
+    let prov = if note.trim().is_empty() { "blackbox_hypothesis" } else { "blackbox_hypothesis:${note.trim()}" }
+    let anc = yastreb.Anchor {
+        handle: handle.clone(),
+        target: p.config.target.clone(),
+        epoch: run,
+        space: .RuntimeVa,
+        raw_value: norm.raw_value,
+        canonical_value: norm.canonical_value,
+        pointer_flags: norm.pointer_flags,
+        confidence: .Hypothesis,
+        provenance: prov,
+        module: "",
+        build_uuid: "",
+        perms: "---",
+        run: .Some("$run"),
+        tag: if tag.trim().is_empty() { .None } else { .Some(tag.trim()) },
+    }
+    p.anchors.push(anc.clone())
+    let nudge = match decision.nudge {
+        .Some(msg) => msg,
+        .None => "[WARN] Registered untested hypothesis $handle = ${yastreb.format_hex_u64(norm.canonical_value)} (confidence: hypothesis).",
+    }
+    HypothesisRecord { anchor: move anc, nudge }
+}
+
+// ---------------------------------------------------------------------------
+// Raw UART / Crash / Telemetry Log Pointer Ingestion
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn is_ascii_ident_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '_'
+        || c == '-'
+        || c == '.'
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        if raw[i] < '0' || raw[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn is_skip_preposition(tok: str) -> bool {
+    tok == "at"
+        || tok == "from"
+        || tok == "to"
+        || tok == "in"
+        || tok == "on"
+        || tok == "of"
+        || tok == "by"
+        || tok == "is"
+        || tok == "for"
+        || tok == "near"
+}
+
+priv fn is_hex_literal_token(tok: str) -> bool {
+    if !tok.starts_with("0x") || tok.len() <= 2u64 { return false }
+    let raw: [u8] = tok
+    for i in 2u64..raw.len() {
+        if !is_ascii_hex(raw[i]) { return false }
+    }
+    true
+}
+
+priv fn sanitize_tag_token(raw_tok: str) -> str {
+    let lower = std.text.ascii_lower_str(raw_tok)
+    let raw: [u8] = lower
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+            b.push_byte(c)
+        } else if c == '-' || c == '.' {
+            b.push_byte('_')
+        }
+    }
+    let clean = std.text.from_utf8_lossy(b.view_of())
+    // Strip leading/trailing underscores.
+    let cb: [u8] = clean
+    let lo: u64 = 0u64
+    let hi: u64 = cb.len()
+    while lo < hi && cb[lo] == '_' { lo += 1u64 }
+    while hi > lo && cb[hi - 1u64] == '_' { hi -= 1u64 }
+    let trimmed: view str = clean[lo..hi]
+    trimmed.to_owned()
+}
+
+priv fn read_prev_token(raw: [u8], end_pos: u64) -> (str, u64) {
+    let pos = end_pos
+    while pos > 0u64 {
+        let c = raw[pos - 1u64]
+        if c == ' ' || c == '\t' || c == '=' || c == ':' || c == '(' || c == '[' || c == ',' || c == '>' || c == '-' || c == '#' {
+            pos -= 1u64
+        } else {
+            break
+        }
+    }
+    let tok_end = pos
+    while pos > 0u64 && is_ascii_ident_char(raw[pos - 1u64]) {
+        pos -= 1u64
+    }
+    if pos == tok_end {
+        return ("", pos)
+    }
+    let b = std.bytes.Bytes.with_capacity(tok_end - pos)
+    for k in pos..tok_end {
+        b.push_byte(raw[k])
+    }
+    let tok = std.text.from_utf8_lossy(b.view_of())
+    (sanitize_tag_token(tok), pos)
+}
+
+priv fn infer_tag_from_line(line: str, hex_start: u64, line_no: u64, match_idx: u64) -> str {
+    let raw: [u8] = line
+    let (tok1, next_pos) = read_prev_token(raw, hex_start)
+    if !tok1.is_empty() && !is_hex_literal_token(tok1) {
+        if is_all_digits(tok1) {
+            let (tok2, _) = read_prev_token(raw, next_pos)
+            if !tok2.is_empty() && !is_all_digits(tok2) && !is_hex_literal_token(tok2) && !is_skip_preposition(tok2) {
+                return "${tok2}_$tok1"
+            }
+        } else if is_skip_preposition(tok1) {
+            let (tok2, _) = read_prev_token(raw, next_pos)
+            if !tok2.is_empty() && !is_all_digits(tok2) && !is_hex_literal_token(tok2) && !is_skip_preposition(tok2) {
+                return tok2
+            }
+        } else {
+            return tok1
+        }
+    }
+    if match_idx == 0u64 {
+        "log_line_$line_no"
+    } else {
+        "log_line_${line_no}_$match_idx"
+    }
+}
+
+priv fn is_known_register_tag(tag: str) -> bool {
+    if tag == "pc" || tag == "sp" || tag == "lr" || tag == "fp"
+        || tag == "rip" || tag == "rsp" || tag == "rbp"
+        || tag == "rax" || tag == "rbx" || tag == "rcx" || tag == "rdx"
+        || tag == "rsi" || tag == "rdi" || tag == "eip" || tag == "esp" || tag == "ebp"
+    {
+        return true
+    }
+    if tag.starts_with("x") && tag.len() >= 2u64 && tag.len() <= 3u64 {
+        let tail: view str = tag[1u64..tag.len()]
+        if is_all_digits(tail.to_owned()) {
+            let num = (try std.num.parse_u64(tail.to_owned())).ok()
+            if num is .Some(n) && n <= 30u64 { return true }
+        }
+    }
+    if tag.starts_with("r") && tag.len() >= 2u64 && tag.len() <= 3u64 {
+        let tail: view str = tag[1u64..tag.len()]
+        if is_all_digits(tail.to_owned()) {
+            let num = (try std.num.parse_u64(tail.to_owned())).ok()
+            if num is .Some(n) && n >= 8u64 && n <= 15u64 { return true }
+        }
+    }
+    false
+}
+
+/// Extracts hex pointer observations (`0x...` > `0x1000`) from raw UART/crash/telemetry logs into `run`
+/// with inferred tags (register names, field labels, or `log_line_N`).
+pub fn BlackboxProvider.ingest_log_text(
+    mut p: BlackboxProvider,
+    text: str,
+    run: u64,
+) -> Vec<Observation> fails { yastreb.YastrebError } {
+    p.ingest_log_text_with_options(text, run, "log_ingest", LITERAL_OFFSET_MAX + 1u64)?
+}
+
+/// Extracts hex pointer observations (`0x...` >= `min_value`) from raw log text into `run`.
+pub fn BlackboxProvider.ingest_log_text_with_options(
+    mut p: BlackboxProvider,
+    text: str,
+    run: u64,
+    provenance: str,
+    min_value: u64,
+) -> Vec<Observation> fails { yastreb.YastrebError } {
+    let ingested: Vec<Observation> = []
+    let lines = text.lines()
+    let line_no: u64 = 0u64
+
+    for line in lines {
+        line_no += 1u64
+        let raw: [u8] = line
+        let len = raw.len()
+        let i: u64 = 0u64
+        let match_idx: u64 = 0u64
+
+        while i + 2u64 < len {
+            let is_prefix = raw[i] == '0' && (raw[i + 1u64] == 'x' || raw[i + 1u64] == 'X')
+            let prev_ok = i == 0u64 || !is_ascii_ident_char(raw[i - 1u64])
+            if is_prefix && prev_ok && is_ascii_hex(raw[i + 2u64]) {
+                let start = i
+                let j = i + 2u64
+                while j < len && is_ascii_hex(raw[j]) {
+                    j += 1u64
+                }
+                let hex_view: view str = line[start..j]
+                let hex_str = hex_view.to_owned()
+                // Skip values exceeding u64 (>16 hex digits) instead of failing the whole log.
+                if (j - (start + 2u64)) <= 16u64 {
+                    let parsed = (try yastreb.parse_hex_u64(hex_str)).ok()
+                    if parsed is .Some(val) && val >= min_value {
+                        let tag = infer_tag_from_line(line, start, line_no, match_idx)
+                        let note = "line $line_no: ${line.trim()}"
+                        let obs = p.observe_with_options(
+                            .None,
+                            val,
+                            tag,
+                            run,
+                            provenance,
+                            note,
+                            .Some(.RuntimeVa),
+                        )?
+                        if is_known_register_tag(obs.tag) {
+                            p.registers.set(obs.tag, obs.canonical_value)
+                        }
+                        ingested.push(move obs)
+                        match_idx += 1u64
+                    }
+                }
+                i = j
+            } else {
+                i += 1u64
+            }
+        }
+    }
+
+    move ingested
+}
+
+// ---------------------------------------------------------------------------
+// JSON Evidence Persistence
+// ---------------------------------------------------------------------------
+
+/// Captures the serializable `BlackboxEvidenceStore` state of this provider.
+pub fn BlackboxProvider.to_evidence_store(p: BlackboxProvider) -> BlackboxEvidenceStore {
+    BlackboxEvidenceStore {
+        schema_version: BLACKBOX_SCHEMA_VERSION,
+        target: p.config.target.clone(),
+        arch: p.arch.clone(),
+        page_size: p.page_size,
+        cluster_window: p.cluster_window,
+        pac_mask_override: p.pac_mask_override,
+        next_obs_id: p.next_obs_id,
+        next_hyp_id: p.next_hyp_id,
+        observations: p.observations.clone(),
+        anchors: p.anchors.clone(),
+        modules: p.modules.clone(),
+        registers: p.registers.clone(),
+    }
+}
+
+/// Encodes all observations, anchors, arch/page settings, and modules into pretty canonical JSON.
+pub fn BlackboxProvider.to_evidence_json(p: BlackboxProvider) -> str fails { yastreb.YastrebError } {
+    let store = p.to_evidence_store()
+    yastreb.encode_canonical_pretty<BlackboxEvidenceStore>(store)?
+}
+
+/// Decodes persisted evidence JSON into this provider and recomputes inferred anonymous regions.
+pub fn BlackboxProvider.apply_evidence_json(mut p: BlackboxProvider, json_text: str)
+    fails { yastreb.YastrebError }
+{
+    let store = yastreb.decode_json<BlackboxEvidenceStore>(json_text)?
+    validate_page_size(store.page_size)?
+    if store.cluster_window == 0u64 {
+        fail yastreb.YastrebError.parse("persisted blackbox evidence has cluster_window == 0")
+    }
+    p.arch = store.arch
+    p.page_size = store.page_size
+    p.cluster_window = store.cluster_window
+    p.pac_mask_override = store.pac_mask_override
+    p.next_obs_id = if store.next_obs_id > 0u64 { store.next_obs_id } else { store.observations.len() + 1u64 }
+    p.next_hyp_id = if store.next_hyp_id > 0u64 { store.next_hyp_id } else { 1u64 }
+    p.observations = store.observations
+    p.anchors = store.anchors
+    p.modules = store.modules
+    p.registers = store.registers
+    // Ensure every loaded observation has a synchronized anchor entry.
+    let obs_copy = p.observations.clone()
+    for obs in obs_copy {
+        if p.get_anchor(obs.handle) is .None {
+            sync_anchor_for_observation(mut p, obs)
+        }
+    }
+    p.sync_inferred_regions()?
+}
+
+/// Resolves the evidence JSON file path from `path_override` or `config.evidence_dir`.
+/// A path ending in `.json` is treated as a standalone file; otherwise `blackbox-evidence.json` is joined.
+pub fn BlackboxProvider.resolve_evidence_path(
+    p: BlackboxProvider,
+    path_override: Option<str>,
+) -> str fails { yastreb.YastrebError } {
+    let raw_path = match path_override {
+        .Some(ov) => ov.trim(),
+        .None => match p.config.evidence_dir {
+            .Some(ed) => ed.trim(),
+            .None => "",
+        },
+    }
+    if raw_path.is_empty() {
+        fail yastreb.YastrebError.invalid_argument(
+            "no blackbox evidence path configured (pass path_override or set config.evidence_dir)",
+        )
+    }
+    if raw_path.ends_with(".json") {
+        raw_path
+    } else {
+        std.path.join(raw_path, EVIDENCE_FILENAME)
+    }
+}
+
+/// Persists all blackbox evidence as deterministic pretty JSON to `path_override` or `config.evidence_dir`.
+/// Creates parent directories automatically and returns the written file path.
+pub fn BlackboxProvider.save_evidence(
+    p: BlackboxProvider,
+    path_override: Option<str>,
+) -> str needs { std.sys.Fs } fails { yastreb.YastrebError } {
+    let file_path = p.resolve_evidence_path(path_override)?
+    let parent_opt = (try std.path.parent(file_path)).ok()
+    if parent_opt is .Some(parent) && !parent.is_empty() && parent != "." && parent != "/" {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            e => fail yastreb.YastrebError.from_io(e, "create blackbox evidence directory '$parent'"),
+        }
+    }
+    let json_text = p.to_evidence_json()?
+    let content = "$json_text\n"
+    try { std.sys.write_text(file_path, content)? } catch {
+        e => fail yastreb.YastrebError.from_io(e, "write blackbox evidence '$file_path'"),
+    }
+    file_path
+}
+
+/// Loads persisted blackbox evidence JSON from `path_override` or `config.evidence_dir`, returning
+/// the total observation count loaded.
+pub fn BlackboxProvider.load_evidence(
+    mut p: BlackboxProvider,
+    path_override: Option<str>,
+) -> u64 needs { std.sys.Fs } fails { yastreb.YastrebError } {
+    let file_path = p.resolve_evidence_path(path_override)?
+    let text = try { std.sys.Fs.read_text(file_path)? } catch {
+        std.sys.IoError { kind, path: ep, .. } => fail yastreb.YastrebError.io("read blackbox evidence '$ep': $kind"),
+        std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in blackbox evidence '$file_path' at byte $at"),
+    }
+    p.apply_evidence_json(text)?
+    p.observations.len()
+}
+
+// ---------------------------------------------------------------------------
+// RuntimeProvider Interface Methods (wired in src/provider.blood)
+// ---------------------------------------------------------------------------
 
 pub fn BlackboxProvider.get_memory_map(mut p: BlackboxProvider) -> Vec<yastreb.MemoryRegion>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
+    p.sync_inferred_regions()?
     p.regions.clone()
 }
 
 pub fn BlackboxProvider.get_modules(mut p: BlackboxProvider) -> Vec<yastreb.ModuleInfo>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
+    validate_page_size(p.page_size)?
     p.modules.clone()
 }
 
-pub fn BlackboxProvider.read_bytes(mut p: BlackboxProvider, space: yastreb.AddressSpace, addr: u64, _len: u64) -> Vec<u8>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
-    fails { yastreb.YastrebError }
-{
+pub fn BlackboxProvider.read_bytes(
+    mut p: BlackboxProvider,
+    space: yastreb.AddressSpace,
+    addr: u64,
+    _len: u64,
+) -> Vec<u8> fails { yastreb.YastrebError } {
     fail yastreb.YastrebError.unmapped_address(
         yastreb.format_hex_u64(addr),
         space.as_str(),
@@ -51,31 +1457,43 @@ pub fn BlackboxProvider.translate(
     from_space: yastreb.AddressSpace,
     to_space: yastreb.AddressSpace,
     addr: u64,
-) -> yastreb.TranslationResult
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
-    fails { yastreb.YastrebError }
-{
-    yastreb.translate_address_from_data(from_space, to_space, addr, p.modules, p.regions)?
+) -> yastreb.TranslationResult fails { yastreb.YastrebError } {
+    p.sync_inferred_regions()?
+    let norm = if from_space.is_virtual() {
+        normalize_blackbox_pointer(addr, p.arch, p.pac_mask_override)
+    } else {
+        NormalizedBlackboxPointer {
+            raw_value: addr,
+            canonical_value: addr,
+            pointer_flags: yastreb.PointerFlags.none(),
+            modified: false,
+            nudge: .None,
+        }
+    }
+    let res = yastreb.translate_address_from_data(from_space, to_space, norm.canonical_value, p.modules, p.regions)?
+    res.page_size = p.page_size
+    res.pointer_flags = norm.pointer_flags
+    move res
 }
 
 pub fn BlackboxProvider.get_arch_meta(mut p: BlackboxProvider) -> yastreb.ArchMeta
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
+    validate_page_size(p.page_size)?
     p.arch.clone()
 }
 
 pub fn BlackboxProvider.get_registers(mut p: BlackboxProvider) -> yastreb.RegisterSet
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    yastreb.RegisterSet.new(p.arch.arch)
+    validate_page_size(p.page_size)?
+    p.registers.clone()
 }
 
 pub fn BlackboxProvider.get_target_identity(mut p: BlackboxProvider) -> yastreb.TargetIdentity
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
+    validate_page_size(p.page_size)?
     yastreb.TargetIdentity {
         target: p.config.target.clone(),
         provider_kind: "blackbox",
@@ -84,18 +1502,30 @@ pub fn BlackboxProvider.get_target_identity(mut p: BlackboxProvider) -> yastreb.
     }
 }
 
-pub fn BlackboxProvider.classify_address(mut p: BlackboxProvider, space: yastreb.AddressSpace, addr: u64) -> yastreb.AddressClassification
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
-    fails { yastreb.YastrebError }
-{
-    yastreb.classify_address_from_data(space, addr, p.regions, p.modules)
+pub fn BlackboxProvider.classify_address(
+    mut p: BlackboxProvider,
+    space: yastreb.AddressSpace,
+    addr: u64,
+) -> yastreb.AddressClassification fails { yastreb.YastrebError } {
+    p.sync_inferred_regions()?
+    let canonical = if space.is_virtual() {
+        normalize_blackbox_pointer(addr, p.arch, p.pac_mask_override).canonical_value
+    } else {
+        addr
+    }
+    yastreb.classify_address_from_data(space, canonical, p.regions, p.modules)
 }
 
 pub fn BlackboxProvider.capture_snapshot(mut p: BlackboxProvider, epoch: u64) -> yastreb.SnapshotRecord
-    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
+    p.sync_inferred_regions()?
     let identity = p.get_target_identity()?
+    let regs_opt: Option<yastreb.RegisterSet> = if p.registers.regs.is_empty() {
+        .None
+    } else {
+        .Some(p.registers.clone())
+    }
     yastreb.SnapshotRecord {
         epoch,
         target: identity.target.clone(),
@@ -104,5 +1534,6 @@ pub fn BlackboxProvider.capture_snapshot(mut p: BlackboxProvider, epoch: u64) ->
         identity,
         regions: p.regions.clone(),
         modules: p.modules.clone(),
+        registers: regs_opt,
     }
 }
