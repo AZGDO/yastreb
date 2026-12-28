@@ -1,0 +1,626 @@
+/// Comprehensive unit and real loopback integration tests for `IosProvider`:
+/// - ARM64e bit-55 PAC/TBI normalization & nudge formatting
+/// - 16KB (`0x4000`) slide alignment guard (`ALIGNMENT_ERROR`)
+/// - Mach-O `LC_UUID` verification (`BINARY_MISMATCH_ERROR`)
+/// - Loopback mock Apple `debugserver` TCP server (`QStartNoAckMode`, `qHostInfo`, `qProcessInfo`,
+///   `qShlibInfoAddr`, `jGetLoadedDynamicLibrariesInfos`, `qMemoryRegionInfo`, `g`, `m`)
+/// - Loopback end-to-end `usbmuxd` -> `debugserver` Unix tunnel
+/// - Offline Apple `.ips` crash-report ingestion (header+body and body-only)
+namespace yastreb.providers.ios_tests
+
+// ---------------------------------------------------------------------------
+// Test Mock Server Helpers (RSP Framing + Realistic Apple debugserver Payloads)
+// ---------------------------------------------------------------------------
+
+priv fn mock_rsp_frame(payload: str) -> Vec<u8> {
+    let pb: [u8] = payload
+    let sum: u32 = 0u32
+    for i in 0u64..pb.len() {
+        sum = (sum + pb[i].to_u32()) & 0xffu32
+    }
+    let out = std.bytes.Bytes.with_capacity(pb.len() + 4u64)
+    out.push_byte('$')
+    out.push_bytes(pb)
+    out.push_byte('#')
+    out.push_hex(sum.to_u64(), 2u64, std.enc.Case.Lower)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mock_rsp_escape_json(json_text: str) -> str {
+    let bs: [u8] = json_text
+    let out = std.bytes.Bytes.with_capacity(bs.len() + 32u64)
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b == '$' || b == '#' || b == '}' || b == '*' {
+            out.push_byte('}')
+            out.push_byte(b ^ 0x20u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mock_loaded_libraries_json() -> str {
+    // 1. TargetApp (MH_EXECUTE): static __TEXT 0x100000000, runtime 0x104200000 -> app slide = +0x04200000 (16KB aligned)
+    // 2. Foundation (dyld shared cache): static __TEXT 0x180000000, runtime 0x18a210000 -> dsc slide = +0x0a210000 (16KB aligned)
+    // 3. libobjc.A.dylib (dyld shared cache): static __TEXT 0x180200000, runtime 0x18a410000 -> dsc slide = +0x0a210000 (16KB aligned)
+    let j = "{\"images\":["
+    j.push("{\"load_address\":4364173312,\"pathname\":\"/private/var/containers/Bundle/Application/UUID/TargetApp.app/TargetApp\",\"uuid\":\"11223344-5566-7788-99AA-BBCCDDEEFF00\",\"mach_header\":{\"magic\":4277009103,\"cputype\":16777228,\"cpusubtype\":2,\"filetype\":2},\"segments\":[")
+    j.push("{\"name\":\"__PAGEZERO\",\"vmaddr\":0,\"vmsize\":4294967296,\"fileoff\":0,\"filesize\":0,\"initprot\":0},")
+    j.push("{\"name\":\"__TEXT\",\"vmaddr\":4294967296,\"vmsize\":524288,\"fileoff\":0,\"filesize\":524288,\"initprot\":5},")
+    j.push("{\"name\":\"__DATA\",\"vmaddr\":4295491584,\"vmsize\":131072,\"fileoff\":524288,\"filesize\":65536,\"initprot\":3},")
+    j.push("{\"name\":\"__LINKEDIT\",\"vmaddr\":4295622656,\"vmsize\":65536,\"fileoff\":589824,\"filesize\":65536,\"initprot\":1}")
+    j.push("]},")
+    j.push("{\"load_address\":6612385792,\"pathname\":\"/System/Library/Frameworks/Foundation.framework/Foundation\",\"uuid\":\"AAAA1111-2222-3333-4444-555566667777\",\"mach_header\":{\"magic\":4277009103,\"cputype\":16777228,\"cpusubtype\":2,\"filetype\":6},\"segments\":[")
+    j.push("{\"name\":\"__TEXT\",\"vmaddr\":6442450944,\"vmsize\":1048576,\"fileoff\":0,\"filesize\":1048576,\"initprot\":5},")
+    j.push("{\"name\":\"__DATA\",\"vmaddr\":6443499520,\"vmsize\":262144,\"fileoff\":1048576,\"filesize\":262144,\"initprot\":3},")
+    j.push("{\"name\":\"__LINKEDIT\",\"vmaddr\":6443761664,\"vmsize\":131072,\"fileoff\":1310720,\"filesize\":131072,\"initprot\":1}")
+    j.push("]},")
+    j.push("{\"load_address\":6614482944,\"pathname\":\"/usr/lib/libobjc.A.dylib\",\"uuid\":\"BBBB1111-2222-3333-4444-555566667777\",\"mach_header\":{\"magic\":4277009103,\"cputype\":16777228,\"cpusubtype\":2,\"filetype\":6},\"segments\":[")
+    j.push("{\"name\":\"__TEXT\",\"vmaddr\":6444548096,\"vmsize\":524288,\"fileoff\":0,\"filesize\":524288,\"initprot\":5},")
+    j.push("{\"name\":\"__DATA\",\"vmaddr\":6445072384,\"vmsize\":131072,\"fileoff\":524288,\"filesize\":131072,\"initprot\":3},")
+    j.push("{\"name\":\"__LINKEDIT\",\"vmaddr\":6445203456,\"vmsize\":65536,\"fileoff\":655360,\"filesize\":65536,\"initprot\":1}")
+    j.push("]}]}")
+    j
+}
+
+priv fn mock_arm64_g_reply() -> str {
+    let b = std.bytes.Bytes.with_capacity(268u64)
+    // x0..x28
+    for i in 0u64..29u64 {
+        b.push_u64_le(0x0000_0001_0428_0000u64 + (i * 0x10u64))
+    }
+    // x29 / fp
+    b.push_u64_le(0x0000_0001_6fce_b080u64)
+    // x30 / lr (with ARM64e PAC signature!)
+    b.push_u64_le(0x8042_0001_8a41_44b0u64)
+    // sp
+    b.push_u64_le(0x0000_0001_6fce_b000u64)
+    // pc (TargetApp.__TEXT + 0x4000)
+    b.push_u64_le(0x0000_0001_0420_4000u64)
+    // cpsr (32-bit LE)
+    b.push_u32_le(0x6000_1000u32)
+    std.enc.hex_str(b.view_of())
+}
+
+priv fn mock_server_read_packet(conn: std.os.Fd, mut rx_buf: std.bytes.Bytes, mut rx_pos: u64) -> Option<str>
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    // Scan for '$'
+    loop {
+        if rx_pos >= rx_buf.len() {
+            rx_buf.clear()
+            rx_pos = 0u64
+            let n = std.sys.Net.recv_upto(conn, mut rx_buf, 4096u64)?
+            if n == 0u64 { return .None }
+        }
+        let b = rx_buf.byte(rx_pos)
+        rx_pos += 1u64
+        if b == '$' { break }
+    }
+    let payload = std.bytes.Bytes.new()
+    loop {
+        if rx_pos >= rx_buf.len() {
+            rx_buf.clear()
+            rx_pos = 0u64
+            let n = std.sys.Net.recv_upto(conn, mut rx_buf, 4096u64)?
+            if n == 0u64 { return .None }
+        }
+        let b = rx_buf.byte(rx_pos)
+        rx_pos += 1u64
+        if b == '#' { break }
+        payload.push_byte(b)
+    }
+    // Consume 2 checksum bytes
+    for _ in 0u64..2u64 {
+        if rx_pos >= rx_buf.len() {
+            rx_buf.clear()
+            rx_pos = 0u64
+            let n = std.sys.Net.recv_upto(conn, mut rx_buf, 4096u64)?
+            if n == 0u64 { return .None }
+        }
+        rx_pos += 1u64
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move payload))
+}
+
+priv fn serve_debugserver_session(conn: std.os.Fd, escape_json: bool)
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let rx_buf = std.bytes.Bytes.new()
+    let rx_pos: u64 = 0u64
+    let no_ack = false
+    let libs_raw = mock_loaded_libraries_json()
+    let libs_wire = if escape_json { mock_rsp_escape_json(libs_raw) } else { libs_raw }
+    let libs_frame = mock_rsp_frame(libs_wire)
+    let g_frame = mock_rsp_frame(mock_arm64_g_reply())
+
+    loop {
+        let cmd = match mock_server_read_packet(conn, mut rx_buf, mut rx_pos)? {
+            .Some(c) => c,
+            .None => break,
+        }
+        if !no_ack {
+            std.sys.Net.send(conn, b"+")?
+        }
+
+        if cmd.starts_with("jGetLoadedDynamicLibrariesInfos:") {
+            std.sys.Net.send(conn, libs_frame)?
+            continue
+        }
+        if cmd == "g" {
+            std.sys.Net.send(conn, g_frame)?
+            continue
+        }
+
+        let reply: str = if cmd == "QStartNoAckMode" {
+            no_ack = true
+            "OK"
+        } else if cmd == "qHostInfo" {
+            "cputype:16777228;cpusubtype:2;ostype:ios;vendor:apple;endian:little;ptrsize:8;vm-page-size:16384;addressing_bits:48;"
+        } else if cmd == "qProcessInfo" {
+            "pid:12cc;parent-pid:1;cputype:100000c;cpusubtype:2;ostype:ios;vendor:apple;endian:little;ptrsize:8;"
+        } else if cmd == "qShlibInfoAddr" {
+            "104800000"
+        } else if cmd == "qMemoryRegionInfo:0" {
+            "start:0;size:104200000;"
+        } else if cmd == "qMemoryRegionInfo:104200000" {
+            // name "5f5f54455854" == hex("__TEXT")
+            "start:104200000;size:80000;permissions:rx;name:5f5f54455854;flags:clean;"
+        } else if cmd == "qMemoryRegionInfo:104280000" {
+            "start:104280000;size:20000;permissions:rw;name:5f5f44415441;flags:dirty;"
+        } else if cmd == "qMemoryRegionInfo:1042a0000" {
+            "start:1042a0000;size:6ba40000;"
+        } else if cmd == "qMemoryRegionInfo:16fce0000" {
+            "start:16fce0000;size:10000;permissions:rw;type:stack;"
+        } else if cmd == "qMemoryRegionInfo:16fcf0000" {
+            "start:16fcf0000;size:1a520000;"
+        } else if cmd == "qMemoryRegionInfo:18a210000" {
+            "start:18a210000;size:100000;permissions:rx;"
+        } else if cmd == "qMemoryRegionInfo:18a310000" {
+            "start:18a310000;size:100000;"
+        } else if cmd == "qMemoryRegionInfo:18a410000" {
+            "start:18a410000;size:80000;permissions:rx;"
+        } else if cmd.starts_with("qMemoryRegionInfo:") {
+            "error:address out of range"
+        } else if cmd == "m18a4144b0,8" {
+            // ARM64 objc_msgSend prologue: cmp x0, #0 (3f 00 00 f1); b.le ... (6d 01 00 54)
+            "3f0000f16d010054"
+        } else if cmd == "m104204000,4" {
+            "fd7bbfa9"
+        } else if cmd.starts_with("m") {
+            "E08"
+        } else {
+            ""
+        }
+        let frame = mock_rsp_frame(reply)
+        std.sys.Net.send(conn, frame)?
+    }
+}
+
+priv fn sample_ips_header_and_body(header_uuid: str) -> str {
+    let h = "{\"app_name\":\"TargetApp\",\"timestamp\":\"2026-03-10 12:00:00.00 +0000\",\"slice_uuid\":\"$header_uuid\",\"bundleID\":\"com.example.TargetApp\",\"bug_type\":\"309\",\"os_version\":\"iPhone OS 17.4.1 (21E236)\"}\n"
+    let b = "{"
+    b.push("\"version\":2,\"pid\":4812,\"procName\":\"TargetApp\",\"cpuType\":\"ARM-64\",")
+    b.push("\"sharedCache\":{\"base\":6612385792,\"size\":3758096384,\"uuid\":\"DDDDDDDD-EEEE-FFFF-0000-111122223333\"},")
+    b.push("\"faultingThread\":0,\"threads\":[{")
+    b.push("\"triggered\":true,\"id\":9901,")
+    b.push("\"threadState\":{")
+    b.push("\"x\":[{\"value\":4364173312},{\"value\":6614482944}],")
+    b.push("\"fp\":{\"value\":6170783872},\"lr\":{\"value\":9241949657489999024},\"sp\":{\"value\":6170783744},\"pc\":{\"value\":6614500528},\"cpsr\":{\"value\":1610612736},\"esr\":{\"value\":2449473542}")
+    b.push("},")
+    b.push("\"frames\":[")
+    b.push("{\"imageOffset\":17584,\"symbol\":\"objc_msgSend\",\"symbolLocation\":0,\"imageIndex\":1},")
+    b.push("{\"imageOffset\":16384,\"symbol\":\"_handle_packet\",\"symbolLocation\":16,\"imageIndex\":0}")
+    b.push("]}],")
+    b.push("\"usedImages\":[")
+    b.push("{\"source\":\"P\",\"arch\":\"arm64e\",\"base\":4364173312,\"size\":524288,\"uuid\":\"11223344-5566-7788-99AA-BBCCDDEEFF00\",\"path\":\"/private/var/containers/Bundle/Application/UUID/TargetApp.app/TargetApp\",\"name\":\"TargetApp\"},")
+    b.push("{\"source\":\"C\",\"arch\":\"arm64e\",\"base\":6614482944,\"size\":524288,\"uuid\":\"BBBB1111-2222-3333-4444-555566667777\",\"path\":\"/usr/lib/libobjc.A.dylib\",\"name\":\"libobjc.A.dylib\"}")
+    b.push("]}")
+    "$h$b"
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests: ARM64e PAC/TBI Normalization, 16KB Slide Guard, LC_UUID Guard
+// ---------------------------------------------------------------------------
+
+test "ARM64e PAC/TBI bit-55 sign-extension stripping and info nudge formatting" {
+    let ios_arch = yastreb.ArchMeta.arm64e_ios()
+    assert ios_arch.page_size == 0x4000u64
+
+    // Example 1: user pointer with PAC+TBI bits (bit 55 == 0)
+    let n1 = yastreb.providers.ios.normalize_arm64e_pointer(0x8042_0001_8a21_44b0u64, ios_arch)
+    assert n1.raw_value == 0x8042_0001_8a21_44b0u64
+    assert n1.canonical_value == 0x0000_0001_8a21_44b0u64
+    assert n1.flags.has(.Arm64ePacStripped)
+    assert n1.flags.has(.Aarch64TbiStripped)
+    assert !n1.flags.has(.KernelSignExtended)
+    assert n1.nudge == .Some("[INFO] Stripped arm64e PAC/TBI bits from 0x804200018a2144b0 -> 0x000000018a2144b0")
+
+    // Example 2: user pointer with PAC+TBI bits (bit 55 == 0)
+    let n2 = yastreb.providers.ios.normalize_arm64e_pointer(0x9c21_0001_8004_2100u64, ios_arch)
+    assert n2.canonical_value == 0x0000_0001_8004_2100u64
+    assert n2.flags.has(.Arm64ePacStripped)
+    assert n2.nudge == .Some("[INFO] Stripped arm64e PAC/TBI bits from 0x9c21000180042100 -> 0x0000000180042100")
+
+    // Example 3: signed kernel pointer (bit 55 == 1) sign-extends upper bits to 0xffff...
+    let n3 = yastreb.providers.ios.normalize_arm64e_pointer(0xa4c3_fff0_0700_4000u64, ios_arch)
+    assert n3.canonical_value == 0xffff_fff0_0700_4000u64
+    assert n3.flags.has(.Arm64ePacStripped)
+    assert n3.flags.has(.KernelSignExtended)
+    assert n3.nudge == .Some("[INFO] Stripped arm64e PAC/TBI bits from 0xa4c3fff007004000 -> 0xfffffff007004000")
+
+    // Clean canonical user and kernel pointers are untouched (no flags, no nudge).
+    let clean_u = yastreb.providers.ios.normalize_arm64e_pointer(0x0000_0001_8a21_44b0u64, ios_arch)
+    assert clean_u.canonical_value == 0x0000_0001_8a21_44b0u64
+    assert clean_u.flags.is_empty() && clean_u.nudge is .None
+
+    let clean_k = yastreb.providers.ios.normalize_arm64e_pointer(0xffff_fff0_0700_4000u64, ios_arch)
+    assert clean_k.canonical_value == 0xffff_fff0_0700_4000u64
+    assert clean_k.flags.is_empty() && clean_k.nudge is .None
+}
+
+test "16KB iOS slide alignment guard rejects non-0x4000 slides with ALIGNMENT_ERROR" {
+    // Valid 16KB-aligned positive, zero, and negative slides.
+    yastreb.providers.ios.validate_ios_slide(0i64)?
+    yastreb.providers.ios.validate_ios_slide(0x4000i64)?
+    yastreb.providers.ios.validate_ios_slide(0x0420_0000i64)?
+    yastreb.providers.ios.validate_ios_slide(0x0a21_0000i64)?
+    yastreb.providers.ios.validate_ios_slide(-0x4000i64)?
+
+    // Invalid 4KB slide (0x1000) and unaligned slide (0x4004) fail ALIGNMENT_ERROR.
+    let bad_4k = try {
+        yastreb.providers.ios.validate_ios_slide(0x1000i64)?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .AlignmentError,
+    }
+    assert bad_4k
+
+    let bad_neg = try {
+        yastreb.providers.ios.validate_ios_slide(-0x1000i64)?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .AlignmentError,
+    }
+    assert bad_neg
+
+    // Non-16KB slide inside jGetLoadedDynamicLibrariesInfos JSON is rejected immediately.
+    let bad_json = "{\"images\":[{\"load_address\":4294971392,\"pathname\":\"/app/Bad\",\"uuid\":\"11223344-5566-7788-99aa-bbccddeeff00\",\"segments\":[{\"name\":\"__TEXT\",\"vmaddr\":4294967296,\"vmsize\":16384}]}]}"
+    let rejected_json = try {
+        let _ = yastreb.providers.ios.parse_loaded_libraries_json(bad_json, .Arm64e)?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .AlignmentError,
+    }
+    assert rejected_json
+}
+
+test "Mach-O LC_UUID verification normalizes case/dashes and fails BINARY_MISMATCH_ERROR on mismatch" {
+    let live_mod = yastreb.ModuleInfo {
+        name: "TargetApp",
+        path: "/private/var/containers/Bundle/Application/UUID/TargetApp.app/TargetApp",
+        build_uuid: "11223344-5566-7788-99AA-BBCCDDEEFF00",
+        format: "macho",
+        arch: .Arm64e,
+        static_base: 0x0000_0001_0000_0000u64,
+        runtime_base: .Some(0x0000_0001_0420_0000u64),
+        size: 0x80000u64,
+        slide: .Some(0x0420_0000i64),
+    }
+
+    // Exact, lowercase, and undashed forms all pass.
+    yastreb.providers.ios.verify_module_uuid("11223344-5566-7788-99AA-BBCCDDEEFF00", live_mod)?
+    yastreb.providers.ios.verify_module_uuid("11223344-5566-7788-99aa-bbccddeeff00", live_mod)?
+    yastreb.providers.ios.verify_module_uuid("112233445566778899aabbccddeeff00", live_mod)?
+
+    // Different UUID fails BINARY_MISMATCH_ERROR with expected/actual populated.
+    let mismatch = try {
+        yastreb.providers.ios.verify_module_uuid("deadbeef-0000-1111-2222-333344445555", live_mod)?
+        false
+    } catch {
+        yastreb.YastrebError { code, expected, actual, .. } =>
+            code == .BinaryMismatchError
+            && expected == .Some("deadbeef-0000-1111-2222-333344445555")
+            && actual == .Some("11223344-5566-7788-99aa-bbccddeeff00"),
+    }
+    assert mismatch
+}
+
+// ---------------------------------------------------------------------------
+// Loopback Integration Test: Mock Apple debugserver TCP Server
+// ---------------------------------------------------------------------------
+
+test "loopback mock Apple debugserver TCP server: modules, separated slides, memory map, registers, PAC read of objc_msgSend" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork {
+                // Accept 3 connections:
+                // 1) Initial sync (QStartNoAckMode + qHostInfo + qProcessInfo + qShlibInfoAddr + jGetLoadedDynamicLibrariesInfos + qMemoryRegionInfo + g)
+                // 2) Live PAC-stripped read_bytes for objc_msgSend (`m18a4144b0,8` -> `3f0000f16d010054`)
+                // 3) Unmapped read_bytes (`mdeadbeef,4` -> `E08`)
+                for _ in 0u64..3u64 {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    serve_debugserver_session(conn, true)?
+                }
+            }
+            errdefer srv.cancel()
+
+            let cfg = yastreb.parse_target_uri("ios:gdb://127.0.0.1:$port")?
+            let ios = yastreb.providers.ios.IosProvider.from_config(cfg)?
+
+            // 1. Modules & separated app vs dyld shared cache slides.
+            let mods = ios.get_modules()?
+            assert mods.len() == 3u64
+            assert mods[0].name == "TargetApp"
+            assert mods[0].build_uuid == "11223344-5566-7788-99aa-bbccddeeff00"
+            assert mods[0].runtime_base == .Some(0x0000_0001_0420_0000u64)
+            assert mods[0].static_base == 0x0000_0001_0000_0000u64
+            assert mods[0].slide == .Some(0x0420_0000i64)
+            assert mods[0].segments.len() == 4u64
+
+            assert mods[1].name == "Foundation"
+            assert mods[1].runtime_base == .Some(0x0000_0001_8a21_0000u64)
+            assert mods[1].slide == .Some(0x0a21_0000i64)
+
+            assert mods[2].name == "libobjc.A.dylib"
+            assert mods[2].runtime_base == .Some(0x0000_0001_8a41_0000u64)
+            assert mods[2].slide == .Some(0x0a21_0000i64)
+
+            // Verify app binary slide and dyld shared cache slide are tracked independently!
+            assert ios.slides.app_module == .Some("TargetApp")
+            assert ios.slides.app_binary_slide == .Some(0x0420_0000i64)
+            assert ios.slides.dyld_shared_cache_slide == .Some(0x0a21_0000i64)
+            assert ios.slides.shared_cache_modules.len() == 2u64
+
+            // 2. ArchMeta & TargetIdentity from qHostInfo / qProcessInfo / qShlibInfoAddr.
+            let arch = ios.get_arch_meta()?
+            assert arch.arch == .Arm64e && arch.page_size == 0x4000u64 && arch.has_pac && arch.has_tbi
+            assert ios.shlib_info_addr == .Some(0x0000_0001_0480_0000u64)
+
+            let id = ios.get_target_identity()?
+            assert id.pid == .Some(0x12ccu64)
+            assert id.process_name == .Some("TargetApp")
+            assert id.main_build_uuid == .Some("11223344-5566-7788-99aa-bbccddeeff00")
+
+            // 3. Memory map & PAC-aware classify_address.
+            let regions = ios.get_memory_map()?
+            assert regions.len() == 5u64
+            let cls_objc = ios.classify_address(.RuntimeVa, 0x8042_0001_8a41_44b0u64)?
+            assert cls_objc.mapped
+            assert cls_objc.class == .DyldSharedCache
+            assert cls_objc.perms == "r-x"
+            assert cls_objc.module == .Some("libobjc.A.dylib")
+            assert cls_objc.segment == .Some("__TEXT")
+
+            let cls_stack = ios.classify_address(.RuntimeVa, 0x0000_0001_6fce_b000u64)?
+            assert cls_stack.mapped && cls_stack.class == .Stack && cls_stack.perms == "rw-"
+
+            // 4. Registers from `g`.
+            let regs = ios.get_registers()?
+            assert regs.pc() == .Some(0x0000_0001_0420_4000u64)
+            assert regs.sp() == .Some(0x0000_0001_6fce_b000u64)
+            assert regs.fp() == .Some(0x0000_0001_6fce_b080u64)
+            assert regs.get("x29") == .Some(0x0000_0001_6fce_b080u64)
+            assert regs.lr() == .Some(0x8042_0001_8a41_44b0u64)
+            assert regs.get("x30") == .Some(0x8042_0001_8a41_44b0u64)
+            assert regs.get("x0") == .Some(0x0000_0001_0428_0000u64)
+            assert regs.get("x28") == .Some(0x0000_0001_0428_01c0u64)
+
+            // 5. Coordinate translation (`runtime_va = static_va + slide`) for app and PAC-signed dyld address.
+            let app_rt = ios.translate(.StaticVa, .RuntimeVa, 0x0000_0001_0000_4000u64)?
+            assert app_rt.output_value == 0x0000_0001_0420_4000u64
+            assert app_rt.slide == .Some(0x0420_0000i64)
+            assert app_rt.page_size == 0x4000u64
+
+            let dsc_static = ios.translate(.RuntimeVa, .StaticVa, 0x8042_0001_8a41_44b0u64)?
+            assert dsc_static.input_value == 0x8042_0001_8a41_44b0u64
+            assert dsc_static.output_value == 0x0000_0001_8020_44b0u64
+            assert dsc_static.slide == .Some(0x0a21_0000i64)
+            assert dsc_static.page_size == 0x4000u64
+            assert dsc_static.pointer_flags.has(.Arm64ePacStripped)
+
+            // 6. Live memory read of `objc_msgSend` using a PAC-signed pointer!
+            let objc_bytes = ios.read_bytes(.RuntimeVa, 0x8042_0001_8a41_44b0u64, 8u64)?
+            assert objc_bytes == [0x3fu8, 0x00u8, 0x00u8, 0xf1u8, 0x6du8, 0x01u8, 0x00u8, 0x54u8]
+            assert !ios.last_nudges.is_empty()
+            assert ios.last_nudges[0].starts_with("[INFO] Stripped arm64e PAC/TBI bits from ")
+
+            // 7. Unmapped memory read returns UNMAPPED_ADDRESS_ERROR.
+            let unmapped = try {
+                let _ = ios.read_bytes(.RuntimeVa, 0xdead_beefu64, 4u64)?
+                false
+            } catch {
+                yastreb.YastrebError { code, .. } => code == .UnmappedAddressError,
+            }
+            assert unmapped
+
+            // 8. Capture snapshot and verify JSON round-trip.
+            let snap = ios.capture_snapshot(1u64)?
+            assert snap.epoch == 1u64 && snap.modules.len() == 3u64 && snap.regions.len() == 5u64
+            let snap_json = yastreb.encode_compact(snap)
+            let snap_rt: yastreb.SnapshotRecord = yastreb.decode_json(snap_json)?
+            assert snap_rt == snap
+
+            assert srv.join() is .Ok(_)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loopback Integration Test: End-to-End usbmuxd Unix Tunnel -> debugserver
+// ---------------------------------------------------------------------------
+
+test "end-to-end IosProvider over loopback usbmuxd Unix socket tunnel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "yios")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sock_path = std.path.join(dir.path(), "m")
+        let listener = std.sys.Unix.listen(sock_path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let dev_props: Vec<(str, yastreb.transport.usbmux.PlistValue)> = [
+            ("ConnectionType", .Str("USB")),
+            ("DeviceID", .Int(99i64)),
+            ("ProductID", .Int(4776i64)),
+            ("SerialNumber", .Str("00008130-0011223344556677")),
+        ]
+        let dev_entry: Vec<(str, yastreb.transport.usbmux.PlistValue)> = [
+            ("DeviceID", .Int(99i64)),
+            ("MessageType", .Str("Attached")),
+            ("Properties", .Dict(move dev_props)),
+        ]
+        let list_reply = yastreb.transport.usbmux.encode_plist(.Dict([("DeviceList", .Array([.Dict(move dev_entry)]))]))
+        let ok_reply = yastreb.transport.usbmux.encode_plist(.Dict([("MessageType", .Str("Result")), ("Number", .Int(0i64))]))
+
+        scope {
+            let srv = fork {
+                try {
+                    // 2 connections for sync: ListDevices + Connect(-> debugserver RSP)
+                    for _ in 0u64..2u64 {
+                        let conn = std.sys.Net.accept(listener)?
+                        defer std.sys.Net.close_quiet(move conn)
+                        let pkt = yastreb.transport.usbmux.recv_packet(conn)?
+                        let root = yastreb.transport.usbmux.parse_plist(pkt.body)?
+                        let msg_type = match root.dict_get("MessageType") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => "",
+                        }
+                        if msg_type == "ListDevices" {
+                            yastreb.transport.usbmux.send_packet(conn, pkt.header.tag, list_reply)?
+                        } else if msg_type == "Connect" {
+                            yastreb.transport.usbmux.send_packet(conn, pkt.header.tag, ok_reply)?
+                            serve_debugserver_session(conn, false)?
+                        }
+                    }
+                } catch {
+                    std.sys.IoError { kind, path: p } => fail yastreb.YastrebError.io("$p: $kind"),
+                    e => fail e,
+                }
+            }
+            errdefer srv.cancel()
+
+            let cfg = yastreb.ProviderConfig {
+                kind: .Ios,
+                target: "ios:usbmux://00008130-0011223344556677:2345,mux=$sock_path",
+            }
+            let prov = yastreb.open_provider(cfg)?
+            assert prov.kind() == .Ios
+            let snap = prov.capture_snapshot(2u64)?
+            assert snap.epoch == 2u64
+            assert snap.identity.udid == .Some("00008130-0011223344556677")
+            assert snap.identity.pid == .Some(0x12ccu64)
+            assert snap.modules.len() == 3u64
+            assert prov.get_modules()?.len() == 3u64
+            assert prov.get_memory_map()?.len() == 5u64
+            let tr = prov.translate(.StaticVa, .RuntimeVa, 0x0000_0001_0000_4000u64)?
+            assert tr.output_value == 0x0000_0001_0420_4000u64
+            let cl = prov.classify_address(.RuntimeVa, 0x8042_0001_8a41_44b0u64)?
+            assert cl.mapped && cl.class == .DyldSharedCache
+
+            assert srv.join() is .Ok(_)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offline Apple `.ips` Crash-Report Ingestion Tests
+// ---------------------------------------------------------------------------
+
+test "offline .ips crash report ingestion parses usedImages, slides, registers, frames, and PAC translation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "yips")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ips_path = std.path.join(dir.path(), "TargetApp-2026-03-10.ips")
+        std.sys.write_text(ips_path, sample_ips_header_and_body("11223344-5566-7788-99aa-bbccddeeff00"))?
+
+        let cfg = yastreb.ProviderConfig {
+            kind: .Ios,
+            target: "ios:ips://$ips_path",
+        }
+        let ios = yastreb.providers.ios.IosProvider.from_config(cfg)?
+        assert ios.mode == .OfflineIps
+        assert ios.get_arch_meta()?.page_size == 0x4000u64
+
+        let id = ios.get_target_identity()?
+        assert id.pid == .Some(4812u64)
+        assert id.process_name == .Some("TargetApp")
+        assert id.main_build_uuid == .Some("11223344-5566-7788-99aa-bbccddeeff00")
+
+        let mods = ios.get_modules()?
+        assert mods.len() == 2u64
+        assert mods[0].name == "TargetApp" && mods[0].slide == .Some(0x0420_0000i64)
+        assert mods[1].name == "libobjc.A.dylib" && mods[1].slide == .Some(0x0a21_0000i64)
+        assert ios.slides.app_binary_slide == .Some(0x0420_0000i64)
+        assert ios.slides.dyld_shared_cache_slide == .Some(0x0a21_0000i64)
+
+        let regs = ios.get_registers()?
+        assert regs.pc() == .Some(0x0000_0001_8a41_44b0u64)
+        assert regs.sp() == .Some(0x0000_0001_6fce_b000u64)
+        assert regs.fp() == .Some(0x0000_0001_6fce_b080u64)
+        assert regs.get("x0") == .Some(0x0000_0001_0420_0000u64)
+        assert regs.get("esr") == .Some(2449473542u64)
+
+        // Faulting frames enriched symbol table for classify_address!
+        assert ios.ips_frames.len() == 2u64
+        assert ios.ips_frames[0].symbol == .Some("objc_msgSend")
+        assert ios.ips_frames[0].runtime_addr == .Some(0x0000_0001_8a41_44b0u64)
+
+        let cls = ios.classify_address(.RuntimeVa, 0x8042_0001_8a41_44b0u64)?
+        assert cls.mapped && cls.class == .DyldSharedCache
+        assert cls.module == .Some("libobjc.A.dylib")
+        assert cls.symbol == .Some("objc_msgSend")
+
+        // Static <-> Runtime translation works offline from .ips slides!
+        let to_rt = ios.translate(.StaticVa, .RuntimeVa, 0x0000_0001_0000_4000u64)?
+        assert to_rt.output_value == 0x0000_0001_0420_4000u64
+        assert to_rt.page_size == 0x4000u64
+
+        // Live memory reads cleanly fail with UNSUPPORTED_OPERATION_ERROR in offline mode.
+        let no_mem = try {
+            let _ = ios.read_bytes(.RuntimeVa, 0x0000_0001_0420_4000u64, 4u64)?
+            false
+        } catch {
+            yastreb.YastrebError { code, .. } => code == .UnsupportedOperationError,
+        }
+        assert no_mem
+
+        // Also test loading via `evidence_dir` pointing to directory containing the .ips file.
+        let dir_cfg = yastreb.ProviderConfig {
+            kind: .Ios,
+            target: "ios:offline",
+            evidence_dir: .Some(dir.path()),
+        }
+        let ios_from_dir = yastreb.providers.ios.IosProvider.from_config(dir_cfg)?
+        assert ios_from_dir.mode == .OfflineIps && ios_from_dir.get_modules()?.len() == 2u64
+    }
+}
+
+test "offline .ips body-only JSON and header slice_uuid mismatch detection" {
+    let body_only = "{\"version\":2,\"pid\":777,\"procName\":\"MiniApp\",\"usedImages\":[{\"source\":\"P\",\"arch\":\"arm64\",\"base\":4364173312,\"size\":16384,\"uuid\":\"aaaa1111-2222-3333-4444-555566667777\",\"path\":\"/app/MiniApp.app/MiniApp\",\"name\":\"MiniApp\"}]}"
+    let parsed = yastreb.providers.ios.parse_ips_report(body_only, "ios:mini.ips")?
+    assert parsed.identity.pid == .Some(777u64)
+    assert parsed.arch.arch == .Arm64 && !parsed.arch.has_pac
+    assert parsed.modules.len() == 1u64 && parsed.modules[0].slide == .Some(0x0420_0000i64)
+
+    // Header slice_uuid disagrees with main 'P' image UUID -> BINARY_MISMATCH_ERROR.
+    let bad_ips = sample_ips_header_and_body("ffffffff-ffff-ffff-ffff-ffffffffffff")
+    let uuid_err = try {
+        let _ = yastreb.providers.ios.parse_ips_report(bad_ips, "ios:bad.ips")?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .BinaryMismatchError,
+    }
+    assert uuid_err
+}

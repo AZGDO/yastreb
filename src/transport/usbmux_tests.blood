@@ -1,0 +1,279 @@
+/// Unit and real loopback integration tests for pure-Blood `usbmuxd` v1 framing,
+/// XML plist codec, `ListDevices`/`Connect`/`Result` RPCs, and CoreDevice/pymobiledevice3
+/// tunnel URI & JSON resolution.
+namespace yastreb.transport.usbmux_tests
+
+priv fn make_device_list_reply() -> str {
+    let dev1_props: Vec<(str, yastreb.transport.usbmux.PlistValue)> = [
+        ("ConnectionType", .Str("Network")),
+        ("DeviceID", .Int(10i64)),
+        ("EscapedFullServiceName", .Str("00:11:22._apple-mobdev2._tcp.local.")),
+        ("ProductID", .Int(4776i64)),
+        ("SerialNumber", .Str("00008130-NET0000000000001")),
+    ]
+    let dev1: Vec<(str, yastreb.transport.usbmux.PlistValue)> = [
+        ("DeviceID", .Int(10i64)),
+        ("MessageType", .Str("Attached")),
+        ("Properties", .Dict(move dev1_props)),
+    ]
+    let dev2_props: Vec<(str, yastreb.transport.usbmux.PlistValue)> = [
+        ("ConnectionType", .Str("USB")),
+        ("DeviceID", .Int(42i64)),
+        ("LocationID", .Int(336592896i64)),
+        ("ProductID", .Int(4776i64)),
+        ("SerialNumber", .Str("00008130-0011223344556677")),
+    ]
+    let dev2: Vec<(str, yastreb.transport.usbmux.PlistValue)> = [
+        ("DeviceID", .Int(42i64)),
+        ("MessageType", .Str("Attached")),
+        ("Properties", .Dict(move dev2_props)),
+    ]
+    let root: Vec<(str, yastreb.transport.usbmux.PlistValue)> = [
+        ("DeviceList", .Array([.Dict(move dev1), .Dict(move dev2)])),
+    ]
+    yastreb.transport.usbmux.encode_plist(.Dict(move root))
+}
+
+priv fn make_result_reply(code: i64) -> str {
+    let root: Vec<(str, yastreb.transport.usbmux.PlistValue)> = [
+        ("MessageType", .Str("Result")),
+        ("Number", .Int(code)),
+    ]
+    yastreb.transport.usbmux.encode_plist(.Dict(move root))
+}
+
+test "usbmuxd v1 16-byte LE binary framing and htons_u16 round-trip" {
+    assert yastreb.transport.usbmux.htons_u16(62078u16) == 32498u16
+    assert yastreb.transport.usbmux.htons_u16(1234u16) == 53764u16
+    assert yastreb.transport.usbmux.htons_u16(yastreb.transport.usbmux.htons_u16(2345u16)) == 2345u16
+
+    let plist_body = yastreb.transport.usbmux.build_list_devices_plist()
+    let frame = yastreb.transport.usbmux.encode_packet(7u32, plist_body)?
+    assert frame.len() == 16u64 + plist_body.len()
+    assert std.bytes.load_u32_le(frame.view_of(), 0u64) == frame.len().to_u32()
+    assert std.bytes.load_u32_le(frame.view_of(), 4u64) == 1u32
+    assert std.bytes.load_u32_le(frame.view_of(), 8u64) == 8u32
+    assert std.bytes.load_u32_le(frame.view_of(), 12u64) == 7u32
+
+    let decoded = yastreb.transport.usbmux.decode_packet(frame.view_of())?
+    assert decoded.header.length == frame.len().to_u32()
+    assert decoded.header.version == yastreb.transport.usbmux.USBMUX_PROTOCOL_PLIST
+    assert decoded.header.message == yastreb.transport.usbmux.USBMUX_MSG_PLIST
+    assert decoded.header.tag == 7u32
+    assert decoded.body == plist_body
+
+    // Truncated header fails with PARSE_ERROR.
+    let truncated = try {
+        let _ = yastreb.transport.usbmux.decode_header(b"\x10\x00\x00\x00")?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .ParseError,
+    }
+    assert truncated
+}
+
+test "pure-Blood XML plist builder and parser handles entities, comments, Connect port order, ListDevices, and Result" {
+    let connect_xml = yastreb.transport.usbmux.build_connect_plist(42u32, 62078u16)
+    let parsed_connect = yastreb.transport.usbmux.parse_plist(connect_xml)?
+    assert parsed_connect.dict_get("MessageType") == .Some(.Str("Connect"))
+    assert parsed_connect.dict_get("DeviceID") == .Some(.Int(42i64))
+    assert parsed_connect.dict_get("PortNumber") == .Some(.Int(32498i64))
+
+    // Test entity escaping, comments, booleans, <data>, and self-closing tags.
+    let tricky_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- sample -->\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos;</string><key>Ok</key><true/><key>Fail</key><false/><key>Raw</key><data>AQID</data><key>EmptyDict</key><dict/><key>EmptyArr</key><array/></dict></plist>"
+    let tricky = yastreb.transport.usbmux.parse_plist(tricky_xml)?
+    assert tricky.dict_get("Label") == .Some(.Str("a & b <c> \"d\" 'e'"))
+    assert tricky.dict_get("Ok") == .Some(.Bool(true))
+    assert tricky.dict_get("Fail") == .Some(.Bool(false))
+    assert tricky.dict_get("Raw") == .Some(.Data("AQID"))
+    assert tricky.dict_get("EmptyDict") == .Some(.Dict([]))
+    assert tricky.dict_get("EmptyArr") == .Some(.Array([]))
+
+    // ListDevices parsing.
+    let devs = yastreb.transport.usbmux.parse_device_list_plist(make_device_list_reply())?
+    assert devs.len() == 2u64
+    assert devs[0].device_id == 10u32 && devs[0].connection_type == "Network"
+    assert devs[1].device_id == 42u32
+    assert devs[1].serial_number == "00008130-0011223344556677"
+    assert devs[1].connection_type == "USB"
+    assert devs[1].product_id == 4776u32
+    assert devs[1].location_id == 336592896u64
+
+    // Result parsing (success + error codes).
+    let ok_res = yastreb.transport.usbmux.parse_result_plist(make_result_reply(0i64))?
+    assert ok_res.is_ok() && ok_res.error_label() == "OK"
+    let err_res = yastreb.transport.usbmux.parse_result_plist(make_result_reply(3i64))?
+    assert !err_res.is_ok() && err_res.error_label() == "ConnRefused"
+}
+
+test "CoreDevice and pymobiledevice3 tunnel URI and JSON resolution" {
+    let ep_tcp = yastreb.transport.usbmux.parse_endpoint_uri("tcp://127.0.0.1:54321", .None)?
+    assert ep_tcp == .Tcp { host: "127.0.0.1", port: 54321u16 }
+
+    let ep_v6 = yastreb.transport.usbmux.parse_endpoint_uri("tcp://[::1]:54321", .None)?
+    assert ep_v6 == .Tcp { host: "::1", port: 54321u16 }
+
+    let ep_unix = yastreb.transport.usbmux.parse_endpoint_uri("unix:/tmp/dbg.sock", .None)?
+    assert ep_unix == .Unix { path: "/tmp/dbg.sock" }
+
+    let ep_mux = yastreb.transport.usbmux.parse_endpoint_uri("usbmux://00008130-0011223344556677:2345", .Some("/tmp/mux.sock"))?
+    assert ep_mux == .Usbmux {
+        usbmux_transport: .UnixSocket { path: "/tmp/mux.sock" },
+        udid: .Some("00008130-0011223344556677"),
+        port: 2345u16,
+    }
+
+    // Flat pymobiledevice3 tunnel JSON.
+    let flat_info = yastreb.transport.usbmux.parse_pymobiledevice3_tunnel_json(
+        "{\"address\":\"127.0.0.1\",\"port\":58123,\"udid\":\"00008130-0011223344556677\",\"service\":\"com.apple.debugserver\"}",
+    )?
+    assert flat_info.address == "127.0.0.1" && flat_info.port == 58123u16
+    assert flat_info.udid == .Some("00008130-0011223344556677")
+
+    // tunneld UDID-keyed JSON map shape.
+    let tunneld_info = yastreb.transport.usbmux.parse_pymobiledevice3_tunnel_json(
+        "{\"00008130-0011223344556677\":[{\"tunnel-address\":\"fd12:3456::1\",\"tunnel-port\":49152}]}",
+    )?
+    assert tunneld_info.address == "fd12:3456::1"
+    assert tunneld_info.port == 49152u16
+    assert tunneld_info.udid == .Some("00008130-0011223344556677")
+
+    // Resolve from ProviderConfig using a real tunnel JSON file on disk.
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "ytun")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let tun_path = std.path.join(dir.path(), "t.json")
+        std.sys.write_text(tun_path, "{\"host\":\"127.0.0.1\",\"debugserver_port\":61234}")?
+        let cfg = yastreb.ProviderConfig {
+            kind: .Ios,
+            target: "ios:tunnel://$tun_path",
+        }
+        let resolved = yastreb.transport.usbmux.resolve_endpoint_from_config(cfg)?
+        assert resolved == .Tcp { host: "127.0.0.1", port: 61234u16 }
+    }
+}
+
+test "loopback mock usbmuxd Unix socket server handles ListDevices, Connect tunnel, and ConnRefused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "ymux")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sock_path = std.path.join(dir.path(), "u")
+        let listener = std.sys.Unix.listen(sock_path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let dev_list_xml = make_device_list_reply()
+        let ok_xml = make_result_reply(0i64)
+        let refused_xml = make_result_reply(3i64)
+
+        scope {
+            let srv = fork {
+                try {
+                    // Request 1: ListDevices (from explicit list_devices call)
+                    // Request 2: ListDevices (from connect_udid_port)
+                    // Request 3: Connect device_id=42 port=2345 (OK + tunneled data exchange)
+                    // Request 4: Connect device_id=42 port=9999 (ConnRefused)
+                    for _ in 0u64..4u64 {
+                        let conn = std.sys.Net.accept(listener)?
+                        defer std.sys.Net.close_quiet(move conn)
+                        let pkt = yastreb.transport.usbmux.recv_packet(conn)?
+                        let root = yastreb.transport.usbmux.parse_plist(pkt.body)?
+                        let msg_type = match root.dict_get("MessageType") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => "",
+                        }
+                        if msg_type == "ListDevices" {
+                            yastreb.transport.usbmux.send_packet(conn, pkt.header.tag, dev_list_xml)?
+                        } else if msg_type == "Connect" {
+                            let port_be = match root.dict_get("PortNumber") {
+                                .Some(v) => v.as_i64() ?? 0i64,
+                                .None => 0i64,
+                            }
+                            let expected_be = yastreb.transport.usbmux.htons_u16(2345u16).to_u64().to_i64()
+                            if port_be == expected_be {
+                                yastreb.transport.usbmux.send_packet(conn, pkt.header.tag, ok_xml)?
+                                // Now act as the tunneled peer!
+                                let rx = std.bytes.Bytes.new()
+                                let _ = std.sys.Net.recv(conn, mut rx)?
+                                if rx.to_str()? == "ping-tunnel" {
+                                    std.sys.Net.send(conn, b"pong-tunnel")?
+                                }
+                            } else {
+                                yastreb.transport.usbmux.send_packet(conn, pkt.header.tag, refused_xml)?
+                            }
+                        }
+                    }
+                } catch {
+                    std.sys.IoError { kind, path: p } => fail yastreb.YastrebError.io("$p: $kind"),
+                    std.Malformed { at } => fail yastreb.YastrebError.parse("bad utf8 at $at"),
+                    e => fail e,
+                }
+            }
+            errdefer srv.cancel()
+
+            let transport = yastreb.transport.usbmux.UsbmuxTransport.UnixSocket { path: sock_path }
+
+            // 1. ListDevices over real Unix socket
+            let devices = yastreb.transport.usbmux.list_devices(transport)?
+            assert devices.len() == 2u64
+            assert devices[1].device_id == 42u32
+            assert devices[1].serial_number == "00008130-0011223344556677"
+
+            // 2. connect_udid_port (with .None -> prefers USB device_id=42) + tunneled traffic
+            {
+                let (tun_fd, selected_dev) = yastreb.transport.usbmux.connect_udid_port(transport, .None, 2345u16)?
+                defer std.sys.Net.close_quiet(move tun_fd)
+                assert selected_dev.device_id == 42u32 && selected_dev.connection_type == "USB"
+                std.sys.Net.send(tun_fd, b"ping-tunnel")?
+                let tun_rx = std.bytes.Bytes.new()
+                let n = std.sys.Net.recv(tun_fd, mut tun_rx)?
+                assert n == 11u64 && tun_rx.to_str()? == "pong-tunnel"
+            }
+
+            // 3. ConnRefused error path cleanly closes fd and returns TransportError
+            let refused = try {
+                let bad_fd = yastreb.transport.usbmux.connect_device_port(transport, 42u32, 9999u16)?
+                std.sys.Net.close_quiet(move bad_fd)
+                false
+            } catch {
+                yastreb.YastrebError { code, message, .. } => code == .TransportError && message.contains("ConnRefused"),
+            }
+            assert refused
+
+            assert srv.join() is .Ok(_)
+        }
+    }
+}
+
+test "loopback mock usbmuxd over TCP socket supports ListDevices" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let dev_list_xml = make_device_list_reply()
+
+        scope {
+            let srv = fork {
+                try {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    let pkt = yastreb.transport.usbmux.recv_packet(conn)?
+                    yastreb.transport.usbmux.send_packet(conn, pkt.header.tag, dev_list_xml)?
+                } catch {
+                    std.sys.IoError { kind, path: p } => fail yastreb.YastrebError.io("$p: $kind"),
+                    e => fail e,
+                }
+            }
+            errdefer srv.cancel()
+
+            let transport = yastreb.transport.usbmux.UsbmuxTransport.Tcp { host: "127.0.0.1", port }
+            let devices = yastreb.transport.usbmux.list_devices(transport)?
+            assert devices.len() == 2u64
+            assert devices[1].serial_number == "00008130-0011223344556677"
+
+            assert srv.join() is .Ok(_)
+        }
+    }
+}

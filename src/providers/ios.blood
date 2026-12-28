@@ -1,56 +1,1933 @@
-/// iOS runtime provider (usbmuxd Unix socket + lockdownd + debugserver GDB RSP over ARM64e).
-/// Wave 2 owner implements device discovery, debugserver attachment, dyld image enumeration, and PAC metadata.
+/// iOS runtime provider (`IosProvider`):
+/// - Live Apple `debugserver` / LLDB RSP mode over TCP (`pymobiledevice3`/CoreDevice tunnel),
+///   Unix domain socket, or `usbmuxd` USB tunnel.
+/// - Offline Apple `.ips` crash-report & `dyld` image ingestion mode.
+/// - ARM64e bit-55 PAC/TBI pointer canonicalization, 16KB page-aligned ASLR/dyld slide guard,
+///   dyld shared cache vs app binary slide separation, and Mach-O `LC_UUID` verification.
 namespace yastreb.providers.ios
 
+pub const IOS_PAGE_SIZE: u64 = 0x4000u64
+pub const IOS_PAGE_MASK: u64 = 0x3fffu64
+pub const IOS_APP_DEFAULT_STATIC_BASE: u64 = 0x0000_0001_0000_0000u64
+pub const IOS_DSC_DEFAULT_STATIC_BASE: u64 = 0x0000_0001_8000_0000u64
+
+priv const CPU_TYPE_ARM64: u64 = 16777228u64 // 0x0100000c
+priv const CPU_SUBTYPE_ARM64E: u64 = 2u64
+priv const MH_EXECUTE: u64 = 2u64
+priv const RSP_READ_CHUNK_BYTES: u64 = 4096u64
+priv const MAX_MEMORY_REGION_STEPS: u64 = 4096u64
+
+// ---------------------------------------------------------------------------
+// Public iOS Platform Types: Mode, Normalization, Slide Summary, IPS Frames
+// ---------------------------------------------------------------------------
+
+/// Operating mode of [[IosProvider]].
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum IosMode {
+    LiveDebugserver,
+    OfflineIps,
+}
+
+/// Result of ARM64e bit-55 sign-extension-aware PAC/TBI pointer normalization.
+@derive(Eq, Show, std.Json)
+pub struct Arm64eNormResult {
+    pub raw_value: u64,
+    pub canonical_value: u64,
+    pub flags: yastreb.PointerFlags,
+    @std.Json(omit_empty: true) pub nudge: Option<str> = .None,
+}
+
+/// Separated ASLR slide tracking distinguishing the main app binary slide from the
+/// iOS `dyld_shared_cache` slide.
+@derive(Eq, Show, std.Json)
+pub struct IosSlideSummary {
+    @std.Json(omit_empty: true) pub app_module: Option<str> = .None,
+    @std.Json(omit_empty: true) pub app_binary_slide: Option<i64> = .None,
+    @std.Json(omit_empty: true) pub dyld_shared_cache_slide: Option<i64> = .None,
+    pub shared_cache_modules: Vec<str> = [],
+    pub app_modules: Vec<str> = [],
+}
+
+pub fn IosSlideSummary.empty() -> IosSlideSummary {
+    IosSlideSummary {}
+}
+
+/// One stack frame extracted from an offline Apple `.ips` crash report's faulting thread.
+@derive(Eq, Show, std.Json)
+pub struct IpsFrame {
+    pub index: u64,
+    pub image_index: u64,
+    @std.Json(omit_empty: true) pub image_name: Option<str> = .None,
+    pub image_offset: u64,
+    @std.Json(omit_empty: true) pub runtime_addr: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub symbol: Option<str> = .None,
+    @std.Json(omit_empty: true) pub symbol_location: Option<u64> = .None,
+}
+
+/// Parsed offline Apple `.ips` crash report payload.
+@derive(Eq, Show, std.Json)
+pub struct IpsReport {
+    pub identity: yastreb.TargetIdentity,
+    pub arch: yastreb.ArchMeta,
+    pub modules: Vec<yastreb.ModuleInfo> = [],
+    pub regions: Vec<yastreb.MemoryRegion> = [],
+    pub registers: yastreb.RegisterSet,
+    pub frames: Vec<IpsFrame> = [],
+    pub slides: IosSlideSummary,
+    @std.Json(omit_empty: true) pub shared_cache_base: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub shared_cache_uuid: Option<str> = .None,
+}
+
+// ---------------------------------------------------------------------------
+// iOS Platform Guards & Normalization (16KB Slide, ARM64e PAC/TBI, LC_UUID)
+// ---------------------------------------------------------------------------
+
+/// Enforces the iOS 16KB (`0x4000`) page-alignment invariant on any ASLR or `dyld` slide.
+/// Fails with `ALIGNMENT_ERROR` (`ErrorCode.AlignmentError`) when `(slide & 0x3fff) != 0`.
+pub fn validate_ios_slide(slide: i64) fails { yastreb.YastrebError } {
+    let low_bits = slide.to_u64() & IOS_PAGE_MASK
+    if low_bits != 0u64 {
+        fail yastreb.YastrebError.alignment(
+            yastreb.format_signed_hex(slide),
+            IOS_PAGE_SIZE,
+            "iOS ASLR/dyld slide must be 16KB (0x4000) page-aligned",
+        )
+    }
+}
+
+/// Bit-55 sign-extension-aware ARM64e PAC/TBI pointer normalizer.
+///
+/// Examples:
+/// - `0x804200018a2144b0 -> 0x000000018a2144b0` (user pointer: bit 55 == 0, flags `arm64e_pac_stripped`)
+/// - `0x9c21000180042100 -> 0x0000000180042100` (user pointer: bit 55 == 0, flags `arm64e_pac_stripped`)
+/// - `0xa4c3fff007004000 -> 0xfffffff007004000` (kernel pointer: bit 55 == 1, sign-extended)
+pub fn normalize_arm64e_pointer(raw: u64, arch: yastreb.ArchMeta) -> Arm64eNormResult {
+    if !arch.has_pac && !arch.has_tbi {
+        return Arm64eNormResult {
+            raw_value: raw,
+            canonical_value: raw,
+            flags: yastreb.PointerFlags.none(),
+        }
+    }
+    let clamped_va_bits: u64 = if arch.va_bits < 32u8 {
+        32u64
+    } else if arch.va_bits > 55u8 {
+        55u64
+    } else {
+        arch.va_bits.to_u64()
+    }
+    let va_mask: u64 = (1u64 << clamped_va_bits) - 1u64
+    let upper_mask: u64 = ~va_mask
+    let tbi_mask: u64 = 0xff00_0000_0000_0000u64
+    let bit55_mask: u64 = 1u64 << 55u64
+    let pac_mask: u64 = upper_mask & (~tbi_mask) & (~bit55_mask)
+
+    let is_kernel = (raw & bit55_mask) != 0u64
+    let expected_upper = if is_kernel { upper_mask } else { 0u64 }
+
+    let strip_mask: u64 = if arch.has_pac {
+        upper_mask
+    } else {
+        tbi_mask
+    }
+    let diff = (raw ^ expected_upper) & strip_mask
+    if diff == 0u64 {
+        return Arm64eNormResult {
+            raw_value: raw,
+            canonical_value: raw,
+            flags: yastreb.PointerFlags.none(),
+        }
+    }
+
+    let canonical: u64 = if arch.has_pac {
+        if is_kernel { raw | upper_mask } else { raw & va_mask }
+    } else {
+        if is_kernel { raw | tbi_mask } else { raw & (~tbi_mask) }
+    }
+
+    let flags = yastreb.PointerFlags.none()
+    let pac_changed = arch.has_pac && ((diff & pac_mask) != 0u64)
+    let tbi_changed = (diff & tbi_mask) != 0u64
+    if pac_changed {
+        flags = flags.with(.Arm64ePacStripped)
+    }
+    if tbi_changed {
+        flags = flags.with(.Aarch64TbiStripped)
+    }
+    // On ARM64e, signed pointers whose low PAC nibble happens to be 0 still stripped PAC/TBI.
+    if arch.has_pac && !pac_changed && tbi_changed {
+        flags = flags.with(.Arm64ePacStripped)
+    }
+    if is_kernel {
+        flags = flags.with(.KernelSignExtended)
+    }
+
+    let raw_hex = yastreb.format_hex_u64_padded(raw, 16u64)
+    let canon_hex = yastreb.format_hex_u64_padded(canonical, 16u64)
+    let nudge = "[INFO] Stripped arm64e PAC/TBI bits from $raw_hex -> $canon_hex"
+
+    Arm64eNormResult {
+        raw_value: raw,
+        canonical_value: canonical,
+        flags,
+        nudge: .Some(nudge),
+    }
+}
+
+/// Normalizes a Mach-O `LC_UUID` string to lowercase canonical `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`
+/// (accepting uppercase, lowercase, dashed, undashed, or `{...}`-wrapped forms).
+pub fn normalize_uuid(raw: str) -> str {
+    let trimmed = raw.trim()
+    let hex_only = std.bytes.Bytes.with_capacity(32u64)
+    let bytes: [u8] = trimmed
+    let start: u64 = if trimmed.starts_with("0x") || trimmed.starts_with("0X") { 2u64 } else { 0u64 }
+    let all_hex = for i in start..bytes.len() {
+        let c = bytes[i]
+        if c == '-' || c == '{' || c == '}' || c == ' ' || c == '\t' {
+            continue
+        }
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+            hex_only.push_byte(c)
+        } else if c >= 'A' && c <= 'F' {
+            hex_only.push_byte(c + 32u8)
+        } else {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_hex && hex_only.len() == 32u64 {
+        let hb = hex_only.view_of()
+        let out = std.bytes.Bytes.with_capacity(36u64)
+        for i in 0u64..32u64 {
+            if i == 8u64 || i == 12u64 || i == 16u64 || i == 20u64 {
+                out.push_byte('-')
+            }
+            out.push_byte(hb[i])
+        }
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    let lowered = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        let c = bytes[i]
+        if c >= 'A' && c <= 'Z' {
+            lowered.push_byte(c + 32u8)
+        } else {
+            lowered.push_byte(c)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move lowered)
+}
+
+/// Verifies that `local_uuid` (Mach-O `LC_UUID`) matches `live_module.build_uuid` (case-insensitive).
+/// Fails with `BINARY_MISMATCH_ERROR` (`ErrorCode.BinaryMismatchError`) on mismatch.
+pub fn verify_module_uuid(local_uuid: str, live_module: yastreb.ModuleInfo) fails { yastreb.YastrebError } {
+    let norm_local = normalize_uuid(local_uuid)
+    let norm_live = normalize_uuid(live_module.build_uuid)
+    if norm_local.is_empty() || norm_live.is_empty() || norm_local != norm_live {
+        fail yastreb.YastrebError.binary_mismatch(live_module.name, norm_local, norm_live)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signed Slide Arithmetic & Shared-Cache Classification Helpers
+// ---------------------------------------------------------------------------
+
+priv fn signed_diff_u64(runtime_va: u64, static_va: u64) -> i64 fails { yastreb.YastrebError } {
+    let max_pos: u64 = 9223372036854775807u64
+    if runtime_va >= static_va {
+        let d = runtime_va - static_va
+        if d > max_pos {
+            fail yastreb.YastrebError.overflow("ASLR slide exceeds i64 positive range")
+        }
+        d.to_i64()
+    } else {
+        let d = static_va - runtime_va
+        if d > max_pos {
+            fail yastreb.YastrebError.overflow("negative ASLR slide exceeds i64 range")
+        }
+        0i64 - d.to_i64()
+    }
+}
+
+priv fn add_signed_slide(base: u64, slide: i64) -> Option<u64> {
+    if slide >= 0i64 {
+        let add = slide.to_u64()
+        if add > std.u64.MAX - base { .None } else { .Some(base + add) }
+    } else {
+        let sub = if slide == std.i64.MIN { 9223372036854775808u64 } else { (0i64 - slide).to_u64() }
+        if sub > base { .None } else { .Some(base - sub) }
+    }
+}
+
+priv fn basename_of_path(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return "" }
+    match try std.text.rsplit_once(trimmed, "/") {
+        .Ok(pair) => if pair.after.is_empty() { trimmed } else { pair.after },
+        .Err(_) => trimmed,
+    }
+}
+
+priv fn is_shared_cache_module(m: yastreb.ModuleInfo) -> bool {
+    if m.format == "macho-dsc" { return true }
+    if m.path.starts_with("/System/Library/Frameworks/")
+        || m.path.starts_with("/System/Library/PrivateFrameworks/")
+        || m.path.starts_with("/usr/lib/")
+    {
+        return true
+    }
+    if m.static_base >= IOS_DSC_DEFAULT_STATIC_BASE && !m.path.contains(".app/") {
+        return true
+    }
+    false
+}
+
+/// Separates the main app binary slide from the `dyld_shared_cache` slide across loaded iOS modules.
+pub fn extract_slide_summary(modules: Vec<yastreb.ModuleInfo>) -> IosSlideSummary {
+    let summary = IosSlideSummary.empty()
+    for m in modules {
+        let sl_opt = m.effective_slide()
+        if is_shared_cache_module(m) {
+            summary.shared_cache_modules.push(m.name.clone())
+            if summary.dyld_shared_cache_slide is .None {
+                summary.dyld_shared_cache_slide = sl_opt
+            }
+        } else {
+            summary.app_modules.push(m.name.clone())
+            if summary.app_module is .None {
+                summary.app_module = .Some(m.name.clone())
+                summary.app_binary_slide = sl_opt
+            }
+        }
+    }
+    move summary
+}
+
+priv fn mach_prot_to_rwx(prot: u64) -> str {
+    let r = if (prot & 1u64) != 0u64 { "r" } else { "-" }
+    let w = if (prot & 2u64) != 0u64 { "w" } else { "-" }
+    let x = if (prot & 4u64) != 0u64 { "x" } else { "-" }
+    "$r$w$x"
+}
+
+priv fn default_segment_perms(seg_name: str) -> str {
+    if seg_name == "__TEXT" { "r-x" }
+    else if seg_name == "__PAGEZERO" { "---" }
+    else if seg_name == "__LINKEDIT" { "r--" }
+    else if seg_name.starts_with("__DATA") || seg_name.starts_with("__AUTH") { "rw-" }
+    else { "r--" }
+}
+
+priv fn json_opt_addr_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(child) => {
+            if child.as_u64() is .Some(n) { return .Some(n) }
+            if child.as_str() is .Some(s) {
+                let parsed: Result<u64, yastreb.YastrebError> = try yastreb.parse_u64_auto(s)
+                if parsed is .Ok(n) { return .Some(n) }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+priv fn json_opt_signed_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(child) => {
+            if child.as_i64() is .Some(n) { return .Some(n) }
+            if child.as_str() is .Some(s) {
+                let parsed: Result<i64, yastreb.YastrebError> = try yastreb.parse_signed_offset(s)
+                if parsed is .Ok(n) { return .Some(n) }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Self-Contained Apple debugserver / LLDB GDB RSP Framing & Protocol Client
+// ---------------------------------------------------------------------------
+
+priv struct RspState {
+    pub rx_buf: std.bytes.Bytes,
+    pub rx_pos: u64 = 0u64,
+    pub no_ack: bool = false,
+}
+
+priv fn RspState.new() -> RspState {
+    RspState { rx_buf: std.bytes.Bytes.new(), rx_pos: 0u64, no_ack: false }
+}
+
+priv fn rsp_frame_packet(payload: str) -> Vec<u8> {
+    let pb: [u8] = payload
+    let sum: u32 = 0u32
+    for i in 0u64..pb.len() {
+        sum = (sum + pb[i].to_u32()) & 0xffu32
+    }
+    let out = std.bytes.Bytes.with_capacity(pb.len() + 4u64)
+    out.push_byte('$')
+    out.push_bytes(pb)
+    out.push_byte('#')
+    out.push_hex(sum.to_u64(), 2u64, std.enc.Case.Lower)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn rsp_next_byte(fd: std.os.Fd, mut st: RspState) -> u8
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    if st.rx_pos >= st.rx_buf.len() {
+        st.rx_buf.clear()
+        st.rx_pos = 0u64
+        let n = try { std.sys.Net.recv_upto(fd, mut st.rx_buf, 16384u64)? } catch {
+            e => fail yastreb.YastrebError.transport("debugserver RSP socket read failed: $e"),
+        }
+        if n == 0u64 {
+            fail yastreb.YastrebError.transport("debugserver closed connection while reading RSP packet")
+        }
+    }
+    let b = st.rx_buf.byte(st.rx_pos)
+    st.rx_pos += 1u64
+    b
+}
+
+priv fn rsp_send_raw(fd: std.os.Fd, data: [u8])
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    try { std.sys.Net.send(fd, data)? } catch {
+        e => fail yastreb.YastrebError.transport("debugserver RSP socket write failed: $e"),
+    }
+}
+
+priv fn rsp_unescape(raw: str) -> str {
+    let bs: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == '}' && (i + 1u64) < bs.len() {
+            out.push_byte(bs[i + 1u64] ^ 0x20u8)
+            i += 2u64
+        } else {
+            out.push_byte(bs[i])
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn rsp_expand_rle(raw: str) -> str {
+    let bs: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == '*' && i > 0u64 && (i + 1u64) < bs.len() {
+            let count_byte = bs[i + 1u64]
+            if count_byte >= 32u8 && count_byte <= 126u8 {
+                let repeat = (count_byte - 29u8).to_u64()
+                let prev = bs[i - 1u64]
+                for _ in 0u64..repeat {
+                    out.push_byte(prev)
+                }
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(bs[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn rsp_recv_packet(fd: std.os.Fd, mut st: RspState) -> str
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    // Skip any leading ack '+' / noise until packet start '$'.
+    loop {
+        let b = rsp_next_byte(fd, mut st)?
+        if b == '$' { break }
+    }
+
+    let payload = std.bytes.Bytes.new()
+    let sum: u32 = 0u32
+    loop {
+        let b = rsp_next_byte(fd, mut st)?
+        if b == '#' { break }
+        sum = (sum + b.to_u32()) & 0xffu32
+        payload.push_byte(b)
+    }
+
+    let c1 = rsp_next_byte(fd, mut st)?
+    let c2 = rsp_next_byte(fd, mut st)?
+    let hi = match std.enc.hex_nibble(c1) {
+        .Some(n) => n.to_u32(),
+        .None => fail yastreb.YastrebError.parse("invalid RSP checksum hex digit"),
+    }
+    let lo = match std.enc.hex_nibble(c2) {
+        .Some(n) => n.to_u32(),
+        .None => fail yastreb.YastrebError.parse("invalid RSP checksum hex digit"),
+    }
+    let expected = (hi << 4u32) | lo
+    if sum != expected {
+        if !st.no_ack {
+            rsp_send_raw(fd, b"-")?
+        }
+        fail yastreb.YastrebError.transport("RSP checksum mismatch: computed $sum, expected $expected")
+    }
+    if !st.no_ack {
+        rsp_send_raw(fd, b"+")?
+    }
+    std.bytes.Bytes.into_str_lossy(move payload)
+}
+
+priv fn rsp_exchange(fd: std.os.Fd, mut st: RspState, cmd: str) -> str
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let frame = rsp_frame_packet(cmd)
+    let attempt: u64 = 0u64
+    while attempt < 3u64 {
+        rsp_send_raw(fd, frame)?
+        if !st.no_ack {
+            // Consume '+' or '-' ack; if peer immediately sent '$', push back via rx_pos.
+            let ack = rsp_next_byte(fd, mut st)?
+            if ack == '-' {
+                attempt += 1u64
+                continue
+            }
+            if ack == '$' {
+                // Peer skipped ack and started response packet directly.
+                if st.rx_pos > 0u64 { st.rx_pos -= 1u64 }
+            }
+        }
+        return rsp_recv_packet(fd, mut st)?
+    }
+    fail yastreb.YastrebError.transport("debugserver rejected RSP command '$cmd' after 3 NAK retries")
+}
+
+priv fn rsp_start_no_ack(fd: std.os.Fd, mut st: RspState)
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let reply = rsp_exchange(fd, mut st, "QStartNoAckMode")?
+    if reply == "OK" {
+        st.no_ack = true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Apple debugserver Response Parsers
+// ---------------------------------------------------------------------------
+
+priv fn parse_semicolon_kv(reply: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let parts = reply.split(";")
+    for part in parts {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        match try std.text.split_once(t, ":") {
+            .Ok(pair) => {
+                out.push((pair.before.trim(), pair.after.trim()))
+            }
+            .Err(_) => {}
+        }
+    }
+    move out
+}
+
+priv fn apply_host_info(reply: str, mut arch: yastreb.ArchMeta) {
+    let pairs = parse_semicolon_kv(reply)
+    let cputype_opt: Option<u64> = .None
+    let cpusubtype_opt: Option<u64> = .None
+    for (k, v) in pairs {
+        if k == "cputype" {
+            let r: Result<u64, yastreb.YastrebError> = try yastreb.parse_u64_auto(v)
+            if r is .Ok(n) { cputype_opt = .Some(n) }
+        } else if k == "cpusubtype" {
+            let r: Result<u64, yastreb.YastrebError> = try yastreb.parse_u64_auto(v)
+            if r is .Ok(n) { cpusubtype_opt = .Some(n) }
+        } else if k == "vm-page-size" {
+            let r: Result<u64, yastreb.YastrebError> = try yastreb.parse_u64_auto(v)
+            if r is .Ok(ps) {
+                if ps > 0u64 { arch.page_size = ps }
+            }
+        } else if k == "ptrsize" {
+            let r: Result<u64, yastreb.YastrebError> = try yastreb.parse_u64_auto(v)
+            if r is .Ok(ps) {
+                if ps == 8u64 { arch.pointer_bits = 64u8 }
+                else if ps == 4u64 { arch.pointer_bits = 32u8 }
+            }
+        } else if k == "endian" {
+            if v == "little" { arch.endian = .Little }
+            else if v == "big" { arch.endian = .Big }
+        } else if k == "ostype" {
+            if !v.is_empty() { arch.os = v.clone() }
+        } else if k == "addressing_bits" {
+            let r: Result<u64, yastreb.YastrebError> = try yastreb.parse_u64_auto(v)
+            if r is .Ok(bits) {
+                if bits >= 32u64 && bits <= 55u64 {
+                    arch.va_bits = bits.to_u8()
+                }
+            }
+        }
+    }
+    if cputype_opt is .Some(ct) {
+        if ct == CPU_TYPE_ARM64 {
+            let sub = cpusubtype_opt ?? CPU_SUBTYPE_ARM64E
+            if (sub & 0xffu64) == CPU_SUBTYPE_ARM64E {
+                arch.arch = .Arm64e
+                arch.has_pac = true
+                arch.has_tbi = true
+                arch.abi = "darwin-arm64e"
+            } else {
+                arch.arch = .Arm64
+                arch.has_pac = false
+                arch.has_tbi = true
+                arch.abi = "darwin-arm64"
+            }
+        }
+    }
+}
+
+priv fn apply_process_info(reply: str, mut arch: yastreb.ArchMeta, mut identity: yastreb.TargetIdentity) {
+    let pairs = parse_semicolon_kv(reply)
+    let cputype_opt: Option<u64> = .None
+    let cpusubtype_opt: Option<u64> = .None
+    for (k, v) in pairs {
+        if k == "pid" {
+            let r: Result<u64, yastreb.YastrebError> = try yastreb.parse_hex_u64(v)
+            if r is .Ok(pid_val) { identity.pid = .Some(pid_val) }
+        } else if k == "cputype" {
+            let r: Result<u64, yastreb.YastrebError> = try yastreb.parse_hex_u64(v)
+            if r is .Ok(n) { cputype_opt = .Some(n) }
+        } else if k == "cpusubtype" {
+            let r: Result<u64, yastreb.YastrebError> = try yastreb.parse_hex_u64(v)
+            if r is .Ok(n) { cpusubtype_opt = .Some(n) }
+        } else if k == "ostype" {
+            if !v.is_empty() {
+                arch.os = v.clone()
+                identity.os = v.clone()
+            }
+        } else if k == "endian" {
+            if v == "little" { arch.endian = .Little }
+            else if v == "big" { arch.endian = .Big }
+        }
+    }
+    if cputype_opt is .Some(ct) {
+        if ct == CPU_TYPE_ARM64 {
+            let sub = cpusubtype_opt ?? CPU_SUBTYPE_ARM64E
+            if (sub & 0xffu64) == CPU_SUBTYPE_ARM64E {
+                arch.arch = .Arm64e
+                arch.has_pac = true
+                identity.arch = .Arm64e
+            } else {
+                arch.arch = .Arm64
+                arch.has_pac = false
+                identity.arch = .Arm64
+            }
+        }
+    }
+}
+
+priv fn parse_json_possibly_rsp_escaped(raw_reply: str) -> std.json.Value fails { yastreb.YastrebError } {
+    let direct: Result<std.json.Value, yastreb.YastrebError> = try yastreb.parse_json(raw_reply)
+    match move direct {
+        .Ok(doc) => doc,
+        .Err(_) => {
+            let unescaped = rsp_unescape(raw_reply)
+            yastreb.parse_json(unescaped)?
+        }
+    }
+}
+
+/// Parses Apple `debugserver` `jGetLoadedDynamicLibrariesInfos` JSON into `Vec<ModuleInfo>`
+/// and a separated [[IosSlideSummary]] (app binary slide vs `dyld_shared_cache` slide),
+/// enforcing the 16KB slide alignment guard via [[validate_ios_slide]].
+pub fn parse_loaded_libraries_json(
+    json_text: str,
+    default_arch: yastreb.ArchKind,
+) -> (Vec<yastreb.ModuleInfo>, IosSlideSummary) fails { yastreb.YastrebError } {
+    let doc = parse_json_possibly_rsp_escaped(json_text)?
+    let images_val = match doc.get_view("images") {
+        .Some(arr) => arr,
+        .None => fail yastreb.YastrebError.parse("jGetLoadedDynamicLibrariesInfos JSON missing 'images' array"),
+    }
+    let count = images_val.len()
+    let modules: Vec<yastreb.ModuleInfo> = []
+
+    for i in 0u64..count {
+        let img = match images_val.at_view(i) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let load_addr = match json_opt_addr_u64(img, "load_address") {
+            .Some(a) => a,
+            .None => match json_opt_addr_u64(img, "base") {
+                .Some(a) => a,
+                .None => continue,
+            },
+        }
+        let path = match yastreb.json_opt_str(img, "pathname") {
+            .Some(s) => s,
+            .None => match yastreb.json_opt_str(img, "path") {
+                .Some(s) => s,
+                .None => yastreb.json_opt_str(img, "name") ?? "",
+            },
+        }
+        let name = match yastreb.json_opt_str(img, "name") {
+            .Some(s) => if s.is_empty() { basename_of_path(path) } else { s },
+            .None => basename_of_path(path),
+        }
+        let uuid_raw = yastreb.json_opt_str(img, "uuid") ?? ""
+        let build_uuid = normalize_uuid(uuid_raw)
+
+        // Inspect optional Mach-O header for arch & filetype (MH_EXECUTE vs MH_DYLIB).
+        let img_arch = default_arch
+        let is_main_exec = false
+        if img.get_view("mach_header") is .Some(mh) {
+            let ct = yastreb.json_opt_u64(mh, "cputype") ?? 0u64
+            let cs = yastreb.json_opt_u64(mh, "cpusubtype") ?? 0u64
+            let ft = yastreb.json_opt_u64(mh, "filetype") ?? 0u64
+            if ct == CPU_TYPE_ARM64 {
+                img_arch = if (cs & 0xffu64) == CPU_SUBTYPE_ARM64E { .Arm64e } else { .Arm64 }
+            }
+            if ft == MH_EXECUTE {
+                is_main_exec = true
+            }
+        }
+
+        // Parse segments (`__TEXT`, `__DATA`, `__LINKEDIT`, etc.).
+        let segments: Vec<yastreb.SegmentInfo> = []
+        let text_vmaddr: Option<u64> = .None
+        let first_non_pz_vmaddr: Option<u64> = .None
+        let text_vmsize: u64 = 0u64
+        let min_va: u64 = std.u64.MAX
+        let max_end: u64 = 0u64
+        let total_seg_size: u64 = 0u64
+
+        if img.get_view("segments") is .Some(segs_val) {
+            let seg_n = segs_val.len()
+            for j in 0u64..seg_n {
+                let sg = match segs_val.at_view(j) {
+                    .Some(s) => s,
+                    .None => continue,
+                }
+                let seg_name = yastreb.json_opt_str(sg, "name") ?? ""
+                let vmaddr = json_opt_addr_u64(sg, "vmaddr") ?? 0u64
+                let vmsize = json_opt_addr_u64(sg, "vmsize") ?? 0u64
+                let fileoff = json_opt_addr_u64(sg, "fileoff") ?? 0u64
+                let filesize = json_opt_addr_u64(sg, "filesize") ?? (if seg_name == "__PAGEZERO" { 0u64 } else { vmsize })
+                let perms = match yastreb.json_opt_str(sg, "perms") {
+                    .Some(ps) => ps,
+                    .None => match yastreb.json_opt_u64(sg, "initprot") {
+                        .Some(prot) => mach_prot_to_rwx(prot),
+                        .None => default_segment_perms(seg_name),
+                    },
+                }
+
+                if seg_name != "__PAGEZERO" {
+                    if seg_name == "__TEXT" {
+                        text_vmaddr = .Some(vmaddr)
+                        text_vmsize = vmsize
+                    }
+                    if first_non_pz_vmaddr is .None {
+                        first_non_pz_vmaddr = .Some(vmaddr)
+                    }
+                    if vmaddr < min_va { min_va = vmaddr }
+                    let seg_end = vmaddr.wrapping_add(vmsize)
+                    if seg_end > max_end { max_end = seg_end }
+                    total_seg_size = total_seg_size.wrapping_add(vmsize)
+                }
+
+                segments.push(yastreb.SegmentInfo {
+                    name: seg_name,
+                    static_va: vmaddr,
+                    mem_size: vmsize,
+                    file_offset: fileoff,
+                    file_size: filesize,
+                    perms,
+                })
+            }
+        }
+
+        // Determine preferred static base and ASLR slide.
+        let explicit_slide = json_opt_signed_i64(img, "slide")
+        let static_base: u64 = match text_vmaddr {
+            .Some(va) => va,
+            .None => match first_non_pz_vmaddr {
+                .Some(va) => va,
+                .None => match explicit_slide {
+                    .Some(sl) => add_signed_slide(load_addr, 0i64 - sl) ?? load_addr,
+                    .None => if is_main_exec && load_addr >= IOS_APP_DEFAULT_STATIC_BASE {
+                        IOS_APP_DEFAULT_STATIC_BASE
+                    } else {
+                        load_addr
+                    },
+                },
+            },
+        }
+
+        let slide: i64 = match explicit_slide {
+            .Some(sl) => sl,
+            .None => signed_diff_u64(load_addr, static_base)?,
+        }
+        validate_ios_slide(slide)?
+
+        // Compute image span size (avoid gigantic span when dyld shared cache splits __TEXT/__DATA far apart).
+        let img_size: u64 = match json_opt_addr_u64(img, "size") {
+            .Some(sz) => sz,
+            .None => {
+                if min_va < max_end && (max_end - min_va) <= 0x1000_0000u64 {
+                    max_end - min_va
+                } else if total_seg_size > 0u64 {
+                    total_seg_size
+                } else if text_vmsize > 0u64 {
+                    text_vmsize
+                } else {
+                    IOS_PAGE_SIZE
+                }
+            }
+        }
+
+        let explicit_dsc = yastreb.json_opt_bool(img, "shared_cache")
+            ?? (yastreb.json_opt_bool(img, "in_shared_cache") ?? false)
+        let is_dsc = !is_main_exec && (
+            explicit_dsc
+            || path.starts_with("/System/Library/Frameworks/")
+            || path.starts_with("/System/Library/PrivateFrameworks/")
+            || path.starts_with("/usr/lib/")
+            || (static_base >= IOS_DSC_DEFAULT_STATIC_BASE && !path.contains(".app/"))
+        )
+
+        modules.push(yastreb.ModuleInfo {
+            name,
+            path,
+            build_uuid,
+            format: if is_dsc { "macho-dsc" } else { "macho" },
+            arch: img_arch,
+            static_base,
+            runtime_base: .Some(load_addr),
+            size: img_size,
+            slide: .Some(slide),
+            segments,
+            confidence: .VerifiedLive,
+        })
+    }
+
+    let slides = extract_slide_summary(modules)
+    (move modules, slides)
+}
+
+priv fn decode_region_name(raw: str) -> str {
+    let rb: [u8] = raw
+    if rb.len() >= 2u64 && (rb.len() & 1u64) == 0u64 {
+        let all_hex = for i in 0u64..rb.len() {
+            if std.enc.hex_nibble(rb[i]) is .None {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_hex {
+            let dec_res: Result<Vec<u8>, std.Malformed> = try std.enc.hex_decode_vec(raw)
+            if dec_res is .Ok(dec) {
+                let all_printable = for b in dec {
+                    if b < 0x20u8 || b > 0x7eu8 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_printable && !dec.is_empty() {
+                    let s_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(dec.view_of())
+                    if s_res is .Ok(s) {
+                        return s
+                    }
+                }
+            }
+        }
+    }
+    raw.clone()
+}
+
+priv struct RegionInfoStep {
+    pub start: u64,
+    pub size: u64,
+    pub mapped_region: Option<yastreb.MemoryRegion>,
+}
+
+priv fn enrich_region_from_modules(mut mem_reg: yastreb.MemoryRegion, modules: Vec<yastreb.ModuleInfo>) {
+    for m in modules {
+        let sl = match m.effective_slide() {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let matched = for seg in m.segments {
+            if seg.name == "__PAGEZERO" || seg.mem_size == 0u64 { continue }
+            if add_signed_slide(seg.static_va, sl) is .Some(rt_start) {
+                let rt_end = rt_start.wrapping_add(seg.mem_size)
+                if mem_reg.start >= rt_start && mem_reg.start < rt_end {
+                    if mem_reg.module is .None { mem_reg.module = .Some(m.name.clone()) }
+                    if mem_reg.segment is .None { mem_reg.segment = .Some(seg.name.clone()) }
+                    if is_shared_cache_module(m) && (mem_reg.tag is .None) {
+                        mem_reg.tag = .Some("dyld_shared_cache")
+                    }
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if matched { break }
+        if m.contains_runtime_va(mem_reg.start) {
+            if mem_reg.module is .None { mem_reg.module = .Some(m.name.clone()) }
+            if is_shared_cache_module(m) && (mem_reg.tag is .None) {
+                mem_reg.tag = .Some("dyld_shared_cache")
+            }
+            break
+        }
+    }
+}
+
+priv fn parse_memory_region_step(reply: str, modules: Vec<yastreb.ModuleInfo>) -> Option<RegionInfoStep> {
+    let trimmed = reply.trim()
+    if trimmed.is_empty() { return .None }
+    if trimmed.starts_with("E") && trimmed.len() == 3u64 { return .None }
+    if trimmed.starts_with("error:") { return .None }
+
+    let pairs = parse_semicolon_kv(trimmed)
+    let start_opt: Option<u64> = .None
+    let size_opt: Option<u64> = .None
+    let perms_opt: Option<str> = .None
+    let name_opt: Option<str> = .None
+    let flags_opt: Option<str> = .None
+    let type_opt: Option<str> = .None
+
+    for (k, v) in pairs {
+        if k == "start" {
+            let r: Result<u64, yastreb.YastrebError> = try yastreb.parse_hex_u64(v)
+            if r is .Ok(n) { start_opt = .Some(n) }
+        } else if k == "size" {
+            let r: Result<u64, yastreb.YastrebError> = try yastreb.parse_hex_u64(v)
+            if r is .Ok(n) { size_opt = .Some(n) }
+        } else if k == "permissions" {
+            perms_opt = .Some(yastreb.Perms.parse(v).to_rwx_str())
+        } else if k == "name" {
+            let decoded = decode_region_name(v)
+            if !decoded.is_empty() { name_opt = .Some(decoded) }
+        } else if k == "flags" {
+            if !v.is_empty() { flags_opt = .Some(v.clone()) }
+        } else if k == "type" {
+            if !v.is_empty() { type_opt = .Some(v.clone()) }
+        } else if k == "error" {
+            return .None
+        }
+    }
+
+    let start = match start_opt {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let size = match size_opt {
+        .Some(sz) => sz,
+        .None => return .None,
+    }
+    if size == 0u64 { return .None }
+
+    let end = if size > std.u64.MAX - start { std.u64.MAX } else { start + size }
+    let mapped_region: Option<yastreb.MemoryRegion> = match perms_opt {
+        .Some(perms) => {
+            let mod_opt: Option<str> = .None
+            let seg_opt: Option<str> = .None
+            let tag_opt: Option<str> = .None
+            if name_opt is .Some(nm) {
+                if nm.starts_with("__") {
+                    seg_opt = .Some(nm.clone())
+                } else if nm.contains("stack") || nm.contains("heap") || nm.contains("malloc") || nm.contains("dyld") {
+                    tag_opt = .Some(nm.clone())
+                } else if nm.contains("/") {
+                    mod_opt = .Some(basename_of_path(nm))
+                } else {
+                    mod_opt = .Some(nm.clone())
+                }
+            }
+            if tag_opt is .None {
+                if type_opt is .Some(tp) {
+                    tag_opt = .Some(tp.clone())
+                } else if flags_opt is .Some(fl) {
+                    tag_opt = .Some(fl.clone())
+                }
+            }
+            let mem_reg = yastreb.MemoryRegion {
+                start,
+                end,
+                space: .RuntimeVa,
+                perms,
+                module: mod_opt,
+                segment: seg_opt,
+                tag: tag_opt,
+                confidence: .VerifiedLive,
+            }
+            enrich_region_from_modules(mut mem_reg, modules)
+            .Some(move mem_reg)
+        }
+        .None => .None,
+    }
+
+    .Some(RegionInfoStep { start, size, mapped_region })
+}
+
+priv fn parse_arm64_g_packet(reply: str, arch_kind: yastreb.ArchKind) -> yastreb.RegisterSet fails { yastreb.YastrebError } {
+    let expanded = rsp_expand_rle(reply.trim())
+    if expanded.is_empty() || (expanded.starts_with("E") && expanded.len() == 3u64) {
+        fail yastreb.YastrebError.provider("debugserver 'g' register query failed: '$expanded'")
+    }
+    let raw_bytes = try { std.enc.hex_decode_vec(expanded)? } catch {
+        std.Malformed { .. } => fail yastreb.YastrebError.parse("malformed hex in debugserver 'g' register packet"),
+    }
+    let regs = yastreb.RegisterSet.new(arch_kind)
+    let r = std.bytes.Reader.new(raw_bytes.view_of())
+
+    // x0..x28 (29 x 64-bit LE registers)
+    for i in 0u64..29u64 {
+        match r.u64_le() {
+            .Some(v) => regs.set("x$i", v),
+            .None => return move regs,
+        }
+    }
+    // x29 / fp
+    if r.u64_le() is .Some(fp_val) {
+        regs.set("x29", fp_val)
+        regs.set("fp", fp_val)
+    }
+    // x30 / lr
+    if r.u64_le() is .Some(lr_val) {
+        regs.set("x30", lr_val)
+        regs.set("lr", lr_val)
+    }
+    // sp (reg 31)
+    if r.u64_le() is .Some(sp_val) {
+        regs.set("sp", sp_val)
+    }
+    // pc (reg 32)
+    if r.u64_le() is .Some(pc_val) {
+        regs.set("pc", pc_val)
+    }
+    // cpsr (reg 33, 32-bit LE)
+    if r.u32_le() is .Some(cpsr_val) {
+        regs.set("cpsr", cpsr_val.to_u64())
+    }
+    move regs
+}
+
+priv fn query_arm64_regs_via_p(
+    fd: std.os.Fd,
+    mut st: RspState,
+    arch_kind: yastreb.ArchKind,
+) -> yastreb.RegisterSet
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let regs = yastreb.RegisterSet.new(arch_kind)
+    for idx in 0u64..34u64 {
+        let hex_idx = std.text.fmt_hex_u64(idx, 0u64)
+        let reply = rsp_exchange(fd, mut st, "p$hex_idx")?
+        if reply.is_empty() || (reply.starts_with("E") && reply.len() == 3u64) {
+            continue
+        }
+        let bs_res: Result<Vec<u8>, std.Malformed> = try std.enc.hex_decode_vec(reply)
+        if bs_res is .Ok(bs) {
+            let val: Option<u64> = if bs.len() >= 8u64 {
+                .Some(std.bytes.load_u64_le(bs.view_of(), 0u64))
+            } else if bs.len() >= 4u64 {
+                .Some(std.bytes.load_u32_le(bs.view_of(), 0u64).to_u64())
+            } else {
+                .None
+            }
+            if val is .Some(v) {
+                if idx < 29u64 {
+                    regs.set("x$idx", v)
+                } else if idx == 29u64 {
+                    regs.set("x29", v)
+                    regs.set("fp", v)
+                } else if idx == 30u64 {
+                    regs.set("x30", v)
+                    regs.set("lr", v)
+                } else if idx == 31u64 {
+                    regs.set("sp", v)
+                } else if idx == 32u64 {
+                    regs.set("pc", v)
+                } else if idx == 33u64 {
+                    regs.set("cpsr", v)
+                }
+            }
+        }
+    }
+    move regs
+}
+
+// ---------------------------------------------------------------------------
+// Offline Apple `.ips` Crash-Report Parser (Header+Body or Body-Only JSON)
+// ---------------------------------------------------------------------------
+
+priv fn split_ips_header_and_body(text: str) -> (Option<std.json.Value>, std.json.Value) fails { yastreb.YastrebError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail yastreb.YastrebError.parse("empty .ips crash report")
+    }
+    // Fast path: body-only single JSON object.
+    let single_res: Result<std.json.Value, yastreb.YastrebError> = try yastreb.parse_json(trimmed)
+    if single_res is .Ok(body_only) {
+        return (.None, body_only)
+    }
+
+    // Two-object Apple .ips v2 format: `{header}\n{body}`.
+    let bytes: [u8] = trimmed
+    let depth: u64 = 0u64
+    let in_str = false
+    let escaped = false
+    let split_at: Option<u64> = .None
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else {
+            if b == '"' {
+                in_str = true
+            } else if b == '{' {
+                depth += 1u64
+            } else if b == '}' {
+                if depth == 0u64 {
+                    fail yastreb.YastrebError.parse("unbalanced '}' in .ips crash report at byte $i")
+                }
+                depth -= 1u64
+                if depth == 0u64 {
+                    split_at = .Some(i + 1u64)
+                    break
+                }
+            }
+        }
+    }
+
+    let boundary = match split_at {
+        .Some(idx) => idx,
+        .None => fail yastreb.YastrebError.parse("malformed .ips crash report: could not locate JSON header boundary"),
+    }
+    let hdr_view: view str = trimmed[0u64..boundary]
+    let rest_view: view str = trimmed[boundary..trimmed.len()]
+    let hdr_val = yastreb.parse_json(hdr_view.to_owned())?
+    let body_str = rest_view.to_owned().trim()
+    if body_str.is_empty() {
+        return (.None, hdr_val)
+    }
+    let body_val = yastreb.parse_json(body_str)?
+    (.Some(hdr_val), body_val)
+}
+
+priv fn extract_ips_reg_u64(state: std.json.Value, key: str) -> Option<u64> {
+    match state.get_view(key) {
+        .Some(v) => {
+            if v.as_u64() is .Some(n) { return .Some(n) }
+            if v.as_str() is .Some(s) {
+                let r: Result<u64, yastreb.YastrebError> = try yastreb.parse_u64_auto(s)
+                if r is .Ok(n) { return .Some(n) }
+            }
+            json_opt_addr_u64(v, "value")
+        }
+        .None => .None,
+    }
+}
+
+/// Parses an Apple iOS `.ips` crash report (both 2-JSON header+body and body-only JSON formats)
+/// into [[IpsReport]] containing modules (`usedImages`), memory regions, faulting-thread registers,
+/// backtrace frames, and separated app vs dyld shared cache slides.
+pub fn parse_ips_report(text: str, target_label: str) -> IpsReport fails { yastreb.YastrebError } {
+    let (hdr_opt, body) = split_ips_header_and_body(text)?
+
+    let arch = yastreb.ArchMeta.arm64e_ios()
+    let pid = yastreb.json_opt_u64(body, "pid")
+    let proc_name = yastreb.json_opt_str(body, "procName")
+    let hdr_uuid: Option<str> = .None
+    if hdr_opt is .Some(hdr) {
+        if proc_name is .None {
+            proc_name = yastreb.json_opt_str(hdr, "app_name")
+        }
+        if proc_name is .None {
+            proc_name = yastreb.json_opt_str(hdr, "name")
+        }
+        if yastreb.json_opt_str(hdr, "slice_uuid") is .Some(su) {
+            let nu = normalize_uuid(su)
+            if !nu.is_empty() { hdr_uuid = .Some(nu) }
+        }
+    }
+
+    // Extract optional sharedCache metadata (base, size, uuid, optional explicit slide).
+    let sc_base: Option<u64> = .None
+    let sc_uuid: Option<str> = .None
+    let sc_slide: Option<i64> = .None
+    if body.get_view("sharedCache") is .Some(sc) {
+        sc_base = json_opt_addr_u64(sc, "base")
+        if yastreb.json_opt_str(sc, "uuid") is .Some(u) {
+            sc_uuid = .Some(normalize_uuid(u))
+        }
+        if json_opt_signed_i64(sc, "slide") is .Some(sl) {
+            validate_ios_slide(sl)?
+            sc_slide = .Some(sl)
+        } else if sc_base is .Some(base_va) {
+            if base_va >= IOS_DSC_DEFAULT_STATIC_BASE {
+                let derived = signed_diff_u64(base_va, IOS_DSC_DEFAULT_STATIC_BASE)?
+                if (derived.to_u64() & IOS_PAGE_MASK) == 0u64 {
+                    sc_slide = .Some(derived)
+                }
+            }
+        }
+    }
+
+    // Parse `usedImages` into ModuleInfo + MemoryRegion lists.
+    let modules: Vec<yastreb.ModuleInfo> = []
+    let regions: Vec<yastreb.MemoryRegion> = []
+    let main_uuid: Option<str> = hdr_uuid.clone()
+    let found_arm64e = false
+    let found_arm64 = false
+
+    if body.get_view("usedImages") is .Some(imgs_val) {
+        let img_count = imgs_val.len()
+        for i in 0u64..img_count {
+            let img = match imgs_val.at_view(i) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let base = json_opt_addr_u64(img, "base") ?? 0u64
+            let size = json_opt_addr_u64(img, "size") ?? 0u64
+            if base == 0u64 && size == 0u64 {
+                continue
+            }
+            let eff_size = if size > 0u64 { size } else { IOS_PAGE_SIZE }
+            let path = yastreb.json_opt_str(img, "path") ?? ""
+            let name = match yastreb.json_opt_str(img, "name") {
+                .Some(n) => if n.is_empty() { basename_of_path(path) } else { n },
+                .None => basename_of_path(path),
+            }
+            let uuid = normalize_uuid(yastreb.json_opt_str(img, "uuid") ?? "")
+            let source = yastreb.json_opt_str(img, "source") ?? ""
+            let arch_str = yastreb.json_opt_str(img, "arch") ?? ""
+            let img_arch = match yastreb.ArchKind.from_str(arch_str) {
+                .Some(ak) => ak,
+                .None => arch.arch,
+            }
+            if img_arch == .Arm64e { found_arm64e = true }
+            if img_arch == .Arm64 { found_arm64 = true }
+
+            let is_dsc = source == "C"
+                || source == "shared_cache"
+                || path.starts_with("/System/Library/Frameworks/")
+                || path.starts_with("/System/Library/PrivateFrameworks/")
+                || path.starts_with("/usr/lib/")
+            let is_main_app = (source == "P" && i == 0u64) || (!is_dsc && path.contains(".app/") && i == 0u64)
+
+            let explicit_slide = json_opt_signed_i64(img, "slide")
+            let explicit_static = json_opt_addr_u64(img, "static_base")
+
+            let slide: i64 = match explicit_slide {
+                .Some(sl) => sl,
+                .None => match explicit_static {
+                    .Some(sb) => signed_diff_u64(base, sb)?,
+                    .None => if is_main_app && base >= IOS_APP_DEFAULT_STATIC_BASE {
+                        signed_diff_u64(base, IOS_APP_DEFAULT_STATIC_BASE)?
+                    } else if is_dsc {
+                        sc_slide ?? 0i64
+                    } else {
+                        0i64
+                    },
+                },
+            }
+            validate_ios_slide(slide)?
+
+            let static_base: u64 = match explicit_static {
+                .Some(sb) => sb,
+                .None => add_signed_slide(base, 0i64 - slide) ?? base,
+            }
+
+            let seg = yastreb.SegmentInfo {
+                name: "__TEXT",
+                static_va: static_base,
+                mem_size: eff_size,
+                file_offset: 0u64,
+                file_size: eff_size,
+                perms: "r-x",
+            }
+            let mod_info = yastreb.ModuleInfo {
+                name: name.clone(),
+                path: path.clone(),
+                build_uuid: uuid.clone(),
+                format: if is_dsc { "macho-dsc" } else { "macho" },
+                arch: img_arch,
+                static_base,
+                runtime_base: .Some(base),
+                size: eff_size,
+                slide: .Some(slide),
+                segments: [seg],
+                confidence: .ObservedRaw,
+            }
+
+            // If .ips header declared slice_uuid and this is the main process binary, verify LC_UUID consistency.
+            if is_main_app && !uuid.is_empty() {
+                if hdr_uuid is .Some(hu) {
+                    verify_module_uuid(hu, mod_info)?
+                }
+                main_uuid = .Some(uuid.clone())
+            }
+
+            let end_addr = if eff_size > std.u64.MAX - base { std.u64.MAX } else { base + eff_size }
+            regions.push(yastreb.MemoryRegion {
+                start: base,
+                end: end_addr,
+                space: .RuntimeVa,
+                perms: "r-x",
+                file_offset: 0u64,
+                module: .Some(name),
+                segment: .Some("__TEXT"),
+                tag: if is_dsc { .Some("dyld_shared_cache") } else { .None },
+                confidence: .ObservedRaw,
+            })
+            modules.push(move mod_info)
+        }
+    }
+
+    if !found_arm64e && found_arm64 {
+        arch.arch = .Arm64
+        arch.has_pac = false
+        arch.abi = "darwin-arm64"
+    }
+
+    // Parse faulting thread registers and backtrace frames.
+    let regs = yastreb.RegisterSet.new(arch.arch)
+    let frames: Vec<IpsFrame> = []
+    if body.get_view("threads") is .Some(threads_val) {
+        let tcount = threads_val.len()
+        let fault_idx: Option<u64> = yastreb.json_opt_u64(body, "faultingThread")
+        if fault_idx is .None {
+            for ti in 0u64..tcount {
+                if threads_val.at_view(ti) is .Some(th) {
+                    if (yastreb.json_opt_bool(th, "triggered") ?? false) {
+                        fault_idx = .Some(ti)
+                        break
+                    }
+                }
+            }
+        }
+        let chosen_idx = fault_idx ?? 0u64
+        if chosen_idx < tcount {
+            if threads_val.at_view(chosen_idx) is .Some(th) {
+                regs.thread_id = yastreb.json_opt_u64(th, "id")
+                if th.get_view("threadState") is .Some(ts) {
+                    if ts.get_view("x") is .Some(x_arr) {
+                        let xn = std.num.min<u64>(x_arr.len(), 29u64)
+                        for xi in 0u64..xn {
+                            if x_arr.at_view(xi) is .Some(xv) {
+                                let v_opt: Option<u64> = if xv.as_u64() is .Some(n) {
+                                    .Some(n)
+                                } else {
+                                    json_opt_addr_u64(xv, "value")
+                                }
+                                if v_opt is .Some(v) {
+                                    regs.set("x$xi", v)
+                                }
+                            }
+                        }
+                    }
+                    if extract_ips_reg_u64(ts, "fp") is .Some(v) {
+                        regs.set("x29", v)
+                        regs.set("fp", v)
+                    }
+                    if extract_ips_reg_u64(ts, "lr") is .Some(v) {
+                        regs.set("x30", v)
+                        regs.set("lr", v)
+                    }
+                    if extract_ips_reg_u64(ts, "sp") is .Some(v) { regs.set("sp", v) }
+                    if extract_ips_reg_u64(ts, "pc") is .Some(v) { regs.set("pc", v) }
+                    if extract_ips_reg_u64(ts, "cpsr") is .Some(v) { regs.set("cpsr", v) }
+                    if extract_ips_reg_u64(ts, "esr") is .Some(v) { regs.set("esr", v) }
+                    if extract_ips_reg_u64(ts, "far") is .Some(v) { regs.set("far", v) }
+                }
+
+                if th.get_view("frames") is .Some(fr_arr) {
+                    let fcount = fr_arr.len()
+                    for fi in 0u64..fcount {
+                        if fr_arr.at_view(fi) is .Some(fr) {
+                            let img_idx = yastreb.json_opt_u64(fr, "imageIndex") ?? 0u64
+                            let img_off = json_opt_addr_u64(fr, "imageOffset") ?? 0u64
+                            let sym_opt = yastreb.json_opt_str(fr, "symbol")
+                            let sym_loc = yastreb.json_opt_u64(fr, "symbolLocation")
+
+                            let img_name: Option<str> = .None
+                            let rt_addr: Option<u64> = .None
+                            if img_idx < modules.len() {
+                                img_name = .Some(modules[img_idx].name.clone())
+                                if modules[img_idx].runtime_base is .Some(rb) {
+                                    rt_addr = .Some(rb.wrapping_add(img_off))
+                                }
+                                // Enrich module symbol table with observed crash-frame symbols.
+                                if sym_opt is .Some(sym_name) {
+                                    let off_from_sym = sym_loc ?? 0u64
+                                    if img_off >= off_from_sym {
+                                        let sym_sva = modules[img_idx].static_base.wrapping_add(img_off - off_from_sym)
+                                        let already = for existing in modules[img_idx].symbols {
+                                            if existing.name == sym_name {
+                                                break true
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                        if !already {
+                                            modules[img_idx].symbols.push(yastreb.SymbolInfo {
+                                                name: sym_name.clone(),
+                                                static_va: sym_sva,
+                                                is_function: true,
+                                                section: .Some("__text"),
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                            frames.push(IpsFrame {
+                                index: fi,
+                                image_index: img_idx,
+                                image_name: img_name,
+                                image_offset: img_off,
+                                runtime_addr: rt_addr,
+                                symbol: sym_opt,
+                                symbol_location: sym_loc,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let slides = extract_slide_summary(modules)
+    let identity = yastreb.TargetIdentity {
+        target: target_label.clone(),
+        provider_kind: "ios",
+        os: "ios",
+        arch: arch.arch,
+        pid,
+        process_name: proc_name,
+        main_build_uuid: main_uuid,
+    }
+
+    IpsReport {
+        identity,
+        arch,
+        modules,
+        regions,
+        registers: regs,
+        frames,
+        slides,
+        shared_cache_base: sc_base,
+        shared_cache_uuid: sc_uuid,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IosProvider Implementation (Live Apple debugserver + Offline .ips Mode)
+// ---------------------------------------------------------------------------
+
+/// iOS runtime provider supporting live Apple `debugserver` RSP (over TCP, Unix socket, or
+/// `usbmuxd` tunnel) and offline `.ips` crash reports with ARM64e PAC/TBI & 16KB guards.
 pub struct IosProvider {
     pub config: yastreb.ProviderConfig,
     pub arch: yastreb.ArchMeta,
+    pub mode: IosMode = .LiveDebugserver,
+    pub identity: yastreb.TargetIdentity,
+    pub modules: Vec<yastreb.ModuleInfo> = [],
+    pub regions: Vec<yastreb.MemoryRegion> = [],
+    pub registers: yastreb.RegisterSet,
+    pub slides: IosSlideSummary,
+    pub ips_frames: Vec<IpsFrame> = [],
+    pub shlib_info_addr: Option<u64> = .None,
+    pub last_nudges: Vec<str> = [],
+    priv synced: bool = false,
 }
 
+priv fn strip_prefix_local(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) {
+        let tail: view str = s[prefix.len()..s.len()]
+        .Some(tail.to_owned())
+    } else {
+        .None
+    }
+}
+
+priv fn detect_ips_path(config: yastreb.ProviderConfig) -> Option<str> needs { std.sys.Fs } {
+    let raw_target = config.target.trim()
+    let body = if strip_prefix_local(raw_target, "ios-ips:") is .Some(rest) {
+        rest
+    } else if strip_prefix_local(raw_target, "ios-lldb:") is .Some(rest) {
+        rest
+    } else if strip_prefix_local(raw_target, "ios:") is .Some(rest) {
+        rest
+    } else {
+        raw_target
+    }
+    if strip_prefix_local(body, "ips://") is .Some(p) {
+        return .Some(p)
+    }
+    if body.ends_with(".ips") {
+        return .Some(body)
+    }
+    if config.binary_path is .Some(bp) {
+        if bp.ends_with(".ips") {
+            return .Some(bp.clone())
+        }
+    }
+    if config.evidence_dir is .Some(ev) {
+        if ev.ends_with(".ips") {
+            return .Some(ev.clone())
+        }
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(ev)
+        if st_res is .Ok(st) {
+            if st.kind == .Dir {
+                let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(ev)
+                if list_res is .Ok(entries) {
+                    for entry in entries {
+                        if entry.name.ends_with(".ips") {
+                            return .Some(std.path.join(ev, entry.name))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sync_live_debugserver(mut p: IosProvider)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix }
+    fails { yastreb.YastrebError }
+{
+    let endpoint = yastreb.transport.usbmux.resolve_endpoint_from_config(p.config)?
+    let (fd, dev_opt) = yastreb.transport.usbmux.open_debugserver_fd(endpoint)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    if dev_opt is .Some(dev) {
+        if p.identity.udid is .None && !dev.serial_number.is_empty() {
+            p.identity.udid = .Some(dev.serial_number.clone())
+        }
+    }
+
+    let st = RspState.new()
+    rsp_start_no_ack(fd, mut st)?
+
+    // 1. qHostInfo -> arch, cputype/cpusubtype (arm64e vs arm64), vm-page-size (16384), endian.
+    let host_reply = rsp_exchange(fd, mut st, "qHostInfo")?
+    if !host_reply.is_empty() && !(host_reply.starts_with("E") && host_reply.len() == 3u64) {
+        apply_host_info(host_reply, mut p.arch)
+    }
+
+    // 2. qProcessInfo -> pid, arch confirmation.
+    let proc_reply = rsp_exchange(fd, mut st, "qProcessInfo")?
+    if !proc_reply.is_empty() && !(proc_reply.starts_with("E") && proc_reply.len() == 3u64) {
+        apply_process_info(proc_reply, mut p.arch, mut p.identity)
+    }
+    if p.config.arch_override is .Some(ao) {
+        p.arch.arch = ao
+        p.arch.has_pac = ao == .Arm64e
+    }
+    p.identity.arch = p.arch.arch
+
+    // 3. qShlibInfoAddr -> dyld_all_image_infos pointer (optional).
+    let shlib_reply = rsp_exchange(fd, mut st, "qShlibInfoAddr")?
+    if !shlib_reply.is_empty() && !(shlib_reply.starts_with("E") && shlib_reply.len() == 3u64) {
+        let addr_res: Result<u64, yastreb.YastrebError> = try yastreb.parse_hex_u64(shlib_reply)
+        if addr_res is .Ok(a) {
+            p.shlib_info_addr = .Some(a)
+        }
+    }
+
+    // 4. jGetLoadedDynamicLibrariesInfos:{"fetch_all_solibs":true}
+    let libs_cmd = "jGetLoadedDynamicLibrariesInfos:{\"fetch_all_solibs\":true}"
+    let libs_reply = rsp_exchange(fd, mut st, libs_cmd)?
+    if !libs_reply.is_empty() && !(libs_reply.starts_with("E") && libs_reply.len() == 3u64) {
+        let (mods, slides) = parse_loaded_libraries_json(libs_reply, p.arch.arch)?
+        if !mods.is_empty() {
+            // Identify main app binary for TargetIdentity.
+            let main_mod_opt: Option<yastreb.ModuleInfo> = .None
+            for m in mods {
+                if !is_shared_cache_module(m) {
+                    main_mod_opt = .Some(m.clone())
+                    break
+                }
+            }
+            if main_mod_opt is .Some(main_mod) {
+                if p.identity.process_name is .None {
+                    p.identity.process_name = .Some(main_mod.name.clone())
+                }
+                if !main_mod.build_uuid.is_empty() {
+                    if p.identity.main_build_uuid is .Some(exp_uuid) {
+                        verify_module_uuid(exp_uuid, main_mod)?
+                    } else {
+                        p.identity.main_build_uuid = .Some(main_mod.build_uuid.clone())
+                    }
+                }
+            }
+        }
+        p.modules = move mods
+        p.slides = slides
+    }
+
+    // 5. Walk qMemoryRegionInfo:<hex> across user address space.
+    let regions: Vec<yastreb.MemoryRegion> = []
+    let cursor: u64 = 0u64
+    let step_idx: u64 = 0u64
+    while step_idx < MAX_MEMORY_REGION_STEPS {
+        let q_hex = std.text.fmt_hex_u64(cursor, 0u64)
+        let reg_reply = rsp_exchange(fd, mut st, "qMemoryRegionInfo:$q_hex")?
+        match parse_memory_region_step(reg_reply, p.modules) {
+            .Some(step) => {
+                if step.mapped_region is .Some(mr) {
+                    regions.push(move mr)
+                }
+                if step.size > std.u64.MAX - step.start {
+                    break
+                }
+                let next = step.start + step.size
+                if next <= cursor || next >= 0x0001_0000_0000_0000u64 {
+                    break
+                }
+                cursor = next
+                step_idx += 1u64
+            }
+            .None => break,
+        }
+    }
+    // If debugserver did not expose qMemoryRegionInfo entries, synthesize regions from loaded segments.
+    if regions.is_empty() && !p.modules.is_empty() {
+        for m in p.modules {
+            let sl = m.effective_slide() ?? 0i64
+            let dsc = is_shared_cache_module(m)
+            for seg in m.segments {
+                if seg.name == "__PAGEZERO" || seg.mem_size == 0u64 { continue }
+                if add_signed_slide(seg.static_va, sl) is .Some(rt_start) {
+                    let rt_end = rt_start.wrapping_add(seg.mem_size)
+                    regions.push(yastreb.MemoryRegion {
+                        start: rt_start,
+                        end: rt_end,
+                        space: .RuntimeVa,
+                        perms: seg.perms.clone(),
+                        file_offset: seg.file_offset,
+                        module: .Some(m.name.clone()),
+                        segment: .Some(seg.name.clone()),
+                        tag: if dsc { .Some("dyld_shared_cache") } else { .None },
+                        confidence: .VerifiedLive,
+                    })
+                }
+            }
+        }
+    }
+    p.regions = move regions
+
+    // 6. Query ARM64/ARM64e registers via `g` (fallback to per-register `p<n>`).
+    let g_reply = rsp_exchange(fd, mut st, "g")?
+    let g_res: Result<yastreb.RegisterSet, yastreb.YastrebError> = try parse_arm64_g_packet(g_reply, p.arch.arch)
+    match move g_res {
+        .Ok(rset) => { p.registers = move rset },
+        .Err(_) => {
+            p.registers = query_arm64_regs_via_p(fd, mut st, p.arch.arch)?
+        }
+    }
+
+    p.synced = true
+}
+
+priv fn ensure_synced(mut p: IosProvider)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix }
+    fails { yastreb.YastrebError }
+{
+    if p.synced || p.mode == .OfflineIps {
+        return
+    }
+    sync_live_debugserver(mut p)?
+}
+
+priv fn record_norm_nudge(mut p: IosProvider, norm: Arm64eNormResult) {
+    if norm.nudge is .Some(msg) {
+        p.last_nudges.push(msg.clone())
+    }
+}
+
+priv fn translate_ios_segment_aware(
+    from_space: yastreb.AddressSpace,
+    to_space: yastreb.AddressSpace,
+    raw_input: u64,
+    canon_addr: u64,
+    norm_flags: yastreb.PointerFlags,
+    page_size: u64,
+    modules: Vec<yastreb.ModuleInfo>,
+    regions: Vec<yastreb.MemoryRegion>,
+) -> yastreb.TranslationResult fails { yastreb.YastrebError } {
+    // First try standard module-based translation; if a module has split dyld segments, handle per-segment.
+    let std_res: Result<yastreb.TranslationResult, yastreb.YastrebError> =
+        try yastreb.translate_address_from_data(from_space, to_space, canon_addr, modules, regions)
+    if std_res is .Ok(tr) {
+        if tr.slide is .Some(sl) {
+            validate_ios_slide(sl)?
+        }
+        return yastreb.TranslationResult {
+            input_value: raw_input,
+            page_size,
+            pointer_flags: norm_flags,
+            ..tr.clone()
+        }
+    }
+
+    // Fallback for split dyld shared cache segments (`__DATA` far from `__TEXT`).
+    if from_space == .RuntimeVa {
+        for m in modules {
+            let sl = match m.effective_slide() {
+                .Some(s) => s,
+                .None => continue,
+            }
+            validate_ios_slide(sl)?
+            for seg in m.segments {
+                if seg.name == "__PAGEZERO" || seg.mem_size == 0u64 { continue }
+                if add_signed_slide(seg.static_va, sl) is .Some(rt_start) {
+                    if canon_addr >= rt_start && (canon_addr - rt_start) < seg.mem_size {
+                        let sva = seg.static_va + (canon_addr - rt_start)
+                        let out_val: u64 = match to_space {
+                            .StaticVa => sva,
+                            .Rva => if sva >= m.static_base { sva - m.static_base } else {
+                                fail yastreb.YastrebError.unmapped_address(
+                                    yastreb.format_hex_u64(canon_addr),
+                                    to_space.as_str(),
+                                    "static_va precedes module static_base",
+                                )
+                            },
+                            .File => {
+                                let off_in_seg = sva - seg.static_va
+                                if off_in_seg >= seg.file_size {
+                                    fail yastreb.YastrebError.unmapped_address(
+                                        yastreb.format_hex_u64(canon_addr),
+                                        to_space.as_str(),
+                                        "address lies in BSS tail past file_size",
+                                    )
+                                }
+                                seg.file_offset + off_in_seg
+                            }
+                            .RuntimeVa => canon_addr,
+                            .Gva | .Gpa | .Hva => fail yastreb.YastrebError.space_mismatch(
+                                to_space.as_str(),
+                                from_space.as_str(),
+                                "hypervisor spaces are not supported on iOS",
+                            ),
+                        }
+                        return yastreb.TranslationResult {
+                            input_value: raw_input,
+                            from_space,
+                            output_value: out_val,
+                            to_space,
+                            mapped: true,
+                            perms: seg.perms.clone(),
+                            page_size,
+                            confidence: m.confidence,
+                            module: .Some(m.name.clone()),
+                            segment: .Some(seg.name.clone()),
+                            slide: .Some(sl),
+                            provenance: .Some("ios:${m.name}:${seg.name}"),
+                            pointer_flags: norm_flags,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Re-raise the original translation error.
+    match move std_res {
+        .Ok(tr) => tr,
+        .Err(e) => fail e,
+    }
+}
+
+/// Constructs an [[IosProvider]] from `config` (immediately ingesting offline `.ips` reports,
+/// or preparing live `debugserver` / `usbmuxd` / CoreDevice transport).
 pub fn IosProvider.from_config(config: yastreb.ProviderConfig) -> IosProvider
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    IosProvider { config: config.clone(), arch: yastreb.ArchMeta.arm64e_ios() }
+    let arch = yastreb.ArchMeta.arm64e_ios()
+    if config.arch_override is .Some(ao) {
+        arch.arch = ao
+        arch.has_pac = ao == .Arm64e
+    }
+
+    if detect_ips_path(config) is .Some(ips_path) {
+        let text = try { std.sys.Fs.read_text(ips_path)? } catch {
+            std.sys.IoError { kind, path: ep } => fail yastreb.YastrebError.io("failed to read .ips report '$ep': $kind"),
+            std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in .ips report '$ips_path' at byte $at"),
+        }
+        let report = parse_ips_report(text, config.target)?
+        let final_arch = report.arch
+        if config.arch_override is .Some(ao) {
+            final_arch.arch = ao
+            final_arch.has_pac = ao == .Arm64e
+        }
+        return IosProvider {
+            config: config.clone(),
+            arch: final_arch,
+            mode: .OfflineIps,
+            identity: report.identity,
+            modules: report.modules,
+            regions: report.regions,
+            registers: report.registers,
+            slides: report.slides,
+            ips_frames: report.frames,
+            synced: true,
+        }
+    }
+
+    let identity = yastreb.TargetIdentity {
+        target: config.target.clone(),
+        provider_kind: "ios",
+        os: "ios",
+        arch: arch.arch,
+        pid: config.pid,
+        udid: config.udid.clone(),
+    }
+    let regs = yastreb.RegisterSet.new(arch.arch)
+    IosProvider {
+        config: config.clone(),
+        arch,
+        mode: .LiveDebugserver,
+        identity,
+        registers: regs,
+        slides: IosSlideSummary.empty(),
+        synced: false,
+    }
 }
 
 pub fn IosProvider.get_memory_map(mut p: IosProvider) -> Vec<yastreb.MemoryRegion>
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("IosProvider.get_memory_map not yet implemented for ${p.config.target}")
+    ensure_synced(mut p)?
+    p.regions.clone()
 }
 
 pub fn IosProvider.get_modules(mut p: IosProvider) -> Vec<yastreb.ModuleInfo>
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("IosProvider.get_modules not yet implemented for ${p.config.target}")
+    ensure_synced(mut p)?
+    p.modules.clone()
 }
 
-pub fn IosProvider.read_bytes(mut p: IosProvider, _space: yastreb.AddressSpace, _addr: u64, _len: u64) -> Vec<u8>
+pub fn IosProvider.read_bytes(mut p: IosProvider, space: yastreb.AddressSpace, addr: u64, len: u64) -> Vec<u8>
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("IosProvider.read_bytes not yet implemented for ${p.config.target}")
+    if p.mode == .OfflineIps {
+        fail yastreb.YastrebError.unsupported("live memory reads are unavailable in offline .ips crash-report mode")
+    }
+    if space != .RuntimeVa {
+        fail yastreb.YastrebError.space_mismatch(
+            "runtime_va",
+            space.as_str(),
+            "IosProvider.read_bytes requires runtime_va",
+        )
+    }
+    let norm = normalize_arm64e_pointer(addr, p.arch)
+    record_norm_nudge(mut p, norm)
+    if len == 0u64 {
+        return []
+    }
+
+    let endpoint = yastreb.transport.usbmux.resolve_endpoint_from_config(p.config)?
+    let (fd, _) = yastreb.transport.usbmux.open_debugserver_fd(endpoint)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let st = RspState.new()
+    rsp_start_no_ack(fd, mut st)?
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let remaining = len
+    let cur = norm.canonical_value
+    while remaining > 0u64 {
+        let chunk = std.num.min<u64>(remaining, RSP_READ_CHUNK_BYTES)
+        let addr_hex = std.text.fmt_hex_u64(cur, 0u64)
+        let len_hex = std.text.fmt_hex_u64(chunk, 0u64)
+        let reply = rsp_exchange(fd, mut st, "m$addr_hex,$len_hex")?
+        if reply.is_empty() || (reply.starts_with("E") && reply.len() == 3u64) {
+            fail yastreb.YastrebError.unmapped_address(
+                yastreb.format_hex_u64(cur),
+                space.as_str(),
+                "debugserver memory read failed: '$reply'",
+            )
+        }
+        let chunk_bytes = try { std.enc.hex_decode_vec(reply)? } catch {
+            std.Malformed { .. } => fail yastreb.YastrebError.parse("invalid hex payload in debugserver 'm' response"),
+        }
+        if chunk_bytes.len() < chunk {
+            fail yastreb.YastrebError.unmapped_address(
+                yastreb.format_hex_u64(cur),
+                space.as_str(),
+                "short debugserver memory read: requested $chunk bytes, received ${chunk_bytes.len()}",
+            )
+        }
+        for i in 0u64..chunk {
+            out.push(chunk_bytes[i])
+        }
+        cur = cur.wrapping_add(chunk)
+        remaining -= chunk
+    }
+    move out
 }
 
 pub fn IosProvider.translate(
     mut p: IosProvider,
-    _from_space: yastreb.AddressSpace,
-    _to_space: yastreb.AddressSpace,
-    _addr: u64,
+    from_space: yastreb.AddressSpace,
+    to_space: yastreb.AddressSpace,
+    addr: u64,
 ) -> yastreb.TranslationResult
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("IosProvider.translate not yet implemented for ${p.config.target}")
+    ensure_synced(mut p)?
+    let norm = if from_space.is_virtual() {
+        normalize_arm64e_pointer(addr, p.arch)
+    } else {
+        Arm64eNormResult { raw_value: addr, canonical_value: addr, flags: yastreb.PointerFlags.none() }
+    }
+    record_norm_nudge(mut p, norm)
+    translate_ios_segment_aware(
+        from_space,
+        to_space,
+        addr,
+        norm.canonical_value,
+        norm.flags,
+        p.arch.page_size,
+        p.modules,
+        p.regions,
+    )?
 }
 
 pub fn IosProvider.get_arch_meta(mut p: IosProvider) -> yastreb.ArchMeta
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
+    ensure_synced(mut p)?
     p.arch.clone()
 }
 
@@ -58,30 +1935,31 @@ pub fn IosProvider.get_registers(mut p: IosProvider) -> yastreb.RegisterSet
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    fail yastreb.YastrebError.unsupported("IosProvider.get_registers not yet implemented for ${p.config.target}")
+    ensure_synced(mut p)?
+    p.registers.clone()
 }
 
 pub fn IosProvider.get_target_identity(mut p: IosProvider) -> yastreb.TargetIdentity
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    yastreb.TargetIdentity {
-        target: p.config.target.clone(),
-        provider_kind: "ios",
-        os: "ios",
-        arch: p.arch.arch,
-        pid: p.config.pid,
-        udid: p.config.udid.clone(),
-    }
+    ensure_synced(mut p)?
+    p.identity.clone()
 }
 
 pub fn IosProvider.classify_address(mut p: IosProvider, space: yastreb.AddressSpace, addr: u64) -> yastreb.AddressClassification
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process }
     fails { yastreb.YastrebError }
 {
-    let regions = p.get_memory_map()?
-    let modules = p.get_modules()?
-    yastreb.classify_address_from_data(space, addr, regions, modules)
+    ensure_synced(mut p)?
+    let canon = if space.is_virtual() {
+        let norm = normalize_arm64e_pointer(addr, p.arch)
+        record_norm_nudge(mut p, norm)
+        norm.canonical_value
+    } else {
+        addr
+    }
+    yastreb.classify_address_from_data(space, canon, p.regions, p.modules)
 }
 
 pub fn IosProvider.capture_snapshot(mut p: IosProvider, epoch: u64) -> yastreb.SnapshotRecord
@@ -92,6 +1970,7 @@ pub fn IosProvider.capture_snapshot(mut p: IosProvider, epoch: u64) -> yastreb.S
     let arch = p.get_arch_meta()?
     let regions = p.get_memory_map()?
     let modules = p.get_modules()?
+    let registers = p.get_registers()?
     yastreb.SnapshotRecord {
         epoch,
         target: identity.target.clone(),
@@ -100,5 +1979,6 @@ pub fn IosProvider.capture_snapshot(mut p: IosProvider, epoch: u64) -> yastreb.S
         identity,
         regions,
         modules,
+        registers: .Some(registers),
     }
 }
