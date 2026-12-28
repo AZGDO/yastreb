@@ -361,6 +361,8 @@ test "LinuxProvider linux-gdb loopback: vFile maps, auxv, PAC masks, remote ELF 
             assert arch.arch == .Arm64
             assert arch.page_size == 16384u64
             assert arch.has_pac
+            assert arch.pac_data_mask == .Some(0xff7f_0000_0000_0000u64)
+            assert arch.pac_insn_mask == .Some(0xff7f_0000_0000_0000u64)
             assert prov.pac_masks is .Some(_)
 
             // Read modules -> extracts live `.note.gnu.build-id` from remote ELF header via `m`!
@@ -459,5 +461,142 @@ test "LinuxProvider linux-proc offline evidence: maps, backing ELF build-ID, rea
         assert cls_code.class == .Code && cls_code.module == .Some("server_bin")
         let cls_stack = prov.classify_address(.RuntimeVa, 0x7fff_ffff_0000u64)?
         assert cls_stack.class == .Stack
+    }
+}
+
+test "LinuxProvider capture_snapshot reuses single RSP connection and propagates live AArch64 PAC masks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let remote_bid: Vec<u8> = [0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9au8, 0xbcu8, 0xdeu8, 0xf0u8]
+        let arm_code: Vec<u8> = [0xfdu8, 0x7bu8, 0xbfu8, 0xa9u8, 0xc0u8, 0x03u8, 0x5fu8, 0xd6u8]
+        let remote_elf = build_synthetic_elf64(3u16, 183u16, 0u64, remote_bid, arm_code)
+        let base_va: u64 = 0x0000_aaaa_0000_0000u64
+
+        let maps_text = "aaaa00000000-aaaa00002000 r-xp 00000000 08:01 101 /usr/bin/single_shot\n"
+        maps_text.push("aaaa00010000-aaaa00020000 rw-p 00000000 00:00 0 [heap]\n")
+
+        let target_xml = "<target version=\"1.0\"><architecture>aarch64</architecture>"
+        target_xml.push("<feature name=\"org.gnu.gdb.aarch64.pauth\">")
+        target_xml.push("<reg name=\"pauth_dmask\" bitsize=\"64\" regnum=\"68\"/>")
+        target_xml.push("<reg name=\"pauth_cmask\" bitsize=\"64\" regnum=\"69\"/>")
+        target_xml.push("</feature></target>")
+
+        let reg_buf = std.bytes.Bytes.with_capacity(268u64)
+        for i in 0u64..31u64 {
+            reg_buf.push_u64_le(i)
+        }
+        reg_buf.push_u64_le(0x0000_ffff_ffff_df00u64) // sp
+        reg_buf.push_u64_le(base_va + 0x200u64) // pc
+        reg_buf.push_u32_le(0x2000_0000u32) // cpsr
+        let reg_hex = std.enc.hex_str(reg_buf.view_of())
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 2i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            // Single-shot gdbserver mock: accepts EXACTLY ONE TCP connection and exits!
+            let srv = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let no_ack = false
+                loop {
+                    let pkt = match gdb_read_packet(conn, mut rx) {
+                        .Some(p) => p,
+                        .None => break,
+                    }
+                    if !no_ack {
+                        let _ = try std.sys.Net.send(conn, b"+")
+                    }
+                    if pkt.starts_with("qSupported") {
+                        gdb_send_packet(conn, b"PacketSize=4000;QStartNoAckMode+;qXfer:features:read+", !no_ack, mut rx)
+                    } else if pkt == "QStartNoAckMode" {
+                        gdb_send_packet(conn, b"OK", !no_ack, mut rx)
+                        no_ack = true
+                    } else if pkt.starts_with("qXfer:features:read:target.xml:0,") {
+                        gdb_send_packet(conn, "l$target_xml", !no_ack, mut rx)
+                    } else if pkt == "p44" {
+                        // pauth_dmask = 0xff7f_0000_0000_0000 LE
+                        gdb_send_packet(conn, b"0000000000007fff", !no_ack, mut rx)
+                    } else if pkt == "p45" {
+                        // pauth_cmask = 0xff3f_0000_0000_0000 LE
+                        gdb_send_packet(conn, b"0000000000003fff", !no_ack, mut rx)
+                    } else if pkt.starts_with("vFile:open:") {
+                        gdb_send_packet(conn, b"F4", !no_ack, mut rx)
+                    } else if pkt.starts_with("vFile:pread:4,1000,0") {
+                        let len_hex = std.text.fmt_hex_u64(maps_text.len(), 0u64)
+                        gdb_send_packet(conn, "F$len_hex;$maps_text", !no_ack, mut rx)
+                    } else if pkt.starts_with("vFile:pread:4,") {
+                        gdb_send_packet(conn, b"F0;", !no_ack, mut rx)
+                    } else if pkt == "vFile:close:4" {
+                        gdb_send_packet(conn, b"F0", !no_ack, mut rx)
+                    } else if pkt == "g" {
+                        gdb_send_packet(conn, reg_hex, !no_ack, mut rx)
+                    } else if pkt.starts_with("m") {
+                        let body: view str = pkt[1u64..pkt.len()]
+                        match try std.text.split_once(body.to_owned(), ",") {
+                            .Ok(pair) => {
+                                let req_addr = (try yastreb.parse_hex_u64(pair.before)).ok() ?? 0u64
+                                let req_len = (try yastreb.parse_hex_u64(pair.after)).ok() ?? 0u64
+                                if req_addr >= base_va && (req_addr - base_va) + req_len <= remote_elf.len() {
+                                    let off = req_addr - base_va
+                                    let slice: Vec<u8> = Vec.with_capacity<u8>(req_len)
+                                    for i in 0u64..req_len {
+                                        slice.push(remote_elf[off + i])
+                                    }
+                                    gdb_send_packet(conn, std.enc.hex_str(slice), !no_ack, mut rx)
+                                } else {
+                                    gdb_send_packet(conn, b"E14", !no_ack, mut rx)
+                                }
+                            }
+                            .Err(_) => gdb_send_packet(conn, b"E01", !no_ack, mut rx),
+                        }
+                    } else {
+                        gdb_send_packet(conn, b"", !no_ack, mut rx)
+                    }
+                }
+                1u64
+            }
+            errdefer srv.cancel()
+
+            let cfg = yastreb.parse_target_uri("linux:gdb://127.0.0.1:$port")?
+            let prov = yastreb.open_provider(cfg)?
+            let snap = prov.capture_snapshot(1u64)?
+
+            assert srv.join() == .Ok(1u64)
+            assert snap.epoch == 1u64
+            assert snap.arch.arch == .Arm64
+            assert snap.arch.has_pac
+            assert snap.arch.pac_data_mask == .Some(0xff7f_0000_0000_0000u64)
+            assert snap.arch.pac_insn_mask == .Some(0xff3f_0000_0000_0000u64)
+            assert snap.regions.len() == 2u64
+            assert snap.modules.len() == 1u64
+            assert snap.modules[0u64].build_uuid == "123456789abcdef0"
+            assert snap.identity.main_build_uuid == .Some("123456789abcdef0")
+            assert snap.registers is .Some(_)
+            if snap.registers is .Some(regs) {
+                assert regs.pc() == .Some(base_va + 0x200u64)
+            }
+
+            // Verify live `snap.arch` PAC masks flow directly into `yastreb.normalize`!
+            let norm_code = yastreb.normalize.normalize_pointer_with(
+                0x8021_aaaa_0000_0200u64,
+                snap.arch,
+                yastreb.normalize.NormalizeOptions { purpose: .Code },
+            )
+            assert norm_code.canonical_value == 0x0000_aaaa_0000_0200u64
+            assert norm_code.flags.has(.Arm64ePacStripped)
+
+            let norm_data = yastreb.normalize.normalize_pointer_with(
+                0x8051_aaaa_0001_0010u64,
+                snap.arch,
+                yastreb.normalize.NormalizeOptions { purpose: .Data },
+            )
+            assert norm_data.canonical_value == 0x0000_aaaa_0001_0010u64
+            assert norm_data.flags.has(.Arm64ePacStripped)
+        }
     }
 }
