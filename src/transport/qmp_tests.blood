@@ -1,0 +1,304 @@
+/// Unit and real loopback Unix socket + TCP integration tests for the pure-Blood QMP/HMP client.
+namespace yastreb.transport.qmp_tests
+
+// ---------------------------------------------------------------------------
+// Mock QMP Server Line Reader (test-only)
+// ---------------------------------------------------------------------------
+
+priv fn qmp_srv_read_line(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    loop {
+        let bs: [u8] = rx.view_of()
+        for i in 0u64..bs.len() {
+            if bs[i] == '\n' {
+                let line = (try rx.to_str_range(0u64, i)).ok() ?? ""
+                rx.consume(i + 1u64)
+                return .Some(line.trim())
+            }
+        }
+        let n = match try std.sys.Net.recv_upto(fd, mut rx, 4096u64) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if n == 0u64 { return .None }
+    }
+}
+
+priv fn qmp_srv_send_line(fd: std.os.Fd, json_line: str) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send(fd, "$json_line\n")
+}
+
+// ---------------------------------------------------------------------------
+// Pure Unit Tests for QMP Encoding and HMP Output Parsers
+// ---------------------------------------------------------------------------
+
+test "QMP endpoint parsing and JSON command encoding" {
+    assert yastreb.transport.qmp.QmpEndpoint.parse("unix:///tmp/qmp.sock")? == .Unix { path: "/tmp/qmp.sock" }
+    assert yastreb.transport.qmp.QmpEndpoint.parse("127.0.0.1:4444")? == .Tcp { host: "127.0.0.1", port: 4444u16 }
+    assert yastreb.transport.qmp.encode_qmp_command("qmp_capabilities") == "{\"execute\":\"qmp_capabilities\"}\n"
+
+    let args = yastreb.JsonObj.new()
+    args.field_str("command-line", "info mtree")
+    let cmd_line = yastreb.transport.qmp.encode_qmp_command_with_args("human-monitor-command", args.finish())
+    assert cmd_line.contains("\"human-monitor-command\"") && cmd_line.contains("\"info mtree\"")
+}
+
+test "HMP gva2gpa and gpa2hva parsers handle mapped and unmapped outputs" {
+    assert yastreb.transport.qmp.parse_gva2gpa(0xffff_8000_0800_1000u64, "gpa: 0x40201000\r\n")? == 0x4020_1000u64
+
+    let unmapped_gva = try {
+        let _ = yastreb.transport.qmp.parse_gva2gpa(0x1234_5000u64, "Unmapped\r\n")?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .UnmappedAddressError,
+    }
+    assert unmapped_gva
+
+    let hva = yastreb.transport.qmp.parse_gpa2hva(
+        0x4020_1000u64,
+        "Host virtual address for 0x40201000 (mach-virt.ram) is 0x7f9a12401000\r\n",
+    )?
+    assert hva == 0x7f9a_1240_1000u64
+
+    let mmio_gpa = try {
+        let _ = yastreb.transport.qmp.parse_gpa2hva(
+            0x0900_0000u64,
+            "Memory address 0x9000000 is not RAM\r\n",
+        )?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .UnmappedAddressError,
+    }
+    assert mmio_gpa
+}
+
+test "HMP info mtree parser classifies RAM vs MMIO vs ROM on ARM64 virt and x86_64 pc" {
+    let arm_mtree = "address-space: memory\n"
+    arm_mtree.push("  0000000000000000-ffffffffffffffff (prio 0, i/o): system\n")
+    arm_mtree.push("    0000000000000000-0000000003ffffff (prio 0, romd): virt.flash0\n")
+    arm_mtree.push("    0000000008000000-000000000800ffff (prio 0, i/o): gic_dist\n")
+    arm_mtree.push("    0000000009000000-0000000009000fff (prio 0, i/o): pl011\n")
+    arm_mtree.push("    000000000a000000-000000000a0001ff (prio 0, i/o): virtio-mmio\n")
+    arm_mtree.push("    0000000040000000-000000007fffffff (prio 0, ram): mach-virt.ram\n")
+    arm_mtree.push("    0000000080000000-000000008fffffff (prio 0, i/o): alias pci-mmio @pcie 0000000080000000-000000008fffffff\n")
+    arm_mtree.push("address-space: I/O\n")
+    arm_mtree.push("  0000000000000000-000000000000ffff (prio 0, i/o): io\n")
+
+    let regions = yastreb.transport.qmp.parse_info_mtree(arm_mtree)
+    // Root `system` (0..u64::MAX) and port `I/O` section are excluded -> 6 real GPA regions.
+    assert regions.len() == 6u64
+
+    // virt.flash0 -> ROM
+    assert regions[0u64].start == 0x0u64 && regions[0u64].end == 0x0400_0000u64
+    assert yastreb.transport.qmp.classify_mtree_region(regions[0u64]) == .Rom
+    // gic_dist -> MMIO
+    assert regions[1u64].start == 0x0800_0000u64 && regions[1u64].end == 0x0801_0000u64
+    assert yastreb.transport.qmp.classify_mtree_region(regions[1u64]) == .Mmio
+    // pl011 -> MMIO
+    assert regions[2u64].start == 0x0900_0000u64 && regions[2u64].end == 0x0900_1000u64
+    assert yastreb.transport.qmp.classify_mtree_region(regions[2u64]) == .Mmio
+    // virtio-mmio -> MMIO
+    assert regions[3u64].start == 0x0a00_0000u64 && regions[3u64].end == 0x0a00_0200u64
+    assert yastreb.transport.qmp.classify_mtree_region(regions[3u64]) == .Mmio
+    // mach-virt.ram -> RAM
+    assert regions[4u64].start == 0x4000_0000u64 && regions[4u64].end == 0x8000_0000u64
+    assert yastreb.transport.qmp.classify_mtree_region(regions[4u64]) == .Ram
+    // alias pci-mmio -> MMIO alias
+    assert yastreb.transport.qmp.classify_mtree_region(regions[5u64]) == .Mmio
+    assert regions[5u64].segment == .Some("alias")
+
+    // Also test x86_64 alias-to-pc.ram (even when QEMU labels alias as `i/o`)!
+    let x86_mtree = "address-space: memory\n"
+    x86_mtree.push("  0000000000000000-00000000bfffffff (prio 0, i/o): alias ram-below-4g @pc.ram 0000000000000000-00000000bfffffff\n")
+    x86_mtree.push("  00000000000c0000-00000000000dffff (prio 1, rom): pc.rom\n")
+    x86_mtree.push("  00000000fec00000-00000000fec00fff (prio 0, i/o): ioapic\n")
+    let x86_regs = yastreb.transport.qmp.parse_info_mtree(x86_mtree)
+    assert x86_regs.len() == 3u64
+    assert yastreb.transport.qmp.classify_mtree_region(x86_regs[0u64]) == .Ram
+    assert yastreb.transport.qmp.classify_mtree_region(x86_regs[1u64]) == .Rom
+    assert yastreb.transport.qmp.classify_mtree_region(x86_regs[2u64]) == .Mmio
+}
+
+// ---------------------------------------------------------------------------
+// Real Loopback Unix Socket + TCP QMP Integration Tests
+// ---------------------------------------------------------------------------
+
+test "QMP Unix domain socket loopback: handshake, async events, status, cpus, HMP translations, snapshots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "yqmp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sock_path = std.path.join(dir.path(), "q")
+
+        let listener = std.sys.Unix.listen(sock_path, 4i32)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        scope {
+            let srv = fork {
+                let conn = std.sys.Unix.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+
+                // Send QMP greeting immediately upon connect.
+                qmp_srv_send_line(
+                    conn,
+                    "{\"QMP\":{\"version\":{\"qemu\":{\"major\":9,\"minor\":1,\"micro\":0},\"package\":\"qemu-test\"},\"capabilities\":[\"oob\"]}}",
+                )
+
+                let caps_done = false
+                let saved_snap = ""
+                let loaded_snap = ""
+
+                loop {
+                    let line = match qmp_srv_read_line(conn, mut rx) {
+                        .Some(l) => l,
+                        .None => break,
+                    }
+                    let req = match try yastreb.parse_json(line) {
+                        .Ok(v) => v,
+                        .Err(_) => break,
+                    }
+                    let exec_cmd = yastreb.json_opt_str(req, "execute") ?? ""
+                    if exec_cmd == "qmp_capabilities" {
+                        caps_done = true
+                        qmp_srv_send_line(conn, "{\"return\":{}}")
+                    } else if exec_cmd == "query-status" {
+                        // Emit an asynchronous event BEFORE the actual return to verify skipping!
+                        qmp_srv_send_line(conn, "{\"event\":\"STOP\",\"timestamp\":{\"seconds\":1,\"microseconds\":0}}")
+                        qmp_srv_send_line(conn, "{\"return\":{\"running\":false,\"singlestep\":false,\"status\":\"paused\"}}")
+                    } else if exec_cmd == "query-cpus-fast" {
+                        qmp_srv_send_line(
+                            conn,
+                            "{\"return\":[{\"cpu-index\":0,\"qom-path\":\"/machine/unattached/device[0]\",\"thread-id\":9912,\"arch\":\"arm\",\"target\":\"aarch64\"}]}",
+                        )
+                    } else if exec_cmd == "human-monitor-command" {
+                        let cmdline = match req.get_view("arguments") {
+                            .Some(av) => yastreb.json_opt_str(av.to_owned(), "command-line") ?? "",
+                            .None => "",
+                        }
+                        let resp_text: str = if cmdline == "gva2gpa 0xffff800008001000" {
+                            "gpa: 0x40201000\r\n"
+                        } else if cmdline == "gpa2hva 0x40201000" {
+                            "Host virtual address for 0x40201000 (mach-virt.ram) is 0x7f8811201000\r\n"
+                        } else if cmdline == "info mtree" {
+                            "address-space: memory\n  0000000009000000-0000000009000fff (prio 0, i/o): pl011\n  0000000040000000-000000007fffffff (prio 0, ram): mach-virt.ram\n"
+                        } else if cmdline.starts_with("savevm ") {
+                            let nv: view str = cmdline[7u64..cmdline.len()]
+                            saved_snap = nv.trim()
+                            ""
+                        } else if cmdline.starts_with("loadvm ") {
+                            let nv: view str = cmdline[7u64..cmdline.len()]
+                            loaded_snap = nv.trim()
+                            if loaded_snap == "missing" {
+                                "Error: Could not find snapshot 'missing'\r\n"
+                            } else {
+                                ""
+                            }
+                        } else {
+                            "Unmapped\r\n"
+                        }
+                        let ret_obj = yastreb.JsonObj.new()
+                        ret_obj.field_str("return", resp_text)
+                        qmp_srv_send_line(conn, yastreb.encode_compact(ret_obj.finish()))
+                    } else {
+                        qmp_srv_send_line(conn, "{\"error\":{\"class\":\"CommandNotFound\",\"desc\":\"unknown\"}}")
+                    }
+                }
+                caps_done && saved_snap == "snap1" && loaded_snap == "missing"
+            }
+            errdefer srv.cancel()
+
+            {
+                let qmp = yastreb.transport.qmp.QmpConn.connect(.Unix { path: sock_path.clone() })?
+                defer qmp.close()
+
+                assert qmp.greeting.qemu_major == 9u64
+                assert qmp.greeting.qemu_minor == 1u64
+                assert qmp.greeting.package == "qemu-test"
+
+                let st = qmp.query_status()?
+                assert !st.running && st.status == "paused"
+
+                let cpus = qmp.query_cpus()?
+                assert cpus.len() == 1u64 && cpus[0u64].target == "aarch64" && cpus[0u64].thread_id == 9912u64
+
+                assert qmp.gva2gpa(0xffff_8000_0800_1000u64)? == 0x4020_1000u64
+                assert qmp.gpa2hva(0x4020_1000u64)? == 0x7f88_1120_1000u64
+
+                let mtree = qmp.info_mtree()?
+                assert mtree.len() == 2u64
+                assert yastreb.transport.qmp.classify_mtree_region(mtree[0u64]) == .Mmio
+                assert yastreb.transport.qmp.classify_mtree_region(mtree[1u64]) == .Ram
+
+                let _ = qmp.savevm("snap1")?
+                let _ = qmp.loadvm("snap1")?
+                let missing_failed = try {
+                    let _ = qmp.loadvm("missing")?
+                    false
+                } catch {
+                    yastreb.YastrebError { code, .. } => code == .ProviderError,
+                }
+                assert missing_failed
+            }
+
+            assert srv.join() == .Ok(true)
+        }
+    }
+}
+
+test "QMP TCP loopback: query-cpus legacy fallback and QMP error propagation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                qmp_srv_send_line(conn, "{\"QMP\":{\"version\":{\"qemu\":{\"major\":6,\"minor\":2,\"micro\":0},\"package\":\"\"},\"capabilities\":[]}}")
+
+                loop {
+                    let line = match qmp_srv_read_line(conn, mut rx) {
+                        .Some(l) => l,
+                        .None => break,
+                    }
+                    let req = match try yastreb.parse_json(line) {
+                        .Ok(v) => v,
+                        .Err(_) => break,
+                    }
+                    let cmd = yastreb.json_opt_str(req, "execute") ?? ""
+                    if cmd == "qmp_capabilities" {
+                        qmp_srv_send_line(conn, "{\"return\":{}}")
+                    } else if cmd == "query-cpus-fast" {
+                        qmp_srv_send_line(conn, "{\"error\":{\"class\":\"CommandNotFound\",\"desc\":\"use query-cpus\"}}")
+                    } else if cmd == "query-cpus" {
+                        qmp_srv_send_line(conn, "{\"return\":[{\"CPU\":0,\"thread_id\":4040,\"arch\":\"x86\"}]}")
+                    } else {
+                        qmp_srv_send_line(conn, "{\"error\":{\"class\":\"GenericError\",\"desc\":\"denied\"}}")
+                    }
+                }
+                true
+            }
+            errdefer srv.cancel()
+
+            {
+                let qmp = yastreb.transport.qmp.QmpConn.connect(.Tcp { host: "127.0.0.1", port })?
+                defer qmp.close()
+                let cpus = qmp.query_cpus()?
+                assert cpus.len() == 1u64 && cpus[0u64].arch == "x86" && cpus[0u64].thread_id == 4040u64
+
+                let err_seen = try {
+                    let _ = qmp.execute("bogus-cmd", .None)?
+                    false
+                } catch {
+                    yastreb.YastrebError { code, .. } => code == .ProviderError,
+                }
+                assert err_seen
+            }
+            assert srv.join() == .Ok(true)
+        }
+    }
+}

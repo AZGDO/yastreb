@@ -1,6 +1,119 @@
 /// GDB Remote Serial Protocol (RSP) pure-Blood client over TCP or Unix domain sockets.
-/// Wave 2 owner implements packet framing (`$...#XX`), RLE decoding, no-ack mode, memory/register queries.
+///
+/// Supports packet framing (`$<data>#<xx>`), `+`/`-` ACK/retransmission, `QStartNoAckMode`,
+/// `qSupported` feature negotiation, GDB RLE (`*<count>`) decompression, binary `}` escape
+/// encoding/decoding, chunked memory reads (`m`), register reads (`g` / `p`) with x86_64 and
+/// AArch64 parsers, `qXfer`, `vFile` remote file reads, `qRcmd` monitor commands, and QEMU
+/// physical memory mode (`Qqemu.PhyMemMode`).
 namespace yastreb.transport.rsp
+
+// ---------------------------------------------------------------------------
+// Endpoint Configuration (non-linear, safe to store in RuntimeProvider structs)
+// ---------------------------------------------------------------------------
+
+/// Transport endpoint for a GDB RSP stub (`host:port` TCP or Unix domain socket).
+@derive(Eq, Show)
+pub enum RspEndpoint {
+    Tcp { host: str, port: u16 },
+    Unix { path: str },
+}
+
+/// Parses an RSP endpoint specification (`unix:///path`, `unix:/path`, `/path`, or `host:port`).
+pub fn RspEndpoint.parse(spec: str) -> RspEndpoint fails { yastreb.YastrebError } {
+    let s = spec.trim()
+    if s.is_empty() {
+        fail yastreb.YastrebError.parse("empty GDB RSP endpoint specification")
+    }
+    if s.starts_with("unix://") {
+        let path: view str = s[7u64..s.len()]
+        if path.is_empty() {
+            fail yastreb.YastrebError.parse("empty Unix socket path in '$spec'")
+        }
+        return .Unix { path: path.to_owned() }
+    }
+    if s.starts_with("unix:") {
+        let path: view str = s[5u64..s.len()]
+        if path.is_empty() {
+            fail yastreb.YastrebError.parse("empty Unix socket path in '$spec'")
+        }
+        return .Unix { path: path.to_owned() }
+    }
+    if s.starts_with("/") {
+        return .Unix { path: s.clone() }
+    }
+    let body: str = if s.starts_with("gdb://") {
+        let tail: view str = s[6u64..s.len()]
+        tail.to_owned()
+    } else if s.starts_with("tcp://") {
+        let tail: view str = s[6u64..s.len()]
+        tail.to_owned()
+    } else {
+        s.clone()
+    }
+    let (host, port) = split_host_port(body)?
+    .Tcp { host, port }
+}
+
+/// Extracts a GDB RSP endpoint from a [[yastreb.ProviderConfig]] when present.
+pub fn RspEndpoint.from_config(config: yastreb.ProviderConfig) -> Option<RspEndpoint> {
+    match (config.host, config.port) {
+        (.Some(h), .Some(pt)) => .Some(.Tcp { host: h.clone(), port: pt }),
+        _ => match config.socket_path {
+            .Some(sp) => .Some(.Unix { path: sp.clone() }),
+            .None => .None,
+        },
+    }
+}
+
+priv fn split_host_port(spec: str) -> (str, u16) fails { yastreb.YastrebError } {
+    let s = spec.trim()
+    if s.starts_with("[") {
+        let close_idx = try { s.find("]")? } catch {
+            NotFound { .. } => fail yastreb.YastrebError.parse("unterminated IPv6 bracket in '$spec'"),
+        }
+        let host_view: view str = s[1u64..close_idx]
+        if close_idx + 2u64 > s.len() || s.byte(close_idx + 1u64) != ':' {
+            fail yastreb.YastrebError.parse("expected ':port' after IPv6 host in '$spec'")
+        }
+        let port_view: view str = s[(close_idx + 2u64)..s.len()]
+        let port_u64 = yastreb.parse_u64_auto(port_view.to_owned())?
+        if port_u64 > 65535u64 {
+            fail yastreb.YastrebError.parse("TCP port out of range in '$spec'")
+        }
+        return (host_view.to_owned(), port_u64.to_u16())
+    }
+    let pair = try { std.text.rsplit_once(s, ":")? } catch {
+        NotFound { .. } => fail yastreb.YastrebError.parse("expected host:port in '$spec'"),
+    }
+    let port_u64 = yastreb.parse_u64_auto(pair.after)?
+    if port_u64 > 65535u64 {
+        fail yastreb.YastrebError.parse("TCP port out of range in '$spec'")
+    }
+    (pair.before.clone(), port_u64.to_u16())
+}
+
+priv fn resolve_socket_addr(host: str, port: u16) -> std.sys.SocketAddr fails { yastreb.YastrebError } {
+    let h = host.trim()
+    if h.is_empty() || h == "localhost" || h == "127.0.0.1" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    if h == "::1" || h == "[::1]" {
+        return std.sys.SocketAddr.localhost_v6(port)
+    }
+    let stripped: str = if h.starts_with("[") && h.ends_with("]") && h.len() >= 2u64 {
+        let inner: view str = h[1u64..(h.len() - 1u64)]
+        inner.to_owned()
+    } else {
+        h.clone()
+    }
+    try { std.sys.SocketAddr.parse_ip(stripped, port)? } catch {
+        std.Malformed { .. } => fail yastreb.YastrebError.transport("unsupported non-IP TCP host '$host' (use IP address or localhost)"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure RSP Protocol Framing, Checksum, Escaping, RLE & qSupported Parsing
+// ---------------------------------------------------------------------------
 
 /// Computes the 8-bit modulo-256 GDB RSP checksum over packet payload bytes.
 @overflow(wrap)
@@ -10,4 +123,810 @@ pub fn rsp_checksum(payload: [u8]) -> u8 {
         sum = sum + b
     }
     sum
+}
+
+/// Escapes binary RSP payload bytes (`$`, `#`, `}`, `*` -> `}` followed by `byte ^ 0x20`).
+pub fn escape_binary(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    for b in data {
+        if b == 0x24u8 || b == 0x23u8 || b == 0x7du8 || b == 0x2au8 {
+            out.push(0x7du8)
+            out.push(b ^ 0x20u8)
+        } else {
+            out.push(b)
+        }
+    }
+    move out
+}
+
+/// Decodes GDB RSP binary `}` escape sequences (`}<x>` -> `x ^ 0x20`).
+pub fn unescape_binary(data: [u8]) -> Vec<u8> fails { yastreb.YastrebError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        let b = data[i]
+        if b == 0x7du8 {
+            if i + 1u64 >= n {
+                fail yastreb.YastrebError.parse("truncated GDB RSP binary escape at end of payload")
+            }
+            out.push(data[i + 1u64] ^ 0x20u8)
+            i += 2u64
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    move out
+}
+
+/// Expands GDB RSP Run-Length Encoding (`<ch>*<count_byte>`, where `repeat = count_byte - 29`).
+/// Preserves `}` binary-escaped bytes intact if present.
+pub fn decode_rle(data: [u8]) -> Vec<u8> fails { yastreb.YastrebError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        let b = data[i]
+        if b == 0x7du8 && i + 1u64 < n {
+            out.push(b)
+            out.push(data[i + 1u64])
+            i += 2u64
+            continue
+        }
+        if b == 0x2au8 {
+            if out.is_empty() {
+                fail yastreb.YastrebError.parse("GDB RSP RLE marker '*' with no preceding byte")
+            }
+            if i + 1u64 >= n {
+                fail yastreb.YastrebError.parse("truncated GDB RSP RLE repeat count after '*'")
+            }
+            let count_byte = data[i + 1u64]
+            if count_byte < 32u8 || count_byte > 126u8 {
+                fail yastreb.YastrebError.parse("invalid GDB RSP RLE repeat byte ${count_byte.to_u64()}")
+            }
+            let repeat = (count_byte - 29u8).to_u64()
+            let prev = out[out.len() - 1u64]
+            for _ in 0u64..repeat {
+                out.push(prev)
+            }
+            i += 2u64
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    move out
+}
+
+/// Frames raw RSP payload bytes into `$<payload>#<xx>`.
+pub fn frame_packet(payload: [u8]) -> Vec<u8> {
+    let csum = rsp_checksum(payload)
+    let out: Vec<u8> = Vec.with_capacity<u8>(payload.len() + 4u64)
+    out.push(0x24u8) // '$'
+    for b in payload {
+        out.push(b)
+    }
+    out.push(0x23u8) // '#'
+    out.push(std.enc.hex_digit_lower((csum >> 4u8).to_u64()))
+    out.push(std.enc.hex_digit_lower((csum & 0x0fu8).to_u64()))
+    move out
+}
+
+/// Validates and strips `$<payload>#<xx>` framing, verifying the modulo-256 checksum.
+pub fn parse_packet_frame(frame: [u8]) -> Vec<u8> fails { yastreb.YastrebError } {
+    if frame.len() < 4u64 || frame[0u64] != 0x24u8 {
+        fail yastreb.YastrebError.parse("GDB RSP frame must begin with '$' and include '#xx'")
+    }
+    let hash_pos = frame.len() - 3u64
+    if frame[hash_pos] != 0x23u8 {
+        fail yastreb.YastrebError.parse("GDB RSP frame missing '#' before 2-byte checksum")
+    }
+    let hi = match std.enc.hex_nibble(frame[hash_pos + 1u64]) {
+        .Some(v) => v,
+        .None => fail yastreb.YastrebError.parse("invalid high hex nibble in GDB RSP checksum"),
+    }
+    let lo = match std.enc.hex_nibble(frame[hash_pos + 2u64]) {
+        .Some(v) => v,
+        .None => fail yastreb.YastrebError.parse("invalid low hex nibble in GDB RSP checksum"),
+    }
+    let expected: u8 = (hi << 4u8) | lo
+    let payload: Vec<u8> = Vec.with_capacity<u8>(hash_pos - 1u64)
+    for i in 1u64..hash_pos {
+        payload.push(frame[i])
+    }
+    let actual = rsp_checksum(payload)
+    if actual != expected {
+        fail yastreb.YastrebError.transport(
+            "GDB RSP checksum mismatch: expected 0x${std.text.fmt_hex_u64(expected.to_u64(), 2u64)}, got 0x${std.text.fmt_hex_u64(actual.to_u64(), 2u64)}",
+        )
+    }
+    move payload
+}
+
+/// Parsed feature set advertised by a GDB RSP stub in response to `qSupported`.
+@derive(Eq, Show)
+pub struct RspFeatures {
+    pub packet_size: u64 = 4096u64,
+    pub no_ack_mode: bool = false,
+    pub qxfer_memory_map: bool = false,
+    pub qxfer_libraries_svr4: bool = false,
+    pub qxfer_auxv: bool = false,
+    pub qxfer_features: bool = false,
+    pub qemu_phy_mem_mode: bool = false,
+    pub raw_tokens: Vec<str> = [],
+}
+
+/// Parses a semicolon-separated `qSupported` reply string into [[RspFeatures]].
+pub fn parse_qsupported(reply: str) -> RspFeatures {
+    let feats = RspFeatures {}
+    if reply.is_empty() {
+        return move feats
+    }
+    let parts = reply.split(";")
+    for raw_tok in parts {
+        let tok = raw_tok.trim()
+        if tok.is_empty() { continue }
+        feats.raw_tokens.push(tok.clone())
+        if tok.starts_with("PacketSize=") {
+            let val: view str = tok[11u64..tok.len()]
+            let parsed = try yastreb.parse_hex_u64(val.to_owned())
+            if parsed is .Ok(sz) {
+                if sz >= 64u64 { feats.packet_size = sz }
+            }
+        } else if tok == "QStartNoAckMode+" {
+            feats.no_ack_mode = true
+        } else if tok == "qXfer:memory-map:read+" {
+            feats.qxfer_memory_map = true
+        } else if tok == "qXfer:libraries-svr4:read+" {
+            feats.qxfer_libraries_svr4 = true
+        } else if tok == "qXfer:auxv:read+" {
+            feats.qxfer_auxv = true
+        } else if tok == "qXfer:features:read+" {
+            feats.qxfer_features = true
+        } else if tok == "Qqemu.PhyMemMode+" {
+            feats.qemu_phy_mem_mode = true
+        }
+    }
+    move feats
+}
+
+// ---------------------------------------------------------------------------
+// Register Block Parsers (`g` Packet Binary Payload -> RegisterSet)
+// ---------------------------------------------------------------------------
+
+/// Parses a standard GDB `g` packet byte array for x86_64 (`rax`..`r15`, `rip`, optional `eflags`/segs).
+pub fn parse_x86_64_registers(raw: [u8]) -> yastreb.RegisterSet fails { yastreb.YastrebError } {
+    // 17 64-bit registers (`rax`..`r15`, `rip`) = 136 bytes minimum.
+    if raw.len() < 136u64 {
+        fail yastreb.YastrebError.parse("x86_64 GDB register block too short: got ${raw.len()} bytes, need at least 136")
+    }
+    let regs = yastreb.RegisterSet.new(.X8664)
+    let names: Vec<str> = [
+        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip",
+    ]
+    for i in 0u64..names.len() {
+        let val = std.bytes.load_u64_le(raw, i * 8u64)
+        regs.set(names[i], val)
+    }
+    let seg_names: Vec<str> = ["eflags", "cs", "ss", "ds", "es", "fs", "gs"]
+    let off: u64 = 136u64
+    for i in 0u64..seg_names.len() {
+        if off + 4u64 > raw.len() { break }
+        let val = std.bytes.load_u32_le(raw, off).to_u64()
+        regs.regs.push(yastreb.RegisterEntry { name: seg_names[i].clone(), value: val, bits: 32u8 })
+        off += 4u64
+    }
+    move regs
+}
+
+/// Parses a standard GDB `g` packet byte array for AArch64 (`x0`..`x30`, `sp`, `pc`, optional `cpsr`).
+pub fn parse_aarch64_registers(raw: [u8]) -> yastreb.RegisterSet fails { yastreb.YastrebError } {
+    // 31 general registers (`x0`..`x30`) + `sp` + `pc` = 33 * 8 = 264 bytes minimum.
+    if raw.len() < 264u64 {
+        fail yastreb.YastrebError.parse("aarch64 GDB register block too short: got ${raw.len()} bytes, need at least 264")
+    }
+    let regs = yastreb.RegisterSet.new(.Arm64)
+    for i in 0u64..31u64 {
+        let val = std.bytes.load_u64_le(raw, i * 8u64)
+        regs.set("x$i", val)
+    }
+    let sp_val = std.bytes.load_u64_le(raw, 248u64)
+    let pc_val = std.bytes.load_u64_le(raw, 256u64)
+    regs.set("sp", sp_val)
+    regs.set("pc", pc_val)
+    if raw.len() >= 268u64 {
+        let cpsr = std.bytes.load_u32_le(raw, 264u64).to_u64()
+        regs.regs.push(yastreb.RegisterEntry { name: "cpsr", value: cpsr, bits: 32u8 })
+    }
+    move regs
+}
+
+/// Dispatches GDB `g` packet parsing based on [[yastreb.ArchKind]].
+pub fn parse_registers_for_arch(arch: yastreb.ArchKind, raw: [u8]) -> yastreb.RegisterSet fails { yastreb.YastrebError } {
+    match arch {
+        .X8664 => parse_x86_64_registers(raw)?,
+        .Arm64 | .Arm64e => {
+            let regs = parse_aarch64_registers(raw)?
+            regs.arch = arch
+            move regs
+        }
+        _ => fail yastreb.YastrebError.unsupported("GDB RSP 'g' register layout not supported for arch ${arch.as_str()}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Linear GDB RSP Connection
+// ---------------------------------------------------------------------------
+
+/// Linear GDB RSP client connection owning its underlying socket descriptor.
+/// Always close with `defer conn.close()` immediately after opening.
+pub linear struct RspConn {
+    priv fd: std.os.Fd,
+    priv rx_buf: std.bytes.Bytes,
+    pub no_ack: bool,
+    pub features: RspFeatures,
+    pub max_retries: u64,
+}
+
+/// Wraps an already-connected socket descriptor as a GDB RSP client connection.
+pub fn RspConn.from_fd(move fd: std.os.Fd) -> RspConn {
+    RspConn {
+        fd: move fd,
+        rx_buf: std.bytes.Bytes.with_capacity(4096u64),
+        no_ack: false,
+        features: RspFeatures {},
+        max_retries: 5u64,
+    }
+}
+
+/// Opens a raw TCP or Unix socket connection to a GDB RSP stub without sending commands yet.
+pub fn RspConn.connect_raw(endpoint: RspEndpoint) -> RspConn
+    needs { std.sys.Net, std.sys.Unix }
+    fails { yastreb.YastrebError }
+{
+    let fd = match endpoint {
+        .Tcp { host, port } => {
+            let addr = resolve_socket_addr(host, port)?
+            let timeout = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+            try { std.sys.Net.connect(addr, .Some(timeout))? } catch {
+                e => fail yastreb.YastrebError.transport("GDB RSP TCP connect to $host:$port failed: $e"),
+            }
+        }
+        .Unix { path } => {
+            try { std.sys.Unix.connect(path)? } catch {
+                e => fail yastreb.YastrebError.transport("GDB RSP Unix connect to '$path' failed: $e"),
+            }
+        }
+    }
+    RspConn.from_fd(move fd)
+}
+
+/// Connects to a GDB RSP stub and runs `qSupported` + `QStartNoAckMode` negotiation.
+pub fn RspConn.connect(endpoint: RspEndpoint) -> RspConn
+    needs { std.sys.Net, std.sys.Unix }
+    fails { yastreb.YastrebError }
+{
+    let conn = RspConn.connect_raw(endpoint)?
+    let res: Result<RspFeatures, yastreb.YastrebError> = try conn.negotiate()
+    match res {
+        .Ok(_) => move conn,
+        .Err(err) => {
+            conn.close()
+            fail err
+        }
+    }
+}
+
+/// Closes the underlying socket descriptor cleanly.
+pub fn RspConn.close(move conn: RspConn) needs { std.sys.Net } {
+    let RspConn { fd, .. } = move conn
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn RspConn.read_byte(mut conn: RspConn) -> u8
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    while conn.rx_buf.is_empty() {
+        let n = try { std.sys.Net.recv_upto(conn.fd, mut conn.rx_buf, 4096u64)? } catch {
+            e => fail yastreb.YastrebError.transport("GDB RSP recv failed: $e"),
+        }
+        if n == 0u64 {
+            fail yastreb.YastrebError.transport("GDB RSP peer closed connection unexpectedly")
+        }
+    }
+    let view_bs: [u8] = conn.rx_buf.view_of()
+    let b = view_bs[0u64]
+    conn.rx_buf.consume(1u64)
+    b
+}
+
+priv fn RspConn.send_all(mut conn: RspConn, bytes: [u8])
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    try { std.sys.Net.send(conn.fd, bytes)? } catch {
+        e => fail yastreb.YastrebError.transport("GDB RSP send failed: $e"),
+    }
+}
+
+/// Reads one framed packet (`$<payload>#<xx>`), skipping stray `+` or async `%...#xx` notifications.
+/// Returns `.Some(raw_payload)` on checksum match, or `.None` on checksum mismatch (after sending `-` if in ack mode).
+priv fn RspConn.recv_one_packet(mut conn: RspConn) -> Option<Vec<u8>>
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    loop {
+        let ch = conn.read_byte()?
+        if ch == 0x25u8 {
+            // Asynchronous notification `%...#xx`: skip until `#` + 2 checksum bytes.
+            loop {
+                let nb = conn.read_byte()?
+                if nb == 0x23u8 {
+                    let _ = conn.read_byte()?
+                    let _ = conn.read_byte()?
+                    break
+                }
+            }
+            continue
+        }
+        if ch != 0x24u8 {
+            // Ignore stray '+' / whitespace / interrupt bytes before packet start.
+            continue
+        }
+        let payload: Vec<u8> = []
+        loop {
+            let b = conn.read_byte()?
+            if b == 0x23u8 {
+                break
+            }
+            payload.push(b)
+        }
+        let c1 = conn.read_byte()?
+        let c2 = conn.read_byte()?
+        let hi_opt = std.enc.hex_nibble(c1)
+        let lo_opt = std.enc.hex_nibble(c2)
+        let csum_ok = match (hi_opt, lo_opt) {
+            (.Some(hi), .Some(lo)) => {
+                let expected: u8 = (hi << 4u8) | lo
+                rsp_checksum(payload) == expected
+            }
+            _ => false,
+        }
+        if csum_ok {
+            if !conn.no_ack {
+                conn.send_all(b"+")?
+            }
+            return .Some(move payload)
+        }
+        if !conn.no_ack {
+            conn.send_all(b"-")?
+            return .None
+        }
+        fail yastreb.YastrebError.transport("GDB RSP checksum mismatch in NoAckMode")
+    }
+}
+
+/// Sends a raw RSP payload with ACK/NACK retransmission and returns raw un-decoded packet bytes.
+priv fn RspConn.exchange_raw(mut conn: RspConn, payload: [u8]) -> Vec<u8>
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let frame = frame_packet(payload)
+    let send_attempt: u64 = 0u64
+    let acked = false
+    while send_attempt < conn.max_retries {
+        conn.send_all(frame)?
+        if conn.no_ack {
+            acked = true
+            break
+        }
+        // Wait for '+' ACK or '-' NACK. Some stubs immediately send '$' without a prior '+'
+        // if already in no-ack mode; handle that cleanly by pushing '$' back if seen.
+        let ack_loop = true
+        while ack_loop {
+            let b = conn.read_byte()?
+            if b == 0x2bu8 {
+                // '+'
+                acked = true
+                ack_loop = false
+            } else if b == 0x2du8 {
+                // '-' -> retransmit
+                ack_loop = false
+            } else if b == 0x24u8 {
+                // Stub sent '$' directly without '+': treat as ACK and prepend '$' to rx_buf.
+                let restored = std.bytes.Bytes.with_capacity(conn.rx_buf.len() + 1u64)
+                restored.push_byte(0x24u8)
+                restored.push_bytes(conn.rx_buf.view_of())
+                conn.rx_buf = move restored
+                acked = true
+                ack_loop = false
+            }
+        }
+        if acked { break }
+        send_attempt += 1u64
+    }
+    if !acked {
+        fail yastreb.YastrebError.transport("GDB RSP packet rejected with '-' NACK after ${conn.max_retries} retries")
+    }
+
+    let recv_attempt: u64 = 0u64
+    while recv_attempt < conn.max_retries {
+        if conn.recv_one_packet()? is .Some(pkt) {
+            return move pkt
+        }
+        recv_attempt += 1u64
+    }
+    fail yastreb.YastrebError.transport("GDB RSP response failed checksum after ${conn.max_retries} retries")
+}
+
+/// Sends a text RSP command, decodes GDB RLE, and returns the UTF-8 response string.
+pub fn RspConn.command(mut conn: RspConn, payload: str) -> str
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let raw = conn.exchange_raw(payload)?
+    let expanded = decode_rle(raw)?
+    try { std.text.from_utf8_slice(expanded)? } catch {
+        std.Malformed { at } => fail yastreb.YastrebError.parse("non-UTF-8 GDB RSP response at byte $at"),
+    }
+}
+
+/// Negotiates `qSupported` capabilities and enables `QStartNoAckMode` when advertised.
+pub fn RspConn.negotiate(mut conn: RspConn) -> RspFeatures
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let reply = conn.command(
+        "qSupported:multiprocess+;qXfer:memory-map:read+;qXfer:libraries-svr4:read+;qXfer:auxv:read+;qXfer:features:read+;QStartNoAckMode+",
+    )?
+    let feats = parse_qsupported(reply)
+    let want_no_ack = feats.no_ack_mode
+    conn.features = feats.clone()
+    if want_no_ack {
+        let _ = conn.enable_no_ack_mode()?
+    }
+    move feats
+}
+
+/// Attempts `QStartNoAckMode` negotiation. Returns `true` if stub accepted with `"OK"`.
+pub fn RspConn.enable_no_ack_mode(mut conn: RspConn) -> bool
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    if conn.no_ack { return true }
+    let reply = conn.command("QStartNoAckMode")?
+    if reply == "OK" {
+        conn.no_ack = true
+        true
+    } else {
+        false
+    }
+}
+
+priv fn is_rsp_error_reply(reply: str) -> bool {
+    if reply.len() < 2u64 || !reply.starts_with("E") {
+        return false
+    }
+    if reply.starts_with("E.") {
+        return true
+    }
+    if reply.len() == 3u64 {
+        let b1 = reply.byte(1u64)
+        let b2 = reply.byte(2u64)
+        return std.enc.hex_nibble(b1) is .Some(_) && std.enc.hex_nibble(b2) is .Some(_)
+    }
+    false
+}
+
+/// Reads `len` bytes of target memory starting at `addr` via chunked `m<hex>,<hex>` requests.
+pub fn RspConn.read_memory(mut conn: RspConn, addr: u64, len: u64) -> Vec<u8>
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    if len == 0u64 { return [] }
+    let max_chunk: u64 = if conn.features.packet_size > 64u64 {
+        let half = (conn.features.packet_size - 32u64) / 2u64
+        if half < 64u64 { 64u64 } else if half > 4096u64 { 4096u64 } else { half }
+    } else {
+        1024u64
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let remaining = len
+    let cur = addr
+    while remaining > 0u64 {
+        let chunk = if remaining < max_chunk { remaining } else { max_chunk }
+        let cmd = "m${std.text.fmt_hex_u64(cur, 0u64)},${std.text.fmt_hex_u64(chunk, 0u64)}"
+        let reply = conn.command(cmd)?
+        if reply.is_empty() || is_rsp_error_reply(reply) {
+            fail yastreb.YastrebError.unmapped_address(
+                yastreb.format_hex_u64(cur),
+                "runtime_va",
+                "GDB RSP memory read failed with '$reply'",
+            )
+        }
+        let decoded = try { std.enc.hex_decode_vec(reply)? } catch {
+            std.Malformed { .. } => fail yastreb.YastrebError.parse("malformed hex in GDB RSP memory reply: '$reply'"),
+        }
+        if decoded.is_empty() {
+            fail yastreb.YastrebError.unmapped_address(
+                yastreb.format_hex_u64(cur),
+                "runtime_va",
+                "GDB RSP returned 0 bytes",
+            )
+        }
+        let got = decoded.len()
+        for b in decoded {
+            out.push(b)
+        }
+        if got < chunk {
+            fail yastreb.YastrebError.unmapped_address(
+                yastreb.format_hex_u64(cur.wrapping_add(got)),
+                "runtime_va",
+                "GDB RSP short memory read (got $got of $chunk bytes)",
+            )
+        }
+        cur = cur.wrapping_add(got)
+        remaining -= got
+    }
+    move out
+}
+
+/// Reads the full target general register block via the `g` packet, returning raw target-endian bytes.
+pub fn RspConn.read_registers_raw(mut conn: RspConn) -> Vec<u8>
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let reply = conn.command("g")?
+    if reply.is_empty() || is_rsp_error_reply(reply) {
+        fail yastreb.YastrebError.transport("GDB RSP 'g' register read failed: '$reply'")
+    }
+    try { std.enc.hex_decode_vec(reply)? } catch {
+        std.Malformed { .. } => fail yastreb.YastrebError.parse("malformed hex in GDB RSP 'g' reply"),
+    }
+}
+
+/// Reads a single register by GDB register number via `p<hex>`, returning raw target-endian bytes.
+pub fn RspConn.read_register(mut conn: RspConn, regno: u64) -> Vec<u8>
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let cmd = "p${std.text.fmt_hex_u64(regno, 0u64)}"
+    let reply = conn.command(cmd)?
+    if reply.is_empty() {
+        fail yastreb.YastrebError.unsupported("GDB RSP stub does not support register $regno ('p' returned empty)")
+    }
+    if is_rsp_error_reply(reply) {
+        fail yastreb.YastrebError.transport("GDB RSP register $regno read failed: '$reply'")
+    }
+    try { std.enc.hex_decode_vec(reply)? } catch {
+        std.Malformed { .. } => fail yastreb.YastrebError.parse("malformed hex in GDB RSP 'p' reply for reg $regno"),
+    }
+}
+
+/// Reads a single 64-bit little-endian register via `p<hex>`.
+pub fn RspConn.read_register_u64(mut conn: RspConn, regno: u64) -> u64
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let bs = conn.read_register(regno)?
+    if bs.len() == 8u64 {
+        std.bytes.load_u64_le(bs, 0u64)
+    } else if bs.len() == 4u64 {
+        std.bytes.load_u32_le(bs, 0u64).to_u64()
+    } else {
+        fail yastreb.YastrebError.parse("unexpected byte width ${bs.len()} for register $regno")
+    }
+}
+
+/// Reads a full `qXfer:<object>:read:<annex>:<off>,<len>` payload, looping through `m` chunks until `l`.
+pub fn RspConn.xfer_read(mut conn: RspConn, object: str, annex: str) -> Vec<u8>
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let chunk_len: u64 = if conn.features.packet_size > 64u64 {
+        let cap = conn.features.packet_size - 32u64
+        if cap > 4096u64 { 4096u64 } else { cap }
+    } else {
+        1024u64
+    }
+    let out: Vec<u8> = []
+    let offset: u64 = 0u64
+    let iters: u64 = 0u64
+    while iters < 4096u64 {
+        let cmd = "qXfer:$object:read:$annex:${std.text.fmt_hex_u64(offset, 0u64)},${std.text.fmt_hex_u64(chunk_len, 0u64)}"
+        let raw = conn.exchange_raw(cmd)?
+        if raw.is_empty() {
+            fail yastreb.YastrebError.unsupported("GDB RSP stub does not support qXfer:$object:read:$annex")
+        }
+        let kind = raw[0u64]
+        if kind == 'E' {
+            let err_s = std.text.from_utf8_lossy(raw)
+            fail yastreb.YastrebError.transport("qXfer:$object:read:$annex failed: $err_s")
+        }
+        if kind != 'm' && kind != 'l' {
+            fail yastreb.YastrebError.parse("unexpected qXfer prefix byte ${kind.to_u64()} for $object:$annex")
+        }
+        let tail: Vec<u8> = Vec.with_capacity<u8>(raw.len() - 1u64)
+        for i in 1u64..raw.len() {
+            tail.push(raw[i])
+        }
+        let chunk_bytes = unescape_binary(tail)?
+        let got = chunk_bytes.len()
+        for b in chunk_bytes {
+            out.push(b)
+        }
+        if kind == 'l' {
+            return move out
+        }
+        if got == 0u64 {
+            fail yastreb.YastrebError.transport("qXfer:$object:read:$annex stalled with empty 'm' chunk")
+        }
+        offset += got
+        iters += 1u64
+    }
+    fail yastreb.YastrebError.transport("qXfer:$object:read:$annex exceeded maximum chunk count")
+}
+
+/// Convenience wrapper decoding `xfer_read` as UTF-8 text.
+pub fn RspConn.xfer_read_text(mut conn: RspConn, object: str, annex: str) -> str
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let bytes = conn.xfer_read(object, annex)?
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { at } => fail yastreb.YastrebError.parse("non-UTF-8 qXfer:$object:$annex data at byte $at"),
+    }
+}
+
+/// Reads an entire remote file via GDB Host I/O (`vFile:open`, `vFile:pread`, `vFile:close`).
+pub fn RspConn.vfile_read_all(mut conn: RspConn, path: str) -> Vec<u8>
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let path_hex = std.enc.hex_str(path)
+    let open_reply = conn.command("vFile:open:$path_hex,0,0")?
+    if open_reply.is_empty() {
+        fail yastreb.YastrebError.unsupported("GDB RSP stub does not support vFile Host I/O")
+    }
+    if !open_reply.starts_with("F") {
+        fail yastreb.YastrebError.transport("unexpected vFile:open reply for '$path': '$open_reply'")
+    }
+    let open_body: view str = open_reply[1u64..open_reply.len()]
+    if open_body.starts_with("-") {
+        fail yastreb.YastrebError.io("vFile:open '$path' failed: '$open_reply'")
+    }
+    let fd_str: str = match try std.text.split_once(open_body.to_owned(), ",") {
+        .Ok(pair) => pair.before,
+        .Err(_) => open_body.to_owned(),
+    }
+    let remote_fd = yastreb.parse_hex_u64(fd_str)?
+    let fd_hex = std.text.fmt_hex_u64(remote_fd, 0u64)
+
+    let read_res: Result<Vec<u8>, yastreb.YastrebError> = try {
+        let out: Vec<u8> = []
+        let offset: u64 = 0u64
+        let chunk_len: u64 = 0x1000u64
+        let iters: u64 = 0u64
+        while iters < 16384u64 {
+            let pread_cmd = "vFile:pread:$fd_hex,${std.text.fmt_hex_u64(chunk_len, 0u64)},${std.text.fmt_hex_u64(offset, 0u64)}"
+            let raw = conn.exchange_raw(pread_cmd)?
+            if raw.is_empty() || raw[0u64] != 'F' {
+                fail yastreb.YastrebError.transport("invalid vFile:pread reply for '$path'")
+            }
+            // Locate ';' separating `F<hex_len>` from binary-escaped payload data.
+            let semi_opt: Option<u64> = .None
+            for i in 1u64..raw.len() {
+                if raw[i] == ';' {
+                    semi_opt = .Some(i)
+                    break
+                }
+            }
+            match semi_opt {
+                .None => {
+                    let msg = std.text.from_utf8_lossy(raw)
+                    fail yastreb.YastrebError.io("vFile:pread '$path' error: $msg")
+                }
+                .Some(semi_idx) => {
+                    let hdr_bytes: Vec<u8> = Vec.with_capacity<u8>(semi_idx - 1u64)
+                    for i in 1u64..semi_idx {
+                        hdr_bytes.push(raw[i])
+                    }
+                    let hdr_str = std.text.from_utf8_lossy(hdr_bytes)
+                    if hdr_str.starts_with("-") {
+                        fail yastreb.YastrebError.io("vFile:pread '$path' failed: F$hdr_str")
+                    }
+                    let n_read = yastreb.parse_hex_u64(hdr_str)?
+                    if n_read == 0u64 {
+                        break
+                    }
+                    let enc_data: Vec<u8> = Vec.with_capacity<u8>(raw.len() - semi_idx - 1u64)
+                    for i in (semi_idx + 1u64)..raw.len() {
+                        enc_data.push(raw[i])
+                    }
+                    let dec = unescape_binary(enc_data)?
+                    let take = if dec.len() < n_read { dec.len() } else { n_read }
+                    for i in 0u64..take {
+                        out.push(dec[i])
+                    }
+                    offset += take
+                    if take == 0u64 { break }
+                }
+            }
+            iters += 1u64
+        }
+        move out
+    }
+
+    // Always close remote vFile handle even if pread failed (best-effort cleanup).
+    if (try conn.command("vFile:close:$fd_hex")) is .Err(_) {}
+    read_res?
+}
+
+/// Sends a GDB monitor command (`qRcmd,<hex>`) and decodes `O<hex>` streaming or direct hex output.
+pub fn RspConn.monitor_cmd(mut conn: RspConn, cmd: str) -> str
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let cmd_hex = std.enc.hex_str(cmd)
+    let first = conn.command("qRcmd,$cmd_hex")?
+    if first.is_empty() {
+        fail yastreb.YastrebError.unsupported("GDB RSP stub does not support qRcmd monitor commands")
+    }
+    if first == "OK" {
+        return ""
+    }
+    if is_rsp_error_reply(first) {
+        fail yastreb.YastrebError.transport("GDB RSP qRcmd '$cmd' failed: '$first'")
+    }
+    let out = std.bytes.Bytes.new()
+    if first.starts_with("O") && first != "OK" {
+        let cur = first
+        let iters: u64 = 0u64
+        while iters < 4096u64 {
+            if cur == "OK" { break }
+            if is_rsp_error_reply(cur) {
+                fail yastreb.YastrebError.transport("GDB RSP qRcmd stream error: '$cur'")
+            }
+            if cur.starts_with("O") {
+                let hex_part: view str = cur[1u64..cur.len()]
+                let dec = try { std.enc.hex_decode_vec(hex_part.to_owned())? } catch {
+                    std.Malformed { .. } => fail yastreb.YastrebError.parse("malformed hex in qRcmd O-packet"),
+                }
+                out.push_bytes(dec)
+            }
+            // Read next streamed packet directly without sending another request.
+            let next_raw = match conn.recv_one_packet()? {
+                .Some(p) => p,
+                .None => fail yastreb.YastrebError.transport("checksum error in qRcmd stream"),
+            }
+            let next_exp = decode_rle(next_raw)?
+            cur = std.text.from_utf8_lossy(next_exp)
+            iters += 1u64
+        }
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    // Single-packet direct hex response (used by gdbserver/QEMU for short monitor responses).
+    let dec = try { std.enc.hex_decode_vec(first)? } catch {
+        std.Malformed { .. } => return first,
+    }
+    std.text.from_utf8_lossy(dec)
+}
+
+/// Toggles QEMU's physical memory access mode (`Qqemu.PhyMemMode:1` / `Qqemu.PhyMemMode:0`).
+pub fn RspConn.set_qemu_phy_mem_mode(mut conn: RspConn, enabled: bool) -> bool
+    needs { std.sys.Net }
+    fails { yastreb.YastrebError }
+{
+    let flag = if enabled { "1" } else { "0" }
+    let reply = conn.command("Qqemu.PhyMemMode:$flag")?
+    if reply == "OK" {
+        true
+    } else if reply.is_empty() {
+        fail yastreb.YastrebError.unsupported("GDB stub does not support Qqemu.PhyMemMode")
+    } else {
+        fail yastreb.YastrebError.transport("Qqemu.PhyMemMode:$flag rejected with '$reply'")
+    }
 }

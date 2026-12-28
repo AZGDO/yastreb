@@ -1,0 +1,427 @@
+/// Dual-channel real loopback integration tests for `QemuProvider` (TCP GDB stub + Unix QMP monitor):
+/// tests `gva2gpa`, `gpa2hva`, chained `gva -> gpa -> hva`, `info mtree` RAM vs MMIO vs ROM
+/// classification, `Qqemu.PhyMemMode:1` + `defer` `PhyMemMode:0` restoration (on both success and
+/// error!), vmlinux + KASLR slide + kernel module resolution, and `savevm`/`loadvm` VM snapshots.
+namespace yastreb.providers.qemu_tests
+
+// ---------------------------------------------------------------------------
+// Mock GDB & QMP Server Helpers (test-only)
+// ---------------------------------------------------------------------------
+
+priv fn read_byte_sock(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<u8> needs { std.sys.Net } {
+    while rx.is_empty() {
+        let n = match try std.sys.Net.recv_upto(fd, mut rx, 4096u64) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if n == 0u64 { return .None }
+    }
+    let bs: [u8] = rx.view_of()
+    let b = bs[0u64]
+    rx.consume(1u64)
+    .Some(b)
+}
+
+priv fn read_rsp_pkt(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    loop {
+        let b = match read_byte_sock(fd, mut rx) {
+            .Some(ch) => ch,
+            .None => return .None,
+        }
+        if b != 0x24u8 { continue }
+        let payload: Vec<u8> = []
+        loop {
+            let nb = match read_byte_sock(fd, mut rx) {
+                .Some(ch) => ch,
+                .None => return .None,
+            }
+            if nb == 0x23u8 { break }
+            payload.push(nb)
+        }
+        let _ = read_byte_sock(fd, mut rx)
+        let _ = read_byte_sock(fd, mut rx)
+        return .Some(std.text.from_utf8_lossy(payload))
+    }
+}
+
+priv fn send_rsp_pkt(fd: std.os.Fd, payload: [u8], ack_mode: bool, mut rx: std.bytes.Bytes) needs { std.sys.Net } {
+    let frame = yastreb.transport.rsp.frame_packet(payload)
+    let _ = try std.sys.Net.send(fd, frame)
+    if ack_mode {
+        let _ = read_byte_sock(fd, mut rx)
+    }
+}
+
+priv fn read_qmp_line(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    loop {
+        let bs: [u8] = rx.view_of()
+        for i in 0u64..bs.len() {
+            if bs[i] == '\n' {
+                let line = (try rx.to_str_range(0u64, i)).ok() ?? ""
+                rx.consume(i + 1u64)
+                return .Some(line.trim())
+            }
+        }
+        let n = match try std.sys.Net.recv_upto(fd, mut rx, 4096u64) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if n == 0u64 { return .None }
+    }
+}
+
+priv fn send_qmp_line(fd: std.os.Fd, json_line: str) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send(fd, "$json_line\n")
+}
+
+// ---------------------------------------------------------------------------
+// Dual-Channel QEMU Integration Tests (TCP GDB + Unix QMP)
+// ---------------------------------------------------------------------------
+
+test "QemuProvider dual-channel loopback: gva2gpa, gpa2hva, info mtree RAM/MMIO/ROM, KASLR, registers, snapshots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "yqem")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let qmp_sock = std.path.join(tmp.path(), "q")
+
+        let gdb_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 8i32 },
+        )?
+        defer std.sys.Net.close_quiet(move gdb_listener)
+        let gdb_port = std.sys.Net.local_port(gdb_listener)?
+
+        let qmp_listener = std.sys.Unix.listen(qmp_sock, 8i32)?
+        defer std.sys.Net.close_quiet(move qmp_listener)
+
+        // Build AArch64 `g` register payload
+        let arm_regs = std.bytes.Bytes.with_capacity(268u64)
+        for i in 0u64..31u64 {
+            let v: u64 = if i == 29u64 { 0xffff_8000_1000_1f00u64 }
+                else if i == 30u64 { 0xffff_8000_0801_0040u64 }
+                else { 0x100u64 + i }
+            arm_regs.push_u64_le(v)
+        }
+        arm_regs.push_u64_le(0xffff_8000_1000_1e00u64) // sp
+        arm_regs.push_u64_le(0xffff_8000_0801_0000u64) // pc
+        arm_regs.push_u32_le(0x6000_0005u32) // cpsr (EL1h)
+        let arm_regs_hex = std.enc.hex_str(arm_regs.view_of())
+
+        let mtree_out = "address-space: memory\n"
+        mtree_out.push("  0000000000000000-ffffffffffffffff (prio 0, i/o): system\n")
+        mtree_out.push("    0000000000000000-0000000003ffffff (prio 0, romd): virt.flash0\n")
+        mtree_out.push("    0000000008000000-000000000800ffff (prio 0, i/o): gic_dist\n")
+        mtree_out.push("    0000000009000000-0000000009000fff (prio 0, i/o): pl011\n")
+        mtree_out.push("    000000000a000000-000000000a0001ff (prio 0, i/o): virtio-mmio\n")
+        mtree_out.push("    0000000040000000-000000007fffffff (prio 0, ram): mach-virt.ram\n")
+
+        scope {
+            // Mock QEMU GDB stub server (TCP)
+            let gdb_srv = fork {
+                loop {
+                    let conn = match try std.sys.Net.accept(gdb_listener) {
+                        .Ok(c) => c,
+                        .Err(_) => break,
+                    }
+                    defer std.sys.Net.close_quiet(move conn)
+                    let rx = std.bytes.Bytes.new()
+                    let no_ack = false
+                    let phy_mode = false
+                    loop {
+                        let pkt = match read_rsp_pkt(conn, mut rx) {
+                            .Some(p) => p,
+                            .None => break,
+                        }
+                        if !no_ack {
+                            let _ = try std.sys.Net.send(conn, b"+")
+                        }
+                        if pkt.starts_with("qSupported") {
+                            send_rsp_pkt(conn, b"PacketSize=4000;QStartNoAckMode+;Qqemu.PhyMemMode+", !no_ack, mut rx)
+                        } else if pkt == "QStartNoAckMode" {
+                            send_rsp_pkt(conn, b"OK", !no_ack, mut rx)
+                            no_ack = true
+                        } else if pkt == "Qqemu.PhyMemMode:1" {
+                            phy_mode = true
+                            send_rsp_pkt(conn, b"OK", !no_ack, mut rx)
+                        } else if pkt == "Qqemu.PhyMemMode:0" {
+                            phy_mode = false
+                            send_rsp_pkt(conn, b"OK", !no_ack, mut rx)
+                        } else if pkt == "g" {
+                            send_rsp_pkt(conn, arm_regs_hex, !no_ack, mut rx)
+                        } else if pkt == "mffff800008010000,4" && !phy_mode {
+                            // Virtual GVA bytes: ARM64 `stp x29, x30, [sp, #-0x10]!`
+                            send_rsp_pkt(conn, b"fd7bbfa9", !no_ack, mut rx)
+                        } else if pkt == "m40201000,4" && phy_mode {
+                            // Physical GPA bytes at 0x40201000 (only served when PhyMemMode == 1!)
+                            send_rsp_pkt(conn, b"deadbeef", !no_ack, mut rx)
+                        } else if pkt.starts_with("m") {
+                            send_rsp_pkt(conn, b"E14", !no_ack, mut rx)
+                        } else {
+                            send_rsp_pkt(conn, b"", !no_ack, mut rx)
+                        }
+                    }
+                }
+            }
+            errdefer gdb_srv.cancel()
+
+            // Mock QEMU QMP monitor server (Unix domain socket)
+            let qmp_srv = fork {
+                loop {
+                    let conn = match try std.sys.Unix.accept(qmp_listener) {
+                        .Ok(c) => c,
+                        .Err(_) => break,
+                    }
+                    defer std.sys.Net.close_quiet(move conn)
+                    let rx = std.bytes.Bytes.new()
+                    send_qmp_line(
+                        conn,
+                        "{\"QMP\":{\"version\":{\"qemu\":{\"major\":9,\"minor\":0,\"micro\":2},\"package\":\"virt\"},\"capabilities\":[]}}",
+                    )
+                    loop {
+                        let line = match read_qmp_line(conn, mut rx) {
+                            .Some(l) => l,
+                            .None => break,
+                        }
+                        let req = match try yastreb.parse_json(line) {
+                            .Ok(v) => v,
+                            .Err(_) => break,
+                        }
+                        let cmd = yastreb.json_opt_str(req, "execute") ?? ""
+                        if cmd == "qmp_capabilities" {
+                            send_qmp_line(conn, "{\"return\":{}}")
+                        } else if cmd == "query-cpus-fast" {
+                            send_qmp_line(conn, "{\"return\":[{\"cpu-index\":0,\"thread-id\":77,\"arch\":\"arm\",\"target\":\"aarch64\"}]}")
+                        } else if cmd == "human-monitor-command" {
+                            let cl = match req.get_view("arguments") {
+                                .Some(av) => yastreb.json_opt_str(av.to_owned(), "command-line") ?? "",
+                                .None => "",
+                            }
+                            let out: str = if cl == "info mtree" {
+                                mtree_out.clone()
+                            } else if cl == "gva2gpa 0xffff800008010000" {
+                                "gpa: 0x40201000\r\n"
+                            } else if cl == "gva2gpa 0xffff800009000000" {
+                                // ioremap of pl011 UART MMIO!
+                                "gpa: 0x9000000\r\n"
+                            } else if cl == "gpa2hva 0x40201000" {
+                                "Host virtual address for 0x40201000 (mach-virt.ram) is 0x7f1234201000\r\n"
+                            } else if cl == "gpa2hva 0x9000000" {
+                                "Memory address 0x9000000 is not RAM\r\n"
+                            } else if cl.starts_with("savevm ") || cl.starts_with("loadvm ") {
+                                ""
+                            } else {
+                                "Unmapped\r\n"
+                            }
+                            let resp = yastreb.JsonObj.new()
+                            resp.field_str("return", out)
+                            send_qmp_line(conn, yastreb.encode_compact(resp.finish()))
+                        } else {
+                            send_qmp_line(conn, "{\"error\":{\"class\":\"CommandNotFound\",\"desc\":\"unsupported\"}}")
+                        }
+                    }
+                }
+            }
+            errdefer qmp_srv.cancel()
+
+            let uri = "qemu:gdb://127.0.0.1:$gdb_port,qmp=unix://$qmp_sock"
+            let cfg = yastreb.parse_target_uri(uri)?
+            let q = yastreb.providers.qemu.QemuProvider.from_config(cfg)?
+
+            // 1. Architecture probe from QMP `query-cpus-fast`
+            let arch = q.get_arch_meta()?
+            assert arch.arch == .Arm64
+
+            // 2. Physical memory map via `info mtree` + RAM vs MMIO vs ROM classification
+            let mmap = q.get_memory_map()?
+            assert mmap.len() == 5u64
+
+            let ram_cls = q.classify_address(.Gpa, 0x4020_1000u64)?
+            assert ram_cls.mapped && ram_cls.class == .Mapped && ram_cls.module == .Some("mach-virt.ram")
+
+            let pl011_cls = q.classify_address(.Gpa, 0x0900_0000u64)?
+            assert pl011_cls.mapped && pl011_cls.class == .Mmio && pl011_cls.module == .Some("pl011")
+
+            let virtio_cls = q.classify_address(.Gpa, 0x0a00_0100u64)?
+            assert virtio_cls.mapped && virtio_cls.class == .Mmio && virtio_cls.module == .Some("virtio-mmio")
+
+            let rom_cls = q.classify_address(.Gpa, 0x0000_1000u64)?
+            assert rom_cls.mapped && rom_cls.class == .Rodata && rom_cls.module == .Some("virt.flash0")
+
+            let hole_cls = q.classify_address(.Gpa, 0x2000_0000u64)?
+            assert !hole_cls.mapped && hole_cls.class == .Unmapped
+
+            // GVA pointing to ioremapped pl011 classifies as `.Mmio` via live `gva2gpa` + `info mtree`!
+            let ioremap_cls = q.classify_address(.Gva, 0xffff_8000_0900_0000u64)?
+            assert ioremap_cls.mapped && ioremap_cls.class == .Mmio
+
+            let bad_gva_cls = q.classify_address(.Gva, 0x0000_0000_dead_0000u64)?
+            assert !bad_gva_cls.mapped && bad_gva_cls.class == .Unmapped
+
+            // 3. Hardware ground-truth translations: GVA -> GPA, GPA -> HVA, chained GVA -> HVA
+            let gva_to_gpa = q.translate(.Gva, .Gpa, 0xffff_8000_0801_0000u64)?
+            assert gva_to_gpa.mapped && gva_to_gpa.output_value == 0x4020_1000u64
+
+            let gpa_to_hva = q.translate(.Gpa, .Hva, 0x4020_1000u64)?
+            assert gpa_to_hva.mapped && gpa_to_hva.output_value == 0x7f12_3420_1000u64
+
+            let gva_to_hva = q.translate(.Gva, .Hva, 0xffff_8000_0801_0000u64)?
+            assert gva_to_hva.mapped && gva_to_hva.output_value == 0x7f12_3420_1000u64
+            assert gva_to_hva.provenance == .Some("qemu:hmp:gva2gpa+gpa2hva")
+
+            // MMIO GPA -> HVA rejects cleanly with UNMAPPED_ADDRESS_ERROR
+            let mmio_hva_err = try {
+                let _ = q.translate(.Gpa, .Hva, 0x0900_0000u64)?
+                false
+            } catch {
+                yastreb.YastrebError { code, .. } => code == .UnmappedAddressError,
+            }
+            assert mmio_hva_err
+
+            // 4. Live GDB stub registers & GVA/GPA memory reads (GPA uses PhyMemMode:1)
+            let regs = q.get_registers()?
+            assert regs.pc() == .Some(0xffff_8000_0801_0000u64)
+            assert regs.sp() == .Some(0xffff_8000_1000_1e00u64)
+            assert regs.fp() == .Some(0xffff_8000_1000_1f00u64)
+            assert regs.lr() == .Some(0xffff_8000_0801_0040u64)
+
+            let gva_bytes = q.read_bytes(.Gva, 0xffff_8000_0801_0000u64, 4u64)?
+            assert gva_bytes == [0xfdu8, 0x7bu8, 0xbfu8, 0xa9u8]
+
+            let gpa_bytes = q.read_bytes(.Gpa, 0x4020_1000u64, 4u64)?
+            assert gpa_bytes == [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+
+            // 5. Kernel vmlinux + KASLR slide + kernel module tracking + chained StaticVa -> GPA!
+            let vmlinux = yastreb.ModuleInfo {
+                name: "vmlinux",
+                path: "/boot/vmlinux",
+                build_uuid: "cafebabe00112233445566778899aabb",
+                format: "elf",
+                arch: .Arm64,
+                static_base: 0xffff_8000_0800_0000u64,
+                size: 0x0100_0000u64,
+                segments: [
+                    yastreb.SegmentInfo {
+                        name: "PT_LOAD[0]",
+                        static_va: 0xffff_8000_0800_0000u64,
+                        mem_size: 0x0100_0000u64,
+                        file_offset: 0u64,
+                        file_size: 0x0100_0000u64,
+                        perms: "r-x",
+                    },
+                ],
+                confidence: .VerifiedStatic,
+            }
+            q.set_vmlinux(move vmlinux)
+            q.set_kaslr_slide(0x1_0000i64)
+            q.add_kernel_module(yastreb.ModuleInfo {
+                name: "virtio_net.ko",
+                path: "/lib/modules/virtio_net.ko",
+                build_uuid: "00112233",
+                format: "elf",
+                arch: .Arm64,
+                static_base: 0u64,
+                runtime_base: .Some(0xffff_8000_0100_0000u64),
+                size: 0x20000u64,
+                slide: .Some(0x7fff_8000_0100_0000i64),
+                confidence: .VerifiedLive,
+            })
+            assert q.get_modules()?.len() == 2u64
+
+            // StaticVa 0xffff800008000000 + KASLR slide 0x10000 = GVA 0xffff800008010000 -> GPA 0x40201000!
+            let st_to_gva = q.translate(.StaticVa, .Gva, 0xffff_8000_0800_0000u64)?
+            assert st_to_gva.output_value == 0xffff_8000_0801_0000u64
+            let st_to_gpa = q.translate(.StaticVa, .Gpa, 0xffff_8000_0800_0000u64)?
+            assert st_to_gpa.output_value == 0x4020_1000u64
+
+            // 6. VM snapshots (`savevm` / `loadvm`) + epoch snapshot capture
+            let _ = q.save_vm_snapshot("pre_trigger")?
+            let _ = q.load_vm_snapshot("pre_trigger")?
+            let snap = q.capture_snapshot(3u64)?
+            assert snap.epoch == 3u64
+            assert snap.note == .Some("pre_trigger")
+            assert snap.identity.main_build_uuid == .Some("cafebabe00112233445566778899aabb")
+            assert snap.registers is .Some(_)
+
+            gdb_srv.cancel()
+            qmp_srv.cancel()
+        }
+    }
+}
+
+test "QemuProvider read_bytes(.Gpa) ALWAYS restores Qqemu.PhyMemMode:0 via defer even on unmapped E14 failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            // Serve exactly 2 connections: #1 succeeds, #2 returns E14 — verify BOTH end with PhyMemMode:0!
+            let srv = fork {
+                let all_restored = true
+                for _ in 0u64..2u64 {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    let rx = std.bytes.Bytes.new()
+                    let no_ack = false
+                    let saw_on = false
+                    let saw_off = false
+                    let phy_active = false
+                    loop {
+                        let pkt = match read_rsp_pkt(conn, mut rx) {
+                            .Some(p) => p,
+                            .None => break,
+                        }
+                        if !no_ack {
+                            let _ = try std.sys.Net.send(conn, b"+")
+                        }
+                        if pkt.starts_with("qSupported") {
+                            send_rsp_pkt(conn, b"PacketSize=1000;QStartNoAckMode+;Qqemu.PhyMemMode+", !no_ack, mut rx)
+                        } else if pkt == "QStartNoAckMode" {
+                            send_rsp_pkt(conn, b"OK", !no_ack, mut rx)
+                            no_ack = true
+                        } else if pkt == "Qqemu.PhyMemMode:1" {
+                            saw_on = true
+                            phy_active = true
+                            send_rsp_pkt(conn, b"OK", !no_ack, mut rx)
+                        } else if pkt == "Qqemu.PhyMemMode:0" {
+                            saw_off = true
+                            phy_active = false
+                            send_rsp_pkt(conn, b"OK", !no_ack, mut rx)
+                        } else if pkt == "m40000000,4" && phy_active {
+                            send_rsp_pkt(conn, b"01020304", !no_ack, mut rx)
+                        } else {
+                            send_rsp_pkt(conn, b"E14", !no_ack, mut rx)
+                        }
+                    }
+                    if !(saw_on && saw_off && !phy_active) {
+                        all_restored = false
+                    }
+                }
+                all_restored
+            }
+            errdefer srv.cancel()
+
+            let cfg = yastreb.parse_target_uri("qemu:gdb://127.0.0.1:$port")?
+            let prov = yastreb.open_provider(cfg)?
+            assert prov.kind() == .Qemu
+
+            // Connection #1: successful physical read
+            let ok_bs = prov.read_bytes(.Gpa, 0x4000_0000u64, 4u64)?
+            assert ok_bs == [1u8, 2u8, 3u8, 4u8]
+
+            // Connection #2: failing physical read (E14) MUST still restore PhyMemMode:0!
+            let failed_unmapped = try {
+                let _ = prov.read_bytes(.Gpa, 0xdead_0000u64, 4u64)?
+                false
+            } catch {
+                yastreb.YastrebError { code, .. } => code == .UnmappedAddressError,
+            }
+            assert failed_unmapped
+
+            assert srv.join() == .Ok(true)
+        }
+    }
+}

@@ -1,0 +1,402 @@
+/// Unit and real loopback TCP + Unix socket integration tests for the pure-Blood GDB RSP transport.
+namespace yastreb.transport.rsp_tests
+
+// ---------------------------------------------------------------------------
+// Mock GDB RSP Server Wire Helpers (test-only)
+// ---------------------------------------------------------------------------
+
+priv fn srv_read_byte(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<u8> needs { std.sys.Net } {
+    while rx.is_empty() {
+        let n = match try std.sys.Net.recv_upto(fd, mut rx, 4096u64) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if n == 0u64 { return .None }
+    }
+    let bs: [u8] = rx.view_of()
+    let b = bs[0u64]
+    rx.consume(1u64)
+    .Some(b)
+}
+
+priv fn srv_read_packet(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    loop {
+        let b = match srv_read_byte(fd, mut rx) {
+            .Some(ch) => ch,
+            .None => return .None,
+        }
+        if b != 0x24u8 { continue }
+        let payload: Vec<u8> = []
+        loop {
+            let nb = match srv_read_byte(fd, mut rx) {
+                .Some(ch) => ch,
+                .None => return .None,
+            }
+            if nb == 0x23u8 { break }
+            payload.push(nb)
+        }
+        let _ = srv_read_byte(fd, mut rx)
+        let _ = srv_read_byte(fd, mut rx)
+        return .Some(std.text.from_utf8_lossy(payload))
+    }
+}
+
+priv fn srv_send_packet(fd: std.os.Fd, payload: [u8], ack_mode: bool, mut rx: std.bytes.Bytes) needs { std.sys.Net } {
+    let frame = yastreb.transport.rsp.frame_packet(payload)
+    let _ = try std.sys.Net.send(fd, frame)
+    if ack_mode {
+        let _ = srv_read_byte(fd, mut rx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Unit Tests
+// ---------------------------------------------------------------------------
+
+test "RSP checksum, packet framing, and bad-checksum rejection" {
+    assert yastreb.transport.rsp.rsp_checksum(b"g") == 0x67u8
+    assert yastreb.transport.rsp.rsp_checksum(b"OK") == 0x9au8
+
+    let framed = yastreb.transport.rsp.frame_packet(b"g")
+    assert std.text.from_utf8_lossy(framed) == r"$g#67"
+
+    let parsed = yastreb.transport.rsp.parse_packet_frame(framed)?
+    assert parsed == [0x67u8]
+
+    let bad_csum = try {
+        let _ = yastreb.transport.rsp.parse_packet_frame(b"$g#ff")?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .TransportError,
+    }
+    assert bad_csum
+}
+
+test "RSP RLE decompression and binary escape codec round-trip" {
+    // '0* ' -> '0' followed by (32 - 29 = 3) extra '0's = "0000"
+    let rle1 = yastreb.transport.rsp.decode_rle(b"0* ")?
+    assert std.text.from_utf8_lossy(rle1) == "0000"
+
+    // 'a*#': 35 - 29 = 6 extra 'a's -> 7 'a's, then 'f' followed by (37 - 29 = 8) extra 'f's
+    let rle2 = yastreb.transport.rsp.decode_rle(b"10*\"2")?
+    assert std.text.from_utf8_lossy(rle2) == "10000002"
+
+    // Invalid RLE at start fails with ParseError
+    let bad_rle = try {
+        let _ = yastreb.transport.rsp.decode_rle(b"* ")?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .ParseError,
+    }
+    assert bad_rle
+
+    // Binary escape/unescape preserves '$', '#', '}', '*' and arbitrary bytes
+    let raw: Vec<u8> = [0x00u8, 0x24u8, 0x23u8, 0x7du8, 0x2au8, 0x7fu8, 0xffu8]
+    let esc = yastreb.transport.rsp.escape_binary(raw)
+    assert esc.len() == raw.len() + 4u64
+    for b in esc {
+        assert b != 0x24u8 && b != 0x23u8 && b != 0x2au8
+    }
+    let dec = yastreb.transport.rsp.unescape_binary(esc)?
+    assert dec == raw
+
+    let trunc = try {
+        let _ = yastreb.transport.rsp.unescape_binary(b"abc}")?
+        false
+    } catch {
+        yastreb.YastrebError { code, .. } => code == .ParseError,
+    }
+    assert trunc
+}
+
+test "RSP qSupported feature parsing and endpoint parsing" {
+    let feats = yastreb.transport.rsp.parse_qsupported(
+        "PacketSize=4000;QStartNoAckMode+;qXfer:memory-map:read+;qXfer:libraries-svr4:read+;qXfer:auxv:read+;qXfer:features:read+;Qqemu.PhyMemMode+",
+    )
+    assert feats.packet_size == 0x4000u64
+    assert feats.no_ack_mode
+    assert feats.qxfer_memory_map
+    assert feats.qxfer_libraries_svr4
+    assert feats.qxfer_auxv
+    assert feats.qxfer_features
+    assert feats.qemu_phy_mem_mode
+
+    assert yastreb.transport.rsp.RspEndpoint.parse("127.0.0.1:1234")? == .Tcp { host: "127.0.0.1", port: 1234u16 }
+    assert yastreb.transport.rsp.RspEndpoint.parse("[::1]:2345")? == .Tcp { host: "::1", port: 2345u16 }
+    assert yastreb.transport.rsp.RspEndpoint.parse("unix:///tmp/gdb.sock")? == .Unix { path: "/tmp/gdb.sock" }
+    assert yastreb.transport.rsp.RspEndpoint.parse("unix:/tmp/g.sock")? == .Unix { path: "/tmp/g.sock" }
+}
+
+test "RSP x86_64 and AArch64 register block parsers" {
+    // Build synthetic x86_64 register block (17 * 8 + 4 eflags = 140 bytes)
+    let x86_buf = std.bytes.Bytes.with_capacity(140u64)
+    for i in 0u64..17u64 {
+        let val: u64 = if i == 6u64 {
+            0x0000_7fff_ffff_e100u64 // rbp
+        } else if i == 7u64 {
+            0x0000_7fff_ffff_e000u64 // rsp
+        } else if i == 16u64 {
+            0x0000_5555_5555_5140u64 // rip
+        } else {
+            0x1000u64 + i
+        }
+        x86_buf.push_u64_le(val)
+    }
+    x86_buf.push_u32_le(0x246u32) // eflags
+    let x86_regs = yastreb.transport.rsp.parse_x86_64_registers(x86_buf.view_of())?
+    assert x86_regs.pc() == .Some(0x0000_5555_5555_5140u64)
+    assert x86_regs.sp() == .Some(0x0000_7fff_ffff_e000u64)
+    assert x86_regs.fp() == .Some(0x0000_7fff_ffff_e100u64)
+    assert x86_regs.get("rax") == .Some(0x1000u64)
+    assert x86_regs.get("eflags") == .Some(0x246u64)
+
+    // Build synthetic AArch64 register block (31 x-regs + sp + pc + cpsr = 268 bytes)
+    let arm_buf = std.bytes.Bytes.with_capacity(268u64)
+    for i in 0u64..31u64 {
+        let val: u64 = if i == 29u64 {
+            0x0000_ffff_e000_1000u64 // fp (x29)
+        } else if i == 30u64 {
+            0x0000_aaaa_0000_2040u64 // lr (x30)
+        } else {
+            0x2000u64 + i
+        }
+        arm_buf.push_u64_le(val)
+    }
+    arm_buf.push_u64_le(0x0000_ffff_e000_0f00u64) // sp
+    arm_buf.push_u64_le(0x0000_aaaa_0000_2000u64) // pc
+    arm_buf.push_u32_le(0x6000_0000u32) // cpsr
+    let arm_regs = yastreb.transport.rsp.parse_aarch64_registers(arm_buf.view_of())?
+    assert arm_regs.pc() == .Some(0x0000_aaaa_0000_2000u64)
+    assert arm_regs.sp() == .Some(0x0000_ffff_e000_0f00u64)
+    assert arm_regs.fp() == .Some(0x0000_ffff_e000_1000u64)
+    assert arm_regs.lr() == .Some(0x0000_aaaa_0000_2040u64)
+    assert arm_regs.get("x0") == .Some(0x2000u64)
+    assert arm_regs.get("cpsr") == .Some(0x6000_0000u64)
+}
+
+// ---------------------------------------------------------------------------
+// Real Loopback TCP & Unix Domain Socket Integration Tests
+// ---------------------------------------------------------------------------
+
+test "RSP TCP loopback: ACK/NACK retransmit, NoAckMode, RLE regs, chunked mem, qXfer, vFile, qRcmd" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let no_ack = false
+                let sent_nack_once = false
+                let sent_bad_csum_once = false
+                let vfile_closed = false
+
+                loop {
+                    let pkt = match srv_read_packet(conn, mut rx) {
+                        .Some(p) => p,
+                        .None => break,
+                    }
+                    // Exercise client retransmission on '-' NACK for the very first packet.
+                    if !no_ack && !sent_nack_once {
+                        sent_nack_once = true
+                        let _ = try std.sys.Net.send(conn, b"-")
+                        continue
+                    }
+                    if !no_ack {
+                        let _ = try std.sys.Net.send(conn, b"+")
+                    }
+
+                    if pkt.starts_with("qSupported") {
+                        // First send an async notification + corrupt checksum to test client recovery!
+                        if !sent_bad_csum_once {
+                            sent_bad_csum_once = true
+                            let _ = try std.sys.Net.send(conn, b"%Stop:T05#00")
+                            let _ = try std.sys.Net.send(conn, b"$PacketSize=200;QStartNoAckMode+#00")
+                            let retry_ack = srv_read_byte(conn, mut rx)
+                            assert retry_ack == .Some(0x2du8) // client sent '-'
+                        }
+                        srv_send_packet(
+                            conn,
+                            b"PacketSize=200;QStartNoAckMode+;qXfer:memory-map:read+;Qqemu.PhyMemMode+",
+                            !no_ack,
+                            mut rx,
+                        )
+                    } else if pkt == "QStartNoAckMode" {
+                        srv_send_packet(conn, b"OK", !no_ack, mut rx)
+                        no_ack = true
+                    } else if pkt == "g" {
+                        // RLE-compressed x86_64 register block:
+                        // 16 regs of zeros (16*16 = 256 hex '0' chars), then rip = 0x555555554000 (0040555555550000)
+                        // Compress 256 '0's using RLE: '0*~' (98) + '0*~' (98) + '0*X' (60) = 256
+                        let rle_g = "0*~0*~0*X0040555555550000"
+                        srv_send_packet(conn, rle_g, !no_ack, mut rx)
+                    } else if pkt == "p10" {
+                        // Single register #16 (rip) = 0x0000555555554000 little-endian
+                        srv_send_packet(conn, b"0040555555550000", !no_ack, mut rx)
+                    } else if pkt == "m401000,4" {
+                        srv_send_packet(conn, b"f30f1efa", !no_ack, mut rx)
+                    } else if pkt == "mdeadbeef,4" {
+                        srv_send_packet(conn, b"E14", !no_ack, mut rx)
+                    } else if pkt.starts_with("qXfer:memory-map:read::0,") {
+                        srv_send_packet(conn, b"m<memory-map><memory type=\"ram\"", !no_ack, mut rx)
+                    } else if pkt.starts_with("qXfer:memory-map:read::1e,") {
+                        srv_send_packet(conn, b"l start=\"0x400000\" length=\"0x2000\"/></memory-map>", !no_ack, mut rx)
+                    } else if pkt.starts_with("vFile:open:") {
+                        srv_send_packet(conn, b"F5", !no_ack, mut rx)
+                    } else if pkt.starts_with("vFile:pread:5,1000,0") {
+                        // Return binary payload containing '$', '#', '}', '*' properly escaped!
+                        let raw_chunk: Vec<u8> = [0x41u8, 0x24u8, 0x23u8, 0x7du8, 0x2au8, 0x42u8]
+                        let esc_chunk = yastreb.transport.rsp.escape_binary(raw_chunk)
+                        let reply = std.bytes.Bytes.new()
+                        reply.push_str("F6;")
+                        reply.push_bytes(esc_chunk)
+                        srv_send_packet(conn, reply.view_of(), !no_ack, mut rx)
+                    } else if pkt.starts_with("vFile:pread:5,1000,6") {
+                        srv_send_packet(conn, b"F0;", !no_ack, mut rx)
+                    } else if pkt == "vFile:close:5" {
+                        vfile_closed = true
+                        srv_send_packet(conn, b"F0", !no_ack, mut rx)
+                    } else if pkt.starts_with("qRcmd,") {
+                        // Stream two O<hex> packets followed by OK
+                        let o1 = "O${std.enc.hex_str(b"gpa: ")}"
+                        let o2 = "O${std.enc.hex_str(b"0x40001000\n")}"
+                        srv_send_packet(conn, o1, !no_ack, mut rx)
+                        srv_send_packet(conn, o2, !no_ack, mut rx)
+                        srv_send_packet(conn, b"OK", !no_ack, mut rx)
+                    } else {
+                        srv_send_packet(conn, b"", !no_ack, mut rx)
+                    }
+                }
+                vfile_closed
+            }
+            errdefer srv.cancel()
+
+            let ep = yastreb.transport.rsp.RspEndpoint.Tcp { host: "127.0.0.1", port }
+            {
+                let client = yastreb.transport.rsp.RspConn.connect(ep)?
+                defer client.close()
+
+                // Verify negotiation + NoAckMode transition succeeded after NACK & bad checksum retry!
+                assert client.no_ack
+                assert client.features.packet_size == 0x200u64
+                assert client.features.qemu_phy_mem_mode
+
+                // Verify RLE-compressed `g` register packet decoded to full 136 bytes
+                let reg_raw = client.read_registers_raw()?
+                assert reg_raw.len() == 136u64
+                let regs = yastreb.transport.rsp.parse_x86_64_registers(reg_raw)?
+                assert regs.pc() == .Some(0x0000_5555_5555_4000u64)
+                assert regs.get("rax") == .Some(0u64)
+
+                // Verify single register read `p10`
+                assert client.read_register_u64(16u64)? == 0x0000_5555_5555_4000u64
+
+                // Verify memory read & unmapped error
+                let mem = client.read_memory(0x401000u64, 4u64)?
+                assert mem == [0xf3u8, 0x0fu8, 0x1eu8, 0xfau8]
+                let unmapped = try {
+                    let _ = client.read_memory(0xdead_beefu64, 4u64)?
+                    false
+                } catch {
+                    yastreb.YastrebError { code, .. } => code == .UnmappedAddressError,
+                }
+                assert unmapped
+
+                // Verify multi-chunk qXfer
+                let xml = client.xfer_read_text("memory-map", "")?
+                assert xml == "<memory-map><memory type=\"ram\" start=\"0x400000\" length=\"0x2000\"/></memory-map>"
+
+                // Verify vFile binary escaped payload + close
+                let vf = client.vfile_read_all("/proc/self/maps")?
+                assert vf == [0x41u8, 0x24u8, 0x23u8, 0x7du8, 0x2au8, 0x42u8]
+
+                // Verify qRcmd streaming monitor output
+                let mon = client.monitor_cmd("info registers")?
+                assert mon == "gpa: 0x40001000\n"
+            }
+
+            assert srv.join() == .Ok(true)
+        }
+    }
+}
+
+test "RSP Unix domain socket: Qqemu.PhyMemMode toggle and clean connection teardown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Keep path short under /tmp (macOS UNIX_PATH_MAX = 104 bytes).
+        let dir = std.r#test.TempDir.new_in("/tmp", "yrsp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sock_path = std.path.join(dir.path(), "g")
+
+        let listener = std.sys.Unix.listen(sock_path, 4i32)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        scope {
+            let srv = fork {
+                let conn = std.sys.Unix.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let rx = std.bytes.Bytes.new()
+                let no_ack = false
+                let phy_on = false
+                let saw_phy_on = false
+                let saw_phy_off = false
+
+                loop {
+                    let pkt = match srv_read_packet(conn, mut rx) {
+                        .Some(p) => p,
+                        .None => break,
+                    }
+                    if !no_ack {
+                        let _ = try std.sys.Net.send(conn, b"+")
+                    }
+                    if pkt.starts_with("qSupported") {
+                        srv_send_packet(conn, b"PacketSize=1000;QStartNoAckMode+;Qqemu.PhyMemMode+", !no_ack, mut rx)
+                    } else if pkt == "QStartNoAckMode" {
+                        srv_send_packet(conn, b"OK", !no_ack, mut rx)
+                        no_ack = true
+                    } else if pkt == "Qqemu.PhyMemMode:1" {
+                        phy_on = true
+                        saw_phy_on = true
+                        srv_send_packet(conn, b"OK", !no_ack, mut rx)
+                    } else if pkt == "Qqemu.PhyMemMode:0" {
+                        phy_on = false
+                        saw_phy_off = true
+                        srv_send_packet(conn, b"OK", !no_ack, mut rx)
+                    } else if pkt == "m40001000,4" {
+                        if phy_on {
+                            srv_send_packet(conn, b"cafebabe", !no_ack, mut rx)
+                        } else {
+                            srv_send_packet(conn, b"11223344", !no_ack, mut rx)
+                        }
+                    } else {
+                        srv_send_packet(conn, b"", !no_ack, mut rx)
+                    }
+                }
+                saw_phy_on && saw_phy_off && !phy_on
+            }
+            errdefer srv.cancel()
+
+            let ep = yastreb.transport.rsp.RspEndpoint.Unix { path: sock_path.clone() }
+            {
+                let client = yastreb.transport.rsp.RspConn.connect(ep)?
+                defer client.close()
+
+                let virt_bs = client.read_memory(0x4000_1000u64, 4u64)?
+                assert virt_bs == [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+
+                assert client.set_qemu_phy_mem_mode(true)?
+                let phys_bs = client.read_memory(0x4000_1000u64, 4u64)?
+                assert phys_bs == [0xcau8, 0xfeu8, 0xbau8, 0xbeu8]
+                assert client.set_qemu_phy_mem_mode(false)?
+            }
+
+            let srv_ok = srv.join()
+            assert srv_ok == .Ok(true)
+        }
+    }
+}
