@@ -39,7 +39,7 @@ Every anchor, inferred region, translation, and calculation carries a grounding 
 
 ### Epochs & Snapshot Binding
 
-- `yastreb` maintains a monotonically increasing `epoch` (`u64`) in the session ledger (`.yastreb-ledger.json`).
+- `yastreb` maintains a monotonically increasing `epoch` (`u64`) in the session ledger (`.yastreb/session.json`, configurable via `--session <path>` or `YASTREB_SESSION`).
 - Live spaces (`runtime_va`, `gva`, `gpa`, `hva`) are bound to the `epoch` in which they were observed.
 - Every target restart, `exec`, PID change, ASLR base shift, or `sync` advances the `epoch`. Referencing an anchor from an older `epoch` fails with `STALE_EPOCH_ERROR`.
 - On emulators (QEMU/KVM), named VM snapshots (`savevm` / `loadvm`) bind to their saved ledger epoch so restoring a snapshot restores the matching anchors and mappings instead of losing grounding.
@@ -72,7 +72,7 @@ All commands emit deterministic JSON with `ok: true|false`, structured data, `ch
 Global flags (accepted before or after any subcommand):
 - `--session <path>` — session ledger JSON path (defaults to `YASTREB_SESSION` env var or `.yastreb/session.json`)
 - `--compact` — emit single-line compact JSON instead of pretty-printed JSON
-- `--help` / `--version`
+- `--help` / `-h`, `--version` / `-V`
 
 ### 1. `connect` — Attach to a Target or Blackbox Session
 
@@ -82,16 +82,16 @@ Initializes the session ledger and binds a runtime or blackbox provider.
 yastreb connect --provider <linux-gdb|linux-proc|ios-lldb|ios-ips|qemu|blackbox|mock> \
   [--uri <uri>] [--gdb <uri>] [--qmp <uri>] [--udid <id>] [--pid <n>] \
   [--arch <arm64e|arm64|x86_64>] [--page-size <0x1000|0x4000>] [--pac-mask <hex>] \
-  [--dump <path>] [--target <name>]
+  [--dump <path>] [--target <name>] [--bundle <id>] [--no-sync]
 ```
 
 Supported target URIs:
-- Linux local `/proc`: `linux:pid=<pid>` (`--provider linux-proc`)
-- Linux GDB/LLDB server: `linux:gdb://<host>:<port>` or `linux:unix://<socket>` (`--provider linux-gdb`)
+- Linux local `/proc` or offline maps: `linux:pid=<pid>`, `linux-proc:pid=<pid>`, `linux-proc:<maps-path>` (`--provider linux-proc [--dump <maps>]`)
+- Linux GDB/LLDB server: `linux:gdb://<host>:<port>`, `linux-gdb:gdb://<host>:<port>`, `linux:unix://<socket>` (`--provider linux-gdb`)
 - QEMU/KVM dual-channel: `qemu:gdb://<host>:<port>,qmp=<host>:<port>` or `qemu:gdb://<host>:<port>,qmp=/path/to/qmp.sock` (`--provider qemu`)
-- iOS live / usbmuxd / tunnel: `ios:usb://<udid>`, `ios:usb:pid=<pid>`, `ios:gdb://<host>:<port>`, `ios:unix://<socket>` (`--provider ios-lldb`)
-- iOS offline `.ips` crash report: `ios:<path/to/crash.ips>` (`--provider ios-ips --dump <crash.ips>`)
-- Blackbox (no binary / no symbols): `blackbox:<evidence-dir-or-json>` (`--provider blackbox`)
+- iOS live / `usbmuxd` / tunnel: `ios:usb://<udid>`, `ios:usb:pid=<pid>`, `ios-lldb:usbmux://<udid>:<port>`, `ios:gdb://<host>:<port>`, `ios:unix://<socket>`, `ios:tunnel://<json>` (`--provider ios-lldb`)
+- iOS offline `.ips` crash report: `ios-ips:<path/to/crash.ips>`, `ips://<path/to/crash.ips>` (`--provider ios-ips --dump <crash.ips>`)
+- Blackbox (no binary / no symbols): `blackbox:<case-or-evidence-dir>` (`--provider blackbox [--dump <uart.log>]`)
 - Built-in deterministic mocks: `mock:ios`, `mock:linux` (`--provider mock`)
 
 ### 2. `sync` — Capture a Fresh Monotonic Epoch Snapshot
@@ -99,29 +99,32 @@ Supported target URIs:
 Refreshes live memory maps, loaded modules, build UUIDs, and CPU registers (`$pc`, `$sp`, `$fp`/`$rbp`, `$lr`), advancing `epoch` when PID or ASLR bases change. Supports named VM snapshot epoch binding (`savevm`/`loadvm`).
 
 ```sh
-yastreb sync [--snapshot-save <name>] [--snapshot-load <name>]
+yastreb sync [--snapshot-save <name> [--note <text>] | --snapshot-load <name> | --snapshot-list]
 ```
 
-### 3. `load` — Parse Local Binaries & Offline Dumps
+### 3. `load` — Parse Local Binaries, Offline Dumps & Blackbox Logs
 
-Loads static binary metadata (`ELF32`/`ELF64`, `Mach-O 64`/Fat, `PE32`/`PE32+`) or offline dumps (`.ips`, `/proc/<pid>/maps`, `vmmap`, `kallsyms`/`nm`), extracting segments, sections, symbols, and build UUID / GNU build-ID / PDB GUID.
+Loads static binary metadata (`ELF32`/`ELF64`, `Mach-O 64`/Fat, `PE32`/`PE32+`), offline dumps (`.ips`, `/proc/<pid>/maps`, `vmmap`, `kallsyms`/`nm`, JSON module manifests), or raw UART/crash/telemetry logs (`--format log --run <N>`, auto-detected for `.log`/`.uart`/`.txt`), extracting segments, sections, symbols, build UUID / GNU build-ID / PDB GUID, or blackbox observations.
 
 ```sh
-yastreb load <path> [--format <auto|elf|macho|pe|ips|maps|vmmap|kallsyms|symbols>] [--name <mod>] [--slide <hex>]
+yastreb load <path> [--format <auto|elf|macho|pe|ips|maps|vmmap|kallsyms|symbols|log|json>] \
+  [--name <mod>] [--slide <hex>] [--base <hex>] [--run <N>]
 ```
 
 ### 4. `anchor` — Create, Observe, Inspect & Manage `@handle` Anchors
 
-Binds a named handle (`@<name>`) to a grounded address in a specific space, epoch/run, and confidence tier.
+Binds a named handle (`@<name>`) to a grounded address in a specific space, epoch/run, and confidence tier. Top-level `yastreb observe ...` is an alias for `yastreb anchor observe ...`.
 
 ```sh
-yastreb anchor define <@handle> <hex> [--space <space>] [--module <name>] [--confidence <level>] [--perms <rwx>] [--provenance <src>] [--tag <tag>] [--run <N>]
-yastreb anchor observe <@handle> <hex> --run <N> [--tag <tag>]
+yastreb anchor define <@handle> <hex> [--space <space>] [--module <name>] [--confidence <level>] \
+  [--perms <rwx>] [--provenance <src>] [--tag <tag>] [--symbol <name>] [--run <N>]
+yastreb anchor observe [<@handle>] <hex> [--run <N>] [--tag <tag>] [--space <space>] \
+  [--perms <rwx>] [--provenance <src>] [--note <text>]
 yastreb anchor list [--current-epoch] [--space <space>] [--run <N>]
-yastreb anchor show <@handle>
+yastreb anchor show <@handle> [--allow-stale]
 yastreb anchor delete <@handle>
-yastreb anchor invariants
-yastreb anchor clusters
+yastreb anchor invariants [--tag <tag>]
+yastreb anchor clusters [--window <hex>] [--run <N>]
 ```
 
 ### 5. `rebase` — Compute/Validate ASLR Slide & Refresh Handles
@@ -129,15 +132,17 @@ yastreb anchor clusters
 Pairs static binaries with live runtime bases (`runtime_va = static_va + slide`), enforces build-ID / `LC_UUID` verification (`BINARY_MISMATCH_ERROR`) and platform page-size alignment (`ALIGNMENT_ERROR`), and rebases anchors into the current epoch.
 
 ```sh
-yastreb rebase --module <name> (--slide <signed-hex> | --base <hex>) [--build-uuid <uuid>] [--force-align]
+yastreb rebase --module <name> (--slide <signed-hex> | --base <hex>) \
+  [--static-base <hex>] [--build-uuid <uuid>] [--page-size <N>] [--force-align] [--no-bump]
+yastreb rebase <@handle> [--slide <signed-hex>] [--page-size <N>] [--force-align]
 ```
 
 ### 6. `convert` — Translate Explicitly Between Coordinate Spaces
 
-Converts an address or `@handle` from one space to another (`file <-> rva <-> static_va <-> runtime_va`, `gva -> gpa -> hva`). Automatically strips ARM64e PAC/TBI upper bits before lookup, uses QMP `gva2gpa` / `gpa2hva` on QEMU, and peeks live/static bytes for instruction preview.
+Converts an address or `@handle` from one space to another (`file <-> rva <-> static_va <-> runtime_va`, `gva -> gpa -> hva`). `--from` is optional for `@handle` and required for raw hex literals. Automatically strips ARM64e PAC/TBI upper bits before lookup, uses QMP `gva2gpa` / `gpa2hva` on QEMU, and peeks live/static bytes for instruction preview.
 
 ```sh
-yastreb convert <@handle|hex> --from <space> --to <space> [--module <name>] [--live]
+yastreb convert <@handle|hex> [--from <space>] --to <space> [--module <name>] [--live] [--len <N>]
 ```
 
 ### 7. `calc` — Dimensionally Safe Pointer Arithmetic & Normalization
@@ -145,7 +150,8 @@ yastreb convert <@handle|hex> --from <space> --to <space> [--module <name>] [--l
 Evaluates pointer expressions with overflow checking, dimensional safety (rejects `addr + addr`, cross-space arithmetic, stale epochs, and cross-run blackbox subtraction), confidence inheritance (`Confidence.min`), and the blackbox anti-hallucination literal gate.
 
 ```sh
-yastreb calc "<expr>" [--mode <eval|normalize>] [--space <space>] [--hypothesis] [--save <@handle>]
+yastreb calc "<expr>" [--mode <eval|normalize>] [--space <space>] [--hypothesis] \
+  [--blackbox] [--allow-stale] [--pac-mask <hex>] [--save <@handle>]
 ```
 
 Supported expressions:
@@ -156,11 +162,13 @@ Supported expressions:
 
 ### 8. `verify` — Ground-Truth Verification & Live Instruction Check
 
-Verifies a `@handle` or address against live target memory and static segment metadata: checks epoch currency (`epoch_current:ok`), UUID match (`uuid_match:ok`), platform page alignment (`page_16k_aligned:ok` / `page_4k_aligned:ok`), live VM permissions (`mapped_live:ok`), live RAM vs disk bytes (`disk_bytes_match`), QEMU RAM vs MMIO classification (`mem_class:ram` / `mem_class:mmio`), and instruction decode (`live_bytes`, `insn`).
+Verifies a `@handle` or address against live target memory and static segment metadata: checks epoch currency (`epoch_current`), PAC canonicalization (`pac_canonical`), UUID match (`uuid_match`), platform page alignment (`page_16k_aligned` / `page_4k_aligned` / `page_64k_aligned`), live/static mapping (`mapped_live` / `mapped_static`), QEMU RAM vs MMIO classification (`mem_class`), instruction alignment (`insn_aligned`), live RAM vs disk bytes (`disk_bytes_match`), and instruction decode (`live_bytes`, `insn`).
 
 ```sh
-yastreb verify <@handle|hex> [--space <space>] [--live] [--len <N>]
+yastreb verify <@handle|hex> [--space <space>] [--live] [--len <N>] [--allow-stale]
 ```
+
+> **Exit-code contract for `verify`:** When checks run to completion, `verify` exits `0` and reports the verdict in JSON (`"ok": true` if mapped and all checks passed, `"ok": false` if any check failed). Always inspect `"ok"` and `"checks"` in stdout rather than relying on exit status alone. Hard guard/input failures (e.g. `STALE_EPOCH_ERROR`, `UNGROUNDED_BLACKBOX_LITERAL`, `NOT_FOUND_ERROR`) emit an `ErrorResponse` JSON with a non-zero exit code (`2`–`5`).
 
 ---
 
@@ -184,16 +192,19 @@ yastreb verify <@handle|hex> [--space <space>] [--live] [--len <N>]
 
 ## Blackbox Evidence Workflow
 
-When working without a binary or symbols, use `blackbox:<evidence-dir>` so observations persist across commands:
+When working without a binary or symbols, use `--provider blackbox`. The CLI persists all observations, inferred regions, and evidence metadata in `Ledger.blackbox_store` inside the session JSON file (`.yastreb/session.json`, or `--session <path>` / `YASTREB_SESSION`), and can also ingest raw crash/UART log files via `--dump <path>` or `load <path> --format log --run <N>` (standalone `evidence_dir` JSON persistence is also supported by `BlackboxProvider`):
 
 ```sh
-# 1. Start a blackbox session (persists JSON evidence in ./evidence/blackbox-evidence.json)
-yastreb connect --provider blackbox --uri blackbox:./evidence --page-size 0x1000
+# 1. Start a blackbox session (persists Ledger.blackbox_store in .yastreb/session.json)
+yastreb connect --provider blackbox --target router-uart --page-size 0x1000 [--dump run1.log]
 
-# 2. Record raw crash/UART observations tagged by role and run
+# 2. Record raw crash/UART observations tagged by role and run (handle optional; auto-assigns @obs_N)
 yastreb anchor observe @obs_1 0x7f8a1240c830 --tag crash_pc --run 1   # -> @obs_1 (observed_raw)
 yastreb anchor observe @obs_2 0x7f8a12400140 --tag stack_ret --run 1  # -> @obs_2 (observed_raw)
 yastreb anchor observe @obs_3 0x7f910420c830 --tag crash_pc --run 2   # -> @obs_3 (observed_raw)
+
+#    Or batch-ingest a raw UART/crash log into a specific run:
+yastreb load crash_run3.log --format log --run 3
 
 # 3. Intra-run delta succeeds; cross-run subtraction hard-fails with EPOCH_MISMATCH_ERROR
 yastreb calc "@obs_1 - @obs_2"   # -> +0xc6f0 (observed_raw, run 1)
@@ -212,6 +223,8 @@ yastreb calc "0x7f8a12400000 + 0x20" --hypothesis  # -> allowed ONLY at confiden
 
 ## Error Codes & Agent Recovery Actions
 
+Structured errors emit an `ErrorResponse` JSON (`"ok": false, "error": { ... }`) with a non-zero exit code (`2`–`5`). Note that `verify` check failures return a `VerifyReport` JSON with `"ok": false` and exit code `0` (always inspect `"ok"` and `"checks"`).
+
 | Error Code | Exit | Cause | Required Agent Action |
 | --- | --- | --- | --- |
 | `STALE_EPOCH_ERROR` | `3` | Handle originates from an older `epoch` than the active session. | Run `yastreb sync` (or `yastreb rebase @handle`) and recompute from the active epoch. |
@@ -222,7 +235,7 @@ yastreb calc "0x7f8a12400000 + 0x20" --hypothesis  # -> allowed ONLY at confiden
 | `SPACE_MISMATCH_ERROR` | `4` | Operation mixed incompatible coordinate spaces (e.g. `gva` vs `gpa`, `static_va` vs `runtime_va`). | Convert explicitly via `yastreb convert --from <src> --to <dst>`. |
 | `UNMAPPED_ADDRESS_ERROR` | `4` | Address falls outside all known segments, memory regions, or guest page tables. | Run `yastreb sync`, verify coordinate space, or confirm PAC/TBI stripping with `calc --mode normalize`. |
 | `OVERFLOW_ERROR` | `4` | Unsigned/signed 64-bit address or delta arithmetic overflowed or underflowed. | Inspect operand signs and magnitudes; do not wrap addresses silently. |
-| `VERIFICATION_FAILED_ERROR` | `3` | `verify` check failed (permissions, mapping, bytes, or UUID check returned false). | Inspect `checks` and `nudges` in the response before trusting the address. |
+| `VERIFICATION_FAILED_ERROR` | `3` | Hard verification failure raised as an `ErrorResponse` (note: normal `verify` check mismatches return `VerifyReport` JSON with `ok: false` and exit `0`). | Inspect `error`/`checks` and `nudges` before trusting the address. |
 | `PROVIDER_ERROR` | `5` | Target backend reported a runtime/protocol error. | Check target attachment status and reconnect/resync. |
 | `TRANSPORT_ERROR` | `5` | TCP, Unix socket, GDB RSP, QMP, or `usbmuxd` transport failure. | Confirm stub/monitor/tunnel availability and reconnect. |
 | `NOT_FOUND_ERROR` | `5` | Referenced `@handle`, module, symbol, register, or snapshot does not exist. | List anchors/modules or `load`/`sync` the missing artifact. |
@@ -258,7 +271,7 @@ Verification and conversion responses follow one deterministic schema:
   },
   "checks": [
     { "name": "uuid_match", "passed": true, "detail": "ok" },
-    { "name": "mapped_exec", "passed": true, "detail": "__TEXT r-x" }
+    { "name": "mapped_live", "passed": true, "detail": "ok (r-x)" }
   ],
   "nudges": [
     "[INFO] Stripped arm64e PAC/TBI bits from 0x804200018a2144b0 -> 0x18a2144b0."

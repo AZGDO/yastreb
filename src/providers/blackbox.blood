@@ -66,11 +66,13 @@ pub fn Observation.page_base(o: Observation, page_size: u64) -> u64 {
     o.canonical_value & ~(page_size - 1u64)
 }
 
-pub fn Observation.to_anchor(o: Observation, target: str) -> yastreb.Anchor {
+/// Converts this blackbox observation into a session `Anchor` stamped with `session_epoch`
+/// while preserving `run = Some("${o.run}")` for cross-run ASLR guards.
+pub fn Observation.to_anchor_in_epoch(o: Observation, target: str, session_epoch: u64) -> yastreb.Anchor {
     yastreb.Anchor {
         handle: o.handle.clone(),
         target: target.clone(),
-        epoch: o.run,
+        epoch: session_epoch,
         space: o.effective_space(),
         raw_value: o.raw_value,
         canonical_value: o.canonical_value,
@@ -83,6 +85,10 @@ pub fn Observation.to_anchor(o: Observation, target: str) -> yastreb.Anchor {
         run: .Some("${o.run}"),
         tag: if o.tag.is_empty() { .None } else { .Some(o.tag.clone()) },
     }
+}
+
+pub fn Observation.to_anchor(o: Observation, target: str) -> yastreb.Anchor {
+    o.to_anchor_in_epoch(target, o.run)
 }
 
 /// Cross-run page-offset invariance summary for one observation `tag` observed across `k >= 2` runs.
@@ -186,6 +192,31 @@ pub struct BlackboxEvidenceStore {
     pub registers: yastreb.RegisterSet,
 }
 
+/// Removes `handle` from `store.observations` and `store.anchors`, returning `true` if any entry was deleted.
+pub fn BlackboxEvidenceStore.remove_observation(mut store: BlackboxEvidenceStore, handle: str) -> bool {
+    let removed = false
+    let kept_obs: Vec<Observation> = []
+    for obs in store.observations {
+        if obs.handle == handle {
+            removed = true
+        } else {
+            kept_obs.push(obs.clone())
+        }
+    }
+    store.observations = move kept_obs
+
+    let kept_anc: Vec<yastreb.Anchor> = []
+    for anc in store.anchors {
+        if anc.handle == handle {
+            removed = true
+        } else {
+            kept_anc.push(anc.clone())
+        }
+    }
+    store.anchors = move kept_anc
+    removed
+}
+
 // ---------------------------------------------------------------------------
 // Pointer Normalization (ARM64e PAC / AArch64 TBI / Kernel Sign-Extension)
 // ---------------------------------------------------------------------------
@@ -214,8 +245,18 @@ pub fn normalize_blackbox_pointer(
     arch: yastreb.ArchMeta,
     pac_mask_override: Option<u64>,
 ) -> NormalizedBlackboxPointer {
-    if arch.has_pac || pac_mask_override is .Some(_) {
-        let mask: u64 = match pac_mask_override {
+    let effective_pac_override: Option<u64> = match pac_mask_override {
+        .Some(m) => if m != 0u64 { .Some(m) } else { .None },
+        .None => match arch.pac_insn_mask {
+            .Some(m) => if m != 0u64 { .Some(m) } else { .None },
+            .None => match arch.pac_data_mask {
+                .Some(m) => if m != 0u64 { .Some(m) } else { .None },
+                .None => .None,
+            },
+        },
+    }
+    if arch.has_pac || effective_pac_override is .Some(_) {
+        let mask: u64 = match effective_pac_override {
             .Some(m) => m,
             .None => high_va_mask(arch.va_bits),
         }
@@ -368,7 +409,14 @@ pub fn BlackboxProvider.from_config(config: yastreb.ProviderConfig) -> BlackboxP
     fails { yastreb.YastrebError }
 {
     let arch = infer_arch_from_config(config)
-    let page_sz = if arch.page_size >= 256u64 { arch.page_size } else { PAGE_SIZE_4K }
+    let page_sz = match config.page_size_override {
+        .Some(ps) => {
+            validate_page_size(ps)?
+            arch.page_size = ps
+            ps
+        }
+        .None => if arch.page_size >= 256u64 { arch.page_size } else { PAGE_SIZE_4K },
+    }
     let arch_kind = arch.arch
     let p = BlackboxProvider {
         config: config.clone(),
@@ -376,6 +424,7 @@ pub fn BlackboxProvider.from_config(config: yastreb.ProviderConfig) -> BlackboxP
         page_size: page_sz,
         cluster_window: DEFAULT_CLUSTER_WINDOW,
         registers: yastreb.RegisterSet.new(arch_kind),
+        pac_mask_override: config.pac_mask_override,
     }
     if config.evidence_dir is .Some(dir) && !dir.trim().is_empty() {
         let ev_path = p.resolve_evidence_path(.None)?
@@ -578,6 +627,36 @@ pub fn BlackboxProvider.list_observations_for_run(p: BlackboxProvider, run: u64)
 
 pub fn BlackboxProvider.list_anchors(p: BlackboxProvider) -> Vec<yastreb.Anchor> {
     p.anchors.clone()
+}
+
+/// Removes `handle` from `p.observations` and `p.anchors` and refreshes inferred anonymous regions.
+/// Returns `true` if an observation or anchor matching `handle` was deleted, `false` otherwise.
+pub fn BlackboxProvider.remove_observation(mut p: BlackboxProvider, handle: str) -> bool {
+    let removed = false
+    let kept_obs: Vec<Observation> = []
+    for obs in p.observations {
+        if obs.handle == handle {
+            removed = true
+        } else {
+            kept_obs.push(obs.clone())
+        }
+    }
+    p.observations = move kept_obs
+
+    let kept_anc: Vec<yastreb.Anchor> = []
+    for anc in p.anchors {
+        if anc.handle == handle {
+            removed = true
+        } else {
+            kept_anc.push(anc.clone())
+        }
+    }
+    p.anchors = move kept_anc
+
+    if removed {
+        p.sync_inferred_regions_infallible()
+    }
+    removed
 }
 
 // ---------------------------------------------------------------------------
@@ -816,18 +895,15 @@ priv fn round_up_next_page(addr: u64, page_size: u64) -> u64 {
     }
 }
 
-priv fn infer_regions_filtered(
-    p: BlackboxProvider,
+priv fn compute_inferred_regions_pure(
+    observations: Vec<Observation>,
+    page_size: u64,
+    cluster_window: u64,
     run_filter: Option<u64>,
-) -> Vec<InferredRegion> fails { yastreb.YastrebError } {
-    validate_page_size(p.page_size)?
-    if p.cluster_window == 0u64 {
-        fail yastreb.YastrebError.invalid_argument("cluster_window must be > 0")
-    }
-
+) -> Vec<InferredRegion> {
     // Collect filtered observations sorted deterministically by (run, space, canonical_value, handle).
     let items: Vec<Observation> = []
-    for obs in p.observations {
+    for obs in observations {
         if run_filter is .Some(rf) && obs.run != rf {
             continue
         }
@@ -848,7 +924,7 @@ priv fn infer_regions_filtered(
     }
 
     let out: Vec<InferredRegion> = []
-    let page_mask = p.page_size - 1u64
+    let page_mask = page_size - 1u64
     let region_idx: u64 = 0u64
     let i: u64 = 0u64
     let n = items.len()
@@ -868,7 +944,7 @@ priv fn infer_regions_filtered(
                 break
             }
             let gap = next.canonical_value - max_addr
-            if gap > p.cluster_window {
+            if gap > cluster_window {
                 break
             }
             max_addr = next.canonical_value
@@ -877,7 +953,7 @@ priv fn infer_regions_filtered(
         }
 
         let start = min_addr & ~page_mask
-        let end = round_up_next_page(max_addr, p.page_size)
+        let end = round_up_next_page(max_addr, page_size)
         let start_hex = yastreb.format_hex_u64(start)
         let end_hex = yastreb.format_hex_u64(end)
         let name = "anon_region_$region_idx"
@@ -895,7 +971,7 @@ priv fn infer_regions_filtered(
             start_hex,
             end_hex,
             range_label,
-            page_size: p.page_size,
+            page_size,
             min_observed: min_addr,
             max_observed: max_addr,
             observation_count: count,
@@ -908,6 +984,17 @@ priv fn infer_regions_filtered(
     }
 
     move out
+}
+
+priv fn infer_regions_filtered(
+    p: BlackboxProvider,
+    run_filter: Option<u64>,
+) -> Vec<InferredRegion> fails { yastreb.YastrebError } {
+    validate_page_size(p.page_size)?
+    if p.cluster_window == 0u64 {
+        fail yastreb.YastrebError.invalid_argument("cluster_window must be > 0")
+    }
+    compute_inferred_regions_pure(p.observations, p.page_size, p.cluster_window, run_filter)
 }
 
 /// Clusters observed pointers within each run into page-aligned anonymous regions
@@ -931,6 +1018,26 @@ priv fn is_inferred_anon_region(mem_reg: yastreb.MemoryRegion) -> bool {
         .Some(t) => t.starts_with("inferred_bound:anon_region_"),
         .None => false,
     }
+}
+
+priv fn BlackboxProvider.sync_inferred_regions_infallible(mut p: BlackboxProvider) {
+    let eff_page = if p.page_size >= 256u64 && (p.page_size & (p.page_size - 1u64)) == 0u64 {
+        p.page_size
+    } else {
+        PAGE_SIZE_4K
+    }
+    let eff_win = if p.cluster_window > 0u64 { p.cluster_window } else { DEFAULT_CLUSTER_WINDOW }
+    let preserved: Vec<yastreb.MemoryRegion> = []
+    for existing in p.regions {
+        if !is_inferred_anon_region(existing) {
+            preserved.push(existing.clone())
+        }
+    }
+    let inferred = compute_inferred_regions_pure(p.observations, eff_page, eff_win, .None)
+    for ir in inferred {
+        preserved.push(ir.to_memory_region())
+    }
+    p.regions = move preserved
 }
 
 priv fn BlackboxProvider.sync_inferred_regions(mut p: BlackboxProvider) fails { yastreb.YastrebError } {
