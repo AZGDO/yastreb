@@ -1,6 +1,6 @@
 # Blood v0.0.25 Verified Reference for Yastreb
 
-Verified against `/Users/azgd0/.blood/bin/blood` (`blood 0.0.25`) and `/Users/azgd0/temp/kan0jo/blood-src/std`. Every syntax pattern and stdlib call below was compiled and executed with `blood check`, `blood test`, and `blood build`.
+Verified against `~/.blood/bin/blood` (`blood 0.0.25`) and `<blood-src>/std`. Every syntax pattern and stdlib call below was compiled and executed with `blood check`, `blood test`, and `blood build`.
 
 ---
 
@@ -427,16 +427,16 @@ test "loopback Unix socket and socketpair" {
 ## 9. Testing & CLI Workflow
 
 ```sh
-/Users/azgd0/.blood/bin/blood check                    # typecheck & ownership across package
-/Users/azgd0/.blood/bin/blood test                     # run all tests (auto-syncs disk)
-/Users/azgd0/.blood/bin/blood test -k "json"           # substring filter
-/Users/azgd0/.blood/bin/blood test src/foo_tests.blood # target one file
-/Users/azgd0/.blood/bin/blood lint                     # soundness/style/dead-code lints
-/Users/azgd0/.blood/bin/blood build --dev -o ./yastreb # fast dev binary
-/Users/azgd0/.blood/bin/blood build -o ./yastreb       # optimized release binary
-/Users/azgd0/.blood/bin/blood run -- verify @handle    # build + run with CLI args
-/Users/azgd0/.blood/bin/blood map --sig 'std.json.*'   # inspect exact std signatures
-/Users/azgd0/.blood/bin/blood show --docs std.sys.Net  # inspect symbol docs/fields
+~/.blood/bin/blood check                    # typecheck & ownership across package
+~/.blood/bin/blood test                     # run all tests (auto-syncs disk)
+~/.blood/bin/blood test -k "json"           # substring filter
+~/.blood/bin/blood test src/foo_tests.blood # target one file
+~/.blood/bin/blood lint                     # soundness/style/dead-code lints
+~/.blood/bin/blood build --dev -o ./yastreb # fast dev binary
+~/.blood/bin/blood build -o ./yastreb       # optimized release binary
+~/.blood/bin/blood run -- verify @handle    # build + run with CLI args
+~/.blood/bin/blood map --sig 'std.json.*'   # inspect exact std signatures
+~/.blood/bin/blood show --docs std.sys.Net  # inspect symbol docs/fields
 ```
 - **Test syntax:** `test "descriptive name" { assert ... }`. Tests infer `fails` (so `?` works directly inside `test` blocks), and wire host services with `provide { std.sys.Host } { ... }` or `provide { std.sys.MemFs } { ... }`.
 - **`std.r#test.TempDir`:** note the `r#test` raw identifier because `test` is a keyword!
