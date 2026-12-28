@@ -59,13 +59,18 @@ Global flags (`--session <path>` or `YASTREB_SESSION`, `--compact`, `--help`, `-
 # 4. Translate across coordinate spaces with live byte peeking
 ./yastreb convert @dyld_target_fn --to static_va
 
-# 5. Verify epoch freshness, UUID parity, page alignment, permissions, live RAM vs disk bytes
+# 5. Verify epoch freshness, UUID parity, page alignment, permissions, live RAM vs disk bytes, and disassembly
 ./yastreb verify @dyld_target_fn --live
+./yastreb verify 0x8042000104204100 --live
 
-# 6. Rebase with platform page-alignment & UUID verification
+# 6. Load local ELF / ELF-core / Mach-O / PE / .ips / /proc/maps / vmmap / kallsyms / blackbox logs
+./yastreb load /path/to/binary --format auto
+./yastreb load /path/to/uart.log --format log --run 1
+
+# 7. Rebase with platform page-alignment & UUID verification
 ./yastreb rebase --module SpringBoard --slide 0x05004000 --build-uuid 11223344-5566-7788-99aa-bbccddeeff00
 
-# 7. Save & restore VM/session epoch snapshots without invalidating handles
+# 8. Save & restore VM/session epoch snapshots without invalidating handles
 ./yastreb sync --snapshot-save pre_trigger
 ./yastreb sync --snapshot-load pre_trigger
 ```

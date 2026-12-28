@@ -332,13 +332,17 @@ priv fn blackbox_from_ledger(ledger: yastreb.ledger.Ledger) -> yastreb.providers
 }
 
 /// Persists `bb`'s evidence store, anchors, inferred anonymous regions, and registers into `ledger`.
+/// Stamps synced blackbox anchors with `epoch: ledger.epoch` (preserving `run` for cross-run guards)
+/// so multi-run observations (`--run 2`) resolve cleanly in `anchor show`/`verify`/`convert`.
 priv fn sync_blackbox_into_ledger(
     mut ledger: yastreb.ledger.Ledger,
     bb: yastreb.providers.blackbox.BlackboxProvider,
 ) -> () fails { yastreb.YastrebError } {
     ledger.blackbox_store = .Some(bb.to_evidence_store())
+    let cur_epoch = if ledger.epoch == 0u64 { 1u64 } else { ledger.epoch }
     for anc in bb.anchors {
-        let _ = ledger.add_anchor(anc)?
+        let stamped = yastreb.Anchor { epoch: cur_epoch, ..anc.clone() }
+        let _ = ledger.add_anchor(stamped)?
     }
     // Replace prior blackbox-inferred regions while preserving any explicitly loaded live/static regions.
     let kept: Vec<yastreb.MemoryRegion> = []
@@ -392,13 +396,13 @@ priv fn usage_text(subcmd: Option<str>) -> str {
             } else if cmd == "sync" {
                 "$header\nusage: yastreb sync [--snapshot-save NAME [--note TEXT] | --snapshot-load NAME | --snapshot-list]\n"
             } else if cmd == "load" {
-                "$header\nusage: yastreb load <path> [--format auto|elf|macho|pe|ips|maps|vmmap|kallsyms|symbols|json] [--name MOD] [--slide HEX] [--base HEX]\n"
+                "$header\nusage: yastreb load <path> [--format auto|elf|elf-core|macho|pe|ips|maps|vmmap|kallsyms|symbols|log|json] [--name MOD] [--arch ARCH] [--slide HEX] [--base HEX] [--run N]\n"
             } else if cmd == "anchor" {
                 "$header\nusage: yastreb anchor <define|observe|list|show|delete|invariants|clusters> ...\n"
             } else if cmd == "rebase" {
                 "$header\nusage: yastreb rebase (--module NAME (--slide HEX | --base HEX) | <@handle> [--slide HEX]) [--build-uuid UUID] [--page-size N] [--force-align]\n"
             } else if cmd == "convert" {
-                "$header\nusage: yastreb convert <@handle|hex> [--from SPACE] --to SPACE [--module NAME] [--live] [--len N]\n"
+                "$header\nusage: yastreb convert <@handle|hex> [--from SPACE] --to SPACE [--module NAME] [--live] [--len N] [--hypothesis]\n"
             } else if cmd == "calc" {
                 "$header\nusage: yastreb calc <expr> [--mode eval|normalize] [--space SPACE] [--hypothesis] [--save @handle]\n"
             } else if cmd == "verify" {
@@ -733,6 +737,25 @@ priv fn cmd_sync(args: Vec<str>, session_path: str, compact: bool) -> str
         .Some(c) => c.clone(),
         .None => fail yastreb.YastrebError.provider("session has no configured provider; run `yastreb connect` first"),
     }
+    // Blackbox mode refreshes inferred regions & anchors from persisted `blackbox_store` instead of wiping them.
+    if ledger.blackbox_mode || cfg.kind == .Blackbox {
+        let bb = blackbox_from_ledger(ledger)?
+        sync_blackbox_into_ledger(mut ledger, bb)?
+        save_session(ledger, session_path)?
+        let resp = SyncResponse {
+            ok: true,
+            action: "sync",
+            epoch: ledger.epoch,
+            bumped: false,
+            reason: "refreshed blackbox inferred regions and anchors from evidence store",
+            target: ledger.target.clone(),
+            region_count: ledger.regions.len(),
+            module_count: ledger.modules.len(),
+            anchor_count: ledger.anchors.len(),
+        }
+        return encode_out(resp, compact)
+    }
+
     let prov = yastreb.open_provider(cfg)?
     let outcome = ledger.sync_provider(mut prov)?
     save_session(ledger, session_path)?
@@ -795,6 +818,7 @@ priv fn cmd_load(args: Vec<str>, session_path: str, compact: bool) -> str
     let path_opt: Option<str> = .None
     let fmt_opt: str = "auto"
     let mod_name_opt: Option<str> = .None
+    let arch_opt: Option<yastreb.ArchKind> = .None
     let slide_opt: Option<i64> = .None
     let base_opt: Option<u64> = .None
     let run_opt: Option<str> = .None
@@ -808,6 +832,12 @@ priv fn cmd_load(args: Vec<str>, session_path: str, compact: bool) -> str
             i += 2u64
         } else if a == "--name" && i + 1u64 < n {
             mod_name_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--arch" && i + 1u64 < n {
+            match yastreb.ArchKind.from_str(args[i + 1u64]) {
+                .Some(ak) => { arch_opt = .Some(ak) },
+                .None => fail yastreb.YastrebError.parse("unknown --arch '${args[i + 1u64]}'"),
+            }
             i += 2u64
         } else if a == "--slide" && i + 1u64 < n {
             slide_opt = .Some(yastreb.parse_signed_offset(args[i + 1u64])?)
@@ -933,8 +963,11 @@ priv fn cmd_load(args: Vec<str>, session_path: str, compact: bool) -> str
         let text = try { std.text.from_utf8_slice(bytes)? } catch {
             std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in maps file '$path' at byte $at"),
         }
-        let regs = yastreb.providers.linux.parse_proc_maps(text)
-        for mr in regs { ledger.regions.push(mr.clone()) }
+        let parsed = yastreb.format.dumps.parse_proc_maps_with_modules(text)?
+        for mr in parsed.regions { ledger.regions.push(mr.clone()) }
+        for m in parsed.modules {
+            let _ = ledger.load_module(m)?
+        }
         save_session(ledger, session_path)?
         let resp = LoadResponse {
             ok: true,
@@ -944,16 +977,168 @@ priv fn cmd_load(args: Vec<str>, session_path: str, compact: bool) -> str
             module: mod_name,
             build_uuid: "",
             static_base: "0x0",
+            region_count: parsed.regions.len(),
+            nudges,
+        }
+        return encode_out(resp, compact)
+    }
+
+    if resolved_fmt == "vmmap" {
+        let text = try { std.text.from_utf8_slice(bytes)? } catch {
+            std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in vmmap file '$path' at byte $at"),
+        }
+        let regs = yastreb.format.dumps.parse_vmmap(text)?
+        for mr in regs { ledger.regions.push(mr.clone()) }
+        save_session(ledger, session_path)?
+        let resp = LoadResponse {
+            ok: true,
+            epoch: ledger.epoch,
+            path,
+            format: "vmmap",
+            module: mod_name,
+            build_uuid: "",
+            static_base: "0x0",
             region_count: regs.len(),
             nudges,
         }
         return encode_out(resp, compact)
     }
 
+    if resolved_fmt == "kallsyms" || resolved_fmt == "symbols" {
+        let text = try { std.text.from_utf8_slice(bytes)? } catch {
+            std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in symbol file '$path' at byte $at"),
+        }
+        let syms = if resolved_fmt == "kallsyms" {
+            yastreb.format.dumps.parse_kallsyms(text)?
+        } else {
+            yastreb.format.dumps.parse_symbol_file(text)?
+        }
+        let sym_count = syms.len()
+        let sym_mod = yastreb.ModuleInfo {
+            name: mod_name.clone(),
+            path: path.clone(),
+            build_uuid: "",
+            format: resolved_fmt.clone(),
+            arch: ledger.arch.arch,
+            symbols: syms,
+            confidence: .VerifiedStatic,
+        }
+        let merged = ledger.load_module(sym_mod)?
+        save_session(ledger, session_path)?
+        let resp = LoadResponse {
+            ok: true,
+            epoch: ledger.epoch,
+            path,
+            format: resolved_fmt,
+            module: merged.name,
+            build_uuid: merged.build_uuid,
+            static_base: yastreb.format_hex_u64(merged.static_base),
+            symbol_count: sym_count,
+            region_count: ledger.regions.len(),
+            nudges,
+        }
+        return encode_out(resp, compact)
+    }
+
+    if resolved_fmt == "elf-core" || resolved_fmt == "core" {
+        let core = yastreb.format.elf.parse_elf_core(bytes, path)?
+        if ledger.epoch == 0u64 { ledger.epoch = 1u64 }
+        ledger.arch.arch = core.arch
+        ledger.arch.endian = core.endian
+        if core.pac_data_mask is .Some(dm) {
+            ledger.arch.pac_data_mask = .Some(dm)
+            ledger.arch.has_pac = true
+        }
+        if core.pac_insn_mask is .Some(im) {
+            ledger.arch.pac_insn_mask = .Some(im)
+            ledger.arch.has_pac = true
+        }
+        if core.pac_mask is .Some(pm) && ledger.arch.pac_data_mask is .None {
+            ledger.arch.pac_data_mask = .Some(pm)
+            ledger.arch.pac_insn_mask = .Some(pm)
+            ledger.arch.has_pac = true
+        }
+        for mr in core.regions { ledger.regions.push(mr.clone()) }
+        let reg_handles: Vec<str> = []
+        if !core.threads.is_empty() {
+            let t0 = core.threads[0].clone()
+            ledger.registers = .Some(t0.clone())
+            if t0.pc() is .Some(pc_v) {
+                let _ = ledger.create_anchor(r"$pc", .RuntimeVa, pc_v, .ObservedRaw, "elf_core:NT_PRSTATUS", "", .Some("register"), .None)?
+                reg_handles.push(r"$pc")
+            }
+            if t0.sp() is .Some(sp_v) {
+                let _ = ledger.create_anchor(r"$sp", .RuntimeVa, sp_v, .ObservedRaw, "elf_core:NT_PRSTATUS", "", .Some("register"), .None)?
+                reg_handles.push(r"$sp")
+            }
+            if t0.fp() is .Some(fp_v) {
+                let _ = ledger.create_anchor(r"$fp", .RuntimeVa, fp_v, .ObservedRaw, "elf_core:NT_PRSTATUS", "", .Some("register"), .None)?
+                reg_handles.push(r"$fp")
+            }
+        }
+        save_session(ledger, session_path)?
+        let resp = LoadResponse {
+            ok: true,
+            epoch: ledger.epoch,
+            path,
+            format: "elf-core",
+            module: mod_name,
+            build_uuid: "",
+            static_base: "0x0",
+            region_count: core.regions.len(),
+            ingested_handles: reg_handles,
+            nudges,
+        }
+        return encode_out(resp, compact)
+    }
+
+    // Auto-detect ELF ET_CORE when --format elf/auto sees an ELF core dump.
+    if resolved_fmt == "elf" {
+        let core_try = try yastreb.format.elf.parse_elf_core(bytes, path)
+        if core_try is .Ok(core) {
+            if ledger.epoch == 0u64 { ledger.epoch = 1u64 }
+            ledger.arch.arch = core.arch
+            ledger.arch.endian = core.endian
+            if core.pac_data_mask is .Some(dm) { ledger.arch.pac_data_mask = .Some(dm); ledger.arch.has_pac = true }
+            if core.pac_insn_mask is .Some(im) { ledger.arch.pac_insn_mask = .Some(im); ledger.arch.has_pac = true }
+            for mr in core.regions { ledger.regions.push(mr.clone()) }
+            let reg_handles: Vec<str> = []
+            if !core.threads.is_empty() {
+                let t0 = core.threads[0].clone()
+                ledger.registers = .Some(t0.clone())
+                if t0.pc() is .Some(pc_v) {
+                    let _ = ledger.create_anchor(r"$pc", .RuntimeVa, pc_v, .ObservedRaw, "elf_core:NT_PRSTATUS", "", .Some("register"), .None)?
+                    reg_handles.push(r"$pc")
+                }
+                if t0.sp() is .Some(sp_v) {
+                    let _ = ledger.create_anchor(r"$sp", .RuntimeVa, sp_v, .ObservedRaw, "elf_core:NT_PRSTATUS", "", .Some("register"), .None)?
+                    reg_handles.push(r"$sp")
+                }
+            }
+            save_session(ledger, session_path)?
+            let resp = LoadResponse {
+                ok: true,
+                epoch: ledger.epoch,
+                path,
+                format: "elf-core",
+                module: mod_name,
+                build_uuid: "",
+                static_base: "0x0",
+                region_count: core.regions.len(),
+                ingested_handles: reg_handles,
+                nudges,
+            }
+            return encode_out(resp, compact)
+        }
+    }
+
     let parsed_mod: yastreb.ModuleInfo = if resolved_fmt == "elf" {
         yastreb.format.elf.parse_elf(bytes, mod_name, path)?
     } else if resolved_fmt == "macho" {
-        yastreb.format.macho.parse_macho(bytes, mod_name, path)?
+        match arch_opt {
+            .Some(ak) => yastreb.format.macho.parse_macho_for_arch(bytes, mod_name, path, .Some(ak))?,
+            .None => yastreb.format.macho.parse_macho(bytes, mod_name, path)?,
+        }
     } else if resolved_fmt == "pe" {
         yastreb.format.pe.parse_pe(bytes, mod_name, path)?
     } else if resolved_fmt == "json" {
@@ -966,10 +1151,8 @@ priv fn cmd_load(args: Vec<str>, session_path: str, compact: bool) -> str
         } else {
             m
         }
-    } else if resolved_fmt == "ips" || resolved_fmt == "vmmap" || resolved_fmt == "kallsyms" || resolved_fmt == "symbols" {
-        fail yastreb.YastrebError.unsupported("format '$resolved_fmt' parser hook ready for binary-parsers merge")
     } else {
-        fail yastreb.YastrebError.parse("unrecognized format '$resolved_fmt' for '$path' (pass --format elf|macho|pe|ips|maps|vmmap|kallsyms|symbols|json)")
+        fail yastreb.YastrebError.parse("unrecognized format '$resolved_fmt' for '$path' (pass --format elf|elf-core|macho|pe|ips|maps|vmmap|kallsyms|symbols|log|json)")
     }
 
     let loaded = ledger.load_module(parsed_mod)?
@@ -1127,7 +1310,9 @@ priv fn cmd_anchor(args: Vec<str>, session_path: str, compact: bool) -> str
                 note_str,
                 space_explicit,
             )?
-            let obs_anc = obs.to_anchor(ledger.target)
+            let obs_anc_raw = obs.to_anchor(ledger.target)
+            let cur_epoch = if ledger.epoch == 0u64 { 1u64 } else { ledger.epoch }
+            let obs_anc = yastreb.Anchor { epoch: cur_epoch, ..obs_anc_raw }
             let final_anchor = if perms_override is .Some(pm) {
                 yastreb.Anchor { perms: pm, ..obs_anc }
             } else {
@@ -1259,6 +1444,26 @@ priv fn cmd_anchor(args: Vec<str>, session_path: str, compact: bool) -> str
         let removed = match ledger.remove_anchor(handle) {
             .Some(a) => a,
             .None => fail yastreb.YastrebError.not_found("anchor '$handle' not found in ledger"),
+        }
+        // Also remove from persisted BlackboxEvidenceStore and recompute inferred regions so
+        // deleted observations never linger in `anchor clusters` or resurrect on next `observe`.
+        if ledger.blackbox_store is .Some(store) {
+            let kept_obs: Vec<yastreb.providers.blackbox.Observation> = []
+            for o in store.observations {
+                if o.handle != handle { kept_obs.push(o.clone()) }
+            }
+            let kept_anc: Vec<yastreb.Anchor> = []
+            for a in store.anchors {
+                if a.handle != handle { kept_anc.push(a.clone()) }
+            }
+            let updated_store = yastreb.providers.blackbox.BlackboxEvidenceStore {
+                observations: kept_obs,
+                anchors: kept_anc,
+                ..store.clone()
+            }
+            ledger.blackbox_store = .Some(updated_store)
+            let bb = blackbox_from_ledger(ledger)?
+            sync_blackbox_into_ledger(mut ledger, bb)?
         }
         save_session(ledger, session_path)?
         let resp = AnchorActionResponse {
@@ -1534,7 +1739,27 @@ priv fn try_read_live_bytes(
                     let read_res = try prov.read_bytes(space, addr, len)
                     match move read_res {
                         .Ok(bs) => .Some(move bs),
-                        .Err(_) => .None,
+                        .Err(_) => if len > 8u64 {
+                            let r8 = try prov.read_bytes(space, addr, 8u64)
+                            match move r8 {
+                                .Ok(bs8) => .Some(move bs8),
+                                .Err(_) => {
+                                    let r4 = try prov.read_bytes(space, addr, 4u64)
+                                    match move r4 {
+                                        .Ok(bs4) => .Some(move bs4),
+                                        .Err(_) => .None,
+                                    }
+                                }
+                            }
+                        } else if len > 4u64 {
+                            let r4 = try prov.read_bytes(space, addr, 4u64)
+                            match move r4 {
+                                .Ok(bs4) => .Some(move bs4),
+                                .Err(_) => .None,
+                            }
+                        } else {
+                            .None
+                        },
                     }
                 }
                 .Err(_) => .None,
@@ -1608,6 +1833,7 @@ priv fn cmd_convert(args: Vec<str>, session_path: str, compact: bool) -> str
     let module_opt: Option<str> = .None
     let want_live = false
     let peek_len: u64 = 16u64
+    let allow_hypothesis = false
 
     let i: u64 = 0u64
     let n = args.len()
@@ -1624,6 +1850,9 @@ priv fn cmd_convert(args: Vec<str>, session_path: str, compact: bool) -> str
             i += 2u64
         } else if a == "--live" {
             want_live = true
+            i += 1u64
+        } else if a == "--hypothesis" || a == "--allow-hypothesis" {
+            allow_hypothesis = true
             i += 1u64
         } else if a == "--len" && i + 1u64 < n {
             peek_len = yastreb.parse_u64_auto(args[i + 1u64])?
@@ -1679,6 +1908,13 @@ priv fn cmd_convert(args: Vec<str>, session_path: str, compact: bool) -> str
             .None => fail yastreb.YastrebError.invalid_argument("`convert` with a raw address requires --from <space>"),
         }
         raw_val = yastreb.parse_u64_auto(raw_input)?
+        if ledger.blackbox_mode && (raw_input.starts_with("0x") || raw_input.starts_with("0X")) && raw_val > yastreb.calc.BLACKBOX_LITERAL_THRESHOLD {
+            if !allow_hypothesis {
+                fail yastreb.YastrebError.ungrounded_blackbox_literal(raw_input)
+            }
+            base_conf = .Hypothesis
+            nudges.push("[WARN] Ungrounded blackbox literal $raw_input allowed via --hypothesis; confidence downgraded to hypothesis.")
+        }
         if from_space.is_virtual() {
             let norm = yastreb.normalize.normalize_pointer_with(raw_val, ledger.arch, ledger.normalize_options(.Code))
             canonical_val = norm.canonical_value
@@ -1768,17 +2004,22 @@ priv fn cmd_convert(args: Vec<str>, session_path: str, compact: bool) -> str
     }
 
     let combined_flags = yastreb.PointerFlags.union(ptr_flags, tr.pointer_flags)
-    let conf = if handle_opt is .Some(_) {
+    let conf = if handle_opt is .Some(_) || base_conf == .Hypothesis {
         yastreb.Confidence.min(base_conf, tr.confidence)
     } else {
         tr.confidence
     }
 
+    let raw_input_hex = if handle_opt is .Some(_) {
+        yastreb.format_hex_u64(raw_val)
+    } else {
+        raw_input
+    }
     let resp = ConvertResponse {
         ok: true,
         epoch: ledger.epoch,
         handle: handle_opt,
-        raw_input,
+        raw_input: raw_input_hex,
         canonical_value: yastreb.format_hex_u64(canonical_val),
         from_space,
         to_space,
@@ -1889,7 +2130,15 @@ priv fn cmd_calc(args: Vec<str>, session_path: str, compact: bool) -> str
             .None => "",
         }
         let saved_anc = ledger.create_anchor(h, save_sp, res.value_u64, res.confidence, "calc:${res.expression}", mod_hint, .None, .None)?
+        // Preserve originating `run` and `epoch` from `res` (critical in multi-run blackbox sessions).
+        let preserved_run: Option<str> = match res.run {
+            .Some(r) => .Some(r.clone()),
+            .None => saved_anc.run.clone(),
+        }
+        let preserved_epoch: u64 = res.epoch ?? ledger.epoch
         let with_flags = yastreb.Anchor {
+            epoch: preserved_epoch,
+            run: preserved_run,
             raw_value: match res.raw_value {
                 .Some(rv) => rv,
                 .None => saved_anc.raw_value,
@@ -1897,7 +2146,18 @@ priv fn cmd_calc(args: Vec<str>, session_path: str, compact: bool) -> str
             pointer_flags: yastreb.PointerFlags.union(saved_anc.pointer_flags, res.pointer_flags),
             ..saved_anc
         }
-        let _ = ledger.add_anchor(with_flags)?
+        let _ = ledger.add_anchor(with_flags.clone())?
+        if ledger.blackbox_store is .Some(store) {
+            let next_anchors: Vec<yastreb.Anchor> = []
+            for a in store.anchors {
+                if a.handle != with_flags.handle { next_anchors.push(a.clone()) }
+            }
+            next_anchors.push(with_flags)
+            ledger.blackbox_store = .Some(yastreb.providers.blackbox.BlackboxEvidenceStore {
+                anchors: next_anchors,
+                ..store.clone()
+            })
+        }
         save_session(ledger, session_path)?
         saved_opt = .Some(h)
     }
@@ -2043,21 +2303,43 @@ priv fn cmd_verify(args: Vec<str>, session_path: str, compact: bool) -> str
         checks.push(yastreb.VerifyCheck { name: "epoch_current", passed: true, detail: "ok (epoch ${ledger.epoch})" })
     }
 
-    // Live provider classification when connected, falling back to ledger snapshot.
-    let cls: yastreb.AddressClassification = if (want_live || ledger.provider is .Some(_)) && ledger.provider is .Some(cfg) {
-        let opened = try yastreb.open_provider(cfg)
-        match move opened {
-            .Ok(prov) => {
-                let c_res = try prov.classify_address(space, canonical_val)
-                match c_res {
-                    .Ok(c) => c,
-                    .Err(_) => yastreb.classify_address_from_data(space, canonical_val, ledger.regions, ledger.modules),
+    // Classify address:
+    // - Blackbox mode verifies against persisted `ledger.regions` (`anon_region_N`) & `ledger.modules`.
+    // - Mock/rebased sessions prefer updated `ledger.regions` & `ledger.modules` (falling back to provider).
+    // - Live providers (Linux/QEMU/iOS) query the live provider first, falling back to `ledger` if needed.
+    let ledger_cls = yastreb.classify_address_from_data(space, canonical_val, ledger.regions, ledger.modules)
+    let cls: yastreb.AddressClassification = if ledger.blackbox_mode {
+        ledger_cls
+    } else if ledger.provider is .Some(cfg) {
+        if cfg.kind == .Blackbox {
+            ledger_cls
+        } else if cfg.kind == .Mock {
+            if ledger_cls.mapped {
+                ledger_cls
+            } else {
+                let opened = try yastreb.open_provider(cfg)
+                match move opened {
+                    .Ok(prov) => match (try prov.classify_address(space, canonical_val)) {
+                        .Ok(c) => c,
+                        .Err(_) => ledger_cls,
+                    },
+                    .Err(_) => ledger_cls,
                 }
             }
-            .Err(_) => yastreb.classify_address_from_data(space, canonical_val, ledger.regions, ledger.modules),
+        } else if want_live || space.is_live() {
+            let opened = try yastreb.open_provider(cfg)
+            match move opened {
+                .Ok(prov) => match (try prov.classify_address(space, canonical_val)) {
+                    .Ok(c) => if c.mapped || !ledger_cls.mapped { c } else { ledger_cls },
+                    .Err(_) => ledger_cls,
+                },
+                .Err(_) => ledger_cls,
+            }
+        } else {
+            ledger_cls
         }
     } else {
-        yastreb.classify_address_from_data(space, canonical_val, ledger.regions, ledger.modules)
+        ledger_cls
     }
 
     let mod_name = match cls.module {
@@ -2087,8 +2369,8 @@ priv fn cmd_verify(args: Vec<str>, session_path: str, compact: bool) -> str
         }
     }
 
-    // Platform page-alignment check on active ASLR slide.
-    let page_sz = yastreb.normalize.platform_page_size(ledger.arch, .None)
+    // Platform page-alignment check on active ASLR slide (honoring `--page-size` override!).
+    let page_sz = ledger.effective_page_size(.None)
     if mod_slide is .Some(sl) {
         let aligned = yastreb.normalize.is_slide_aligned(sl, page_sz)
         checks.push(yastreb.VerifyCheck {
@@ -2187,11 +2469,16 @@ priv fn cmd_verify(args: Vec<str>, session_path: str, compact: bool) -> str
         if !chk.passed { all_ok = false }
     }
 
+    let raw_input_hex = if handle_opt is .Some(_) {
+        yastreb.format_hex_u64(raw_val)
+    } else {
+        raw_input
+    }
     let report = yastreb.VerifyReport {
         ok: all_ok,
         epoch: ledger.epoch,
         handle: handle_opt,
-        raw_input,
+        raw_input: raw_input_hex,
         canonical_value: yastreb.format_hex_u64(canonical_val),
         space,
         confidence,

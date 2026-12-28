@@ -208,6 +208,16 @@ pub fn Ledger.normalize_options(l: Ledger, purpose: yastreb.normalize.PointerPur
     }
 }
 
+/// Resolves the effective page/slide alignment size for `l` (honoring explicit override ->
+/// `provider.page_size_override` -> platform default).
+pub fn Ledger.effective_page_size(l: Ledger, extra_override: Option<u64>) -> u64 {
+    let ov: Option<u64> = match extra_override {
+        .Some(ps) => .Some(ps),
+        .None => provider_page_size_override(l),
+    }
+    yastreb.normalize.platform_page_size(l.arch, ov)
+}
+
 // ---------------------------------------------------------------------------
 // Monotonic Epoch Management & Snapshot Synchronization
 // ---------------------------------------------------------------------------
@@ -377,35 +387,44 @@ pub fn Ledger.apply_snapshot(mut l: Ledger, snap: yastreb.SnapshotRecord) -> Syn
     let nudges: Vec<str> = []
 
     if snap.registers is .Some(regs) {
+        // QEMU registers live in guest virtual space (`gva`); offline `.ips` registers are `ObservedRaw`.
+        let reg_space: yastreb.AddressSpace = if snap.provider_kind == "qemu" { .Gva } else { .RuntimeVa }
+        let is_offline_ips = match l.provider {
+            .Some(cfg) => cfg.provider_alias == .Some("ios-ips") || cfg.target.starts_with("ios-ips:"),
+            .None => snap.target.starts_with("ios-ips:"),
+        }
+        let all_non_live = !snap.regions.is_empty() && !any_verified_live_region(snap.regions)
+        let reg_conf: yastreb.Confidence = if is_offline_ips || all_non_live { .ObservedRaw } else { .VerifiedLive }
+
         if regs.pc() is .Some(pc_val) {
-            let ns = register_live_reg_anchor(mut l, r"$pc", pc_val, .Code, "sync:register:pc")?
+            let ns = register_live_reg_anchor(mut l, r"$pc", pc_val, reg_space, reg_conf, .Code, "sync:register:pc")?
             registered_anchors.push(r"$pc")
             for n in ns { nudges.push(n.clone()) }
             if l.arch.arch == .X8664 {
-                let _ = register_live_reg_anchor(mut l, r"$rip", pc_val, .Code, "sync:register:rip")?
+                let _ = register_live_reg_anchor(mut l, r"$rip", pc_val, reg_space, reg_conf, .Code, "sync:register:rip")?
                 registered_anchors.push(r"$rip")
             }
         }
         if regs.sp() is .Some(sp_val) {
-            let ns = register_live_reg_anchor(mut l, r"$sp", sp_val, .Data, "sync:register:sp")?
+            let ns = register_live_reg_anchor(mut l, r"$sp", sp_val, reg_space, reg_conf, .Data, "sync:register:sp")?
             registered_anchors.push(r"$sp")
             for n in ns { nudges.push(n.clone()) }
             if l.arch.arch == .X8664 {
-                let _ = register_live_reg_anchor(mut l, r"$rsp", sp_val, .Data, "sync:register:rsp")?
+                let _ = register_live_reg_anchor(mut l, r"$rsp", sp_val, reg_space, reg_conf, .Data, "sync:register:rsp")?
                 registered_anchors.push(r"$rsp")
             }
         }
         if regs.fp() is .Some(fp_val) {
-            let ns = register_live_reg_anchor(mut l, r"$fp", fp_val, .Data, "sync:register:fp")?
+            let ns = register_live_reg_anchor(mut l, r"$fp", fp_val, reg_space, reg_conf, .Data, "sync:register:fp")?
             registered_anchors.push(r"$fp")
             for n in ns { nudges.push(n.clone()) }
             if l.arch.arch == .X8664 {
-                let _ = register_live_reg_anchor(mut l, r"$rbp", fp_val, .Data, "sync:register:rbp")?
+                let _ = register_live_reg_anchor(mut l, r"$rbp", fp_val, reg_space, reg_conf, .Data, "sync:register:rbp")?
                 registered_anchors.push(r"$rbp")
             }
         }
         if regs.lr() is .Some(lr_val) {
-            let ns = register_live_reg_anchor(mut l, r"$lr", lr_val, .Code, "sync:register:lr")?
+            let ns = register_live_reg_anchor(mut l, r"$lr", lr_val, reg_space, reg_conf, .Code, "sync:register:lr")?
             registered_anchors.push(r"$lr")
             for n in ns { nudges.push(n.clone()) }
         }
@@ -425,15 +444,24 @@ pub fn Ledger.apply_snapshot(mut l: Ledger, snap: yastreb.SnapshotRecord) -> Syn
     }
 }
 
+priv fn any_verified_live_region(regions: Vec<yastreb.MemoryRegion>) -> bool {
+    for mr in regions {
+        if mr.confidence == .VerifiedLive { return true }
+    }
+    false
+}
+
 priv fn register_live_reg_anchor(
     mut l: Ledger,
     handle: str,
     raw_val: u64,
+    space: yastreb.AddressSpace,
+    confidence: yastreb.Confidence,
     purpose: yastreb.normalize.PointerPurpose,
     provenance: str,
 ) -> Vec<str> fails { yastreb.YastrebError } {
     let norm = yastreb.normalize.normalize_pointer_with(raw_val, l.arch, l.normalize_options(purpose))
-    let cls = yastreb.classify_address_from_data(.RuntimeVa, norm.canonical_value, l.regions, l.modules)
+    let cls = yastreb.classify_address_from_data(space, norm.canonical_value, l.regions, l.modules)
     let mod_name = match cls.module {
         .Some(m) => m,
         .None => "",
@@ -450,11 +478,11 @@ priv fn register_live_reg_anchor(
         handle: handle.clone(),
         target: l.target.clone(),
         epoch: l.epoch,
-        space: .RuntimeVa,
+        space,
         raw_value: raw_val,
         canonical_value: norm.canonical_value,
         pointer_flags: norm.flags,
-        confidence: .VerifiedLive,
+        confidence,
         provenance: provenance.clone(),
         module: mod_name,
         build_uuid,
@@ -707,6 +735,41 @@ pub fn Ledger.rebase_module(mut l: Ledger, req: RebaseRequest) -> RebaseOutcome 
         runtime_base: .Some(new_runtime_base),
         slide: .Some(new_slide),
         ..mod_info.clone()
+    }
+
+    // Shift existing runtime regions belonging to this module by (new_slide - old_slide),
+    // or synthesize mapped regions from module segments when none existed yet.
+    let shifted_region_count: u64 = 0u64
+    if old_slide is .Some(prev_sl) {
+        let delta_slide = new_slide - prev_sl
+        for ri in 0u64..l.regions.len() {
+            let r = l.regions[ri].clone()
+            if r.space == .RuntimeVa && r.module == .Some(mod_info.name.clone()) {
+                let ns = checked_add_signed(r.start, delta_slide, "shift region start on rebase")?
+                let ne = checked_add_signed(r.end, delta_slide, "shift region end on rebase")?
+                l.regions[ri] = yastreb.MemoryRegion { start: ns, end: ne, ..move r }
+                shifted_region_count += 1u64
+            }
+        }
+    }
+    if shifted_region_count == 0u64 && !mod_info.segments.is_empty() {
+        for seg in mod_info.segments {
+            if seg.mem_size == 0u64 { continue }
+            let rs = checked_add_signed(seg.static_va, new_slide, "rebase segment start")?
+            let re = rs.wrapping_add(seg.mem_size)
+            if re > rs {
+                l.regions.push(yastreb.MemoryRegion {
+                    start: rs,
+                    end: re,
+                    space: .RuntimeVa,
+                    perms: seg.perms.clone(),
+                    file_offset: seg.file_offset,
+                    module: .Some(mod_info.name.clone()),
+                    segment: .Some(seg.name.clone()),
+                    confidence: mod_info.confidence,
+                })
+            }
+        }
     }
 
     let rebased_handles: Vec<str> = []

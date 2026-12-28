@@ -508,6 +508,13 @@ pub fn MockProvider.default_arm64e_ios() -> MockProvider {
                 is_function: true,
                 section: .Some("__text"),
             },
+            SymbolInfo {
+                name: "_objc_msgSend",
+                static_va: 0x0000_0001_0000_4100u64,
+                size: 0x40u64,
+                is_function: true,
+                section: .Some("__text"),
+            },
         ],
         confidence: .VerifiedLive,
     }
@@ -532,8 +539,20 @@ pub fn MockProvider.default_arm64e_ios() -> MockProvider {
         segment: .Some("__DATA"),
         confidence: .VerifiedLive,
     })
-    // ARM64 prologue: `stp x29, x30, [sp, #-0x10]!` (fd 7b bf a9) + `ret` (c0 03 5f d6)
-    p.write_memory(.RuntimeVa, 0x0000_0001_0420_4000u64, [0xfdu8, 0x7bu8, 0xbfu8, 0xa9u8, 0xc0u8, 0x03u8, 0x5fu8, 0xd6u8])
+    // ARM64 prologue: `stp x29, x30, [sp, #-0x10]!` (fd 7b bf a9), `ret` (c0 03 5f d6), `nop`, `nop` (16 bytes)
+    p.write_memory(.RuntimeVa, 0x0000_0001_0420_4000u64, [
+        0xfdu8, 0x7bu8, 0xbfu8, 0xa9u8,
+        0xc0u8, 0x03u8, 0x5fu8, 0xd6u8,
+        0x1fu8, 0x20u8, 0x03u8, 0xd5u8,
+        0x1fu8, 0x20u8, 0x03u8, 0xd5u8,
+    ])
+    // Spec `_objc_msgSend` bytes: `cmp x1, #0` (3f 00 00 f1), `b.le #0x2c` (6d 01 00 54), `ret`, `nop` (16 bytes)
+    p.write_memory(.RuntimeVa, 0x0000_0001_0420_4100u64, [
+        0x3fu8, 0x00u8, 0x00u8, 0xf1u8,
+        0x6du8, 0x01u8, 0x00u8, 0x54u8,
+        0xc0u8, 0x03u8, 0x5fu8, 0xd6u8,
+        0x1fu8, 0x20u8, 0x03u8, 0xd5u8,
+    ])
     p.set_register("pc", 0x0000_0001_0420_4000u64)
     p.set_register("sp", 0x0000_0001_6fce_b000u64)
     p.set_register("x0", 0x0000_0001_0428_0010u64)
@@ -605,8 +624,13 @@ pub fn MockProvider.default_x86_64_linux() -> MockProvider {
         segment: .Some("PT_LOAD[0]"),
         confidence: .VerifiedLive,
     })
-    // x86_64 prologue: `endbr64; push rbp; mov rbp, rsp; ret`
-    p.write_memory(.RuntimeVa, 0x0000_5555_5555_5000u64, [0xf3u8, 0x0fu8, 0x1eu8, 0xfau8, 0x55u8, 0x48u8, 0x89u8, 0xe5u8, 0xc3u8])
+    // x86_64 prologue: `endbr64; push rbp; mov rbp, rsp; ret` + NOP padding (16 bytes)
+    p.write_memory(.RuntimeVa, 0x0000_5555_5555_5000u64, [
+        0xf3u8, 0x0fu8, 0x1eu8, 0xfau8,
+        0x55u8, 0x48u8, 0x89u8, 0xe5u8,
+        0xc3u8, 0x90u8, 0x90u8, 0x90u8,
+        0x90u8, 0x90u8, 0x90u8, 0x90u8,
+    ])
     p.set_register("rip", 0x0000_5555_5555_5000u64)
     p.set_register("rsp", 0x0000_7fff_ffff_e000u64)
     move p
@@ -637,9 +661,11 @@ pub fn MockProvider.read_bytes_mem(p: MockProvider, space: AddressSpace, addr: u
     for blk in p.blocks {
         if blk.space == space && addr >= blk.start {
             let off = addr - blk.start
-            if off < blk.data.len() && (blk.data.len() - off) >= len {
-                let out: Vec<u8> = Vec.with_capacity<u8>(len)
-                for i in 0u64..len {
+            if off < blk.data.len() {
+                let avail = blk.data.len() - off
+                let take = std.num.min<u64>(len, avail)
+                let out: Vec<u8> = Vec.with_capacity<u8>(take)
+                for i in 0u64..take {
                     out.push(blk.data[off + i])
                 }
                 return move out

@@ -511,3 +511,187 @@ test "CLI QEMU end-to-end over loopback QMP: info mtree RAM vs MMIO, gva->gpa->h
         }
     }
 }
+
+priv fn build_min_elf64_with_build_id() -> Vec<u8> {
+    // Minimal valid 64-bit LE ELF executable with 1 PT_LOAD + 1 PT_NOTE (.note.gnu.build-id)
+    let buf = std.bytes.Bytes.with_capacity(0x300u64)
+    for _ in 0u64..0x300u64 { buf.push_byte(0u8) }
+    let bs = std.bytes.Bytes.into_vec(move buf)
+    // e_ident: \x7fELF, ELFCLASS64(2), ELFDATA2LSB(1), EV_CURRENT(1)
+    bs[0] = 0x7fu8; bs[1] = 'E'; bs[2] = 'L'; bs[3] = 'F'
+    bs[4] = 2u8; bs[5] = 1u8; bs[6] = 1u8
+    // e_type = ET_DYN(3), e_machine = EM_X86_64(62), e_version = 1
+    bs[16] = 3u8; bs[18] = 62u8; bs[20] = 1u8
+    // e_phoff = 64 (0x40), e_ehsize = 64, e_phentsize = 56 (0x38), e_phnum = 2
+    bs[32] = 0x40u8; bs[52] = 64u8; bs[54] = 56u8; bs[56] = 2u8
+    // PHDR[0]: PT_LOAD (1) at offset 0x40: flags=PF_R|PF_X(5), off=0, vaddr=0, paddr=0, filesz=0x300, memsz=0x300, align=0x1000
+    bs[0x40] = 1u8; bs[0x44] = 5u8
+    bs[0x60] = 0x00u8; bs[0x61] = 0x03u8 // p_filesz = 0x300
+    bs[0x68] = 0x00u8; bs[0x69] = 0x03u8 // p_memsz = 0x300
+    bs[0x70] = 0x00u8; bs[0x71] = 0x10u8 // p_align = 0x1000
+    // PHDR[1]: PT_NOTE (4) at offset 0x78: flags=PF_R(4), off=0x100, vaddr=0x100, filesz=0x20, memsz=0x20, align=4
+    bs[0x78] = 4u8; bs[0x7c] = 4u8
+    bs[0x80] = 0x00u8; bs[0x81] = 0x01u8 // p_offset = 0x100
+    bs[0x88] = 0x00u8; bs[0x89] = 0x01u8 // p_vaddr = 0x100
+    bs[0x98] = 0x20u8 // p_filesz = 0x20
+    bs[0xa0] = 0x20u8 // p_memsz = 0x20
+    bs[0xa8] = 4u8    // p_align = 4
+    // GNU build-id note at 0x100: namesz=4 ("GNU\0"), descsz=16, type=3 (NT_GNU_BUILD_ID)
+    bs[0x100] = 4u8; bs[0x104] = 16u8; bs[0x108] = 3u8
+    bs[0x10c] = 'G'; bs[0x10d] = 'N'; bs[0x10e] = 'U'; bs[0x10f] = 0u8
+    for k in 0u64..16u64 { bs[0x110u64 + k] = (0xa0u64 + k).to_u8() }
+    move bs
+}
+
+test "CLI integrates binary-parsers (ELF, vmmap, kallsyms) and AArch64/x86_64 disassembly in verify" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("yastreb-cli-fmt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sess = std.path.join(dir.path(), "fmt.json")
+
+        // 1. Default --len 16 verify on mock:ios decodes both `_dyld_target_fn` and `_objc_msgSend` (`cmp x1, #0`)!
+        let c = yastreb.cli.execute(["--session", sess.clone(), "connect", "--provider", "mock", "--uri", "mock:ios"])
+        assert c.exit_code == 0u8
+
+        let v_fn = yastreb.cli.execute(["--session", sess.clone(), "verify", "0x8042000104204100", "--live"])
+        assert v_fn.exit_code == 0u8
+        let vf_rep: yastreb.VerifyReport = yastreb.decode_json(v_fn.stdout)?
+        assert vf_rep.ok
+            && vf_rep.canonical_value == "0x104204100"
+            && vf_rep.context.symbol == .Some("_objc_msgSend")
+            && vf_rep.context.live_bytes == .Some("3f0000f16d010054c0035fd61f2003d5")
+            && vf_rep.context.insn == .Some("cmp x1, #0")
+
+        // 2. Load real synthetic ELF64 binary + kallsyms + vmmap files via `yastreb load`
+        let elf_path = std.path.join(dir.path(), "sample.elf")
+        std.sys.Fs.write(elf_path, build_min_elf64_with_build_id())?
+        let l_elf = yastreb.cli.execute(["--session", sess.clone(), "load", elf_path, "--name", "sample_elf"])
+        assert l_elf.exit_code == 0u8
+        let le_resp: yastreb.cli.LoadResponse = yastreb.decode_json(l_elf.stdout)?
+        assert le_resp.ok && le_resp.format == "elf" && le_resp.build_uuid == "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
+
+        let ksym_path = std.path.join(dir.path(), "kallsyms")
+        std.sys.write_text(ksym_path, "ffffffff81001000 T sys_read\nffffffff81002000 T sys_write\n")?
+        let l_ksym = yastreb.cli.execute(["--session", sess.clone(), "load", ksym_path, "--format", "kallsyms", "--name", "vmlinux"])
+        assert l_ksym.exit_code == 0u8
+        let lk_resp: yastreb.cli.LoadResponse = yastreb.decode_json(l_ksym.stdout)?
+        assert lk_resp.ok && lk_resp.symbol_count == 2u64
+
+        let vmmap_path = std.path.join(dir.path(), "proc.vmmap")
+        std.sys.write_text(vmmap_path, "__TEXT  0000000104200000-0000000104280000 [ 512K 512K 0K 0K] r-x/r-x SM=COW /usr/bin/app\n")?
+        let l_vm = yastreb.cli.execute(["--session", sess.clone(), "load", vmmap_path, "--format", "vmmap"])
+        assert l_vm.exit_code == 0u8
+        let lv_resp: yastreb.cli.LoadResponse = yastreb.decode_json(l_vm.stdout)?
+        assert lv_resp.ok && lv_resp.region_count == 1u64
+    }
+}
+
+test "verifier Part 1 P1/P2 regressions: blackbox run-2 verify/show/delete/sync/convert, post-rebase verify, page-size override, raw_input hex" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("yastreb-cli-reg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // --- A. Blackbox P1 #1, #2, #3, #6 & P2 #3 ---
+        let bb_sess = std.path.join(dir.path(), "bb_reg.json")
+        let _ = yastreb.cli.execute(["--session", bb_sess.clone(), "connect", "--provider", "blackbox"])
+        let _ = yastreb.cli.execute(["--session", bb_sess.clone(), "anchor", "observe", "@obs_1", "0x7f8a1240c830", "--tag", "crash_pc", "--run", "1"])
+        let _ = yastreb.cli.execute(["--session", bb_sess.clone(), "anchor", "observe", "@obs_2", "0x7f8a12400140", "--tag", "base_ptr", "--run", "1"])
+        let _ = yastreb.cli.execute(["--session", bb_sess.clone(), "anchor", "observe", "@obs_3", "0x7f910420c830", "--tag", "crash_pc", "--run", "2"])
+
+        // P1 #1: run-2 handle works in `anchor show` AND `verify` (no spurious STALE_EPOCH_ERROR)!
+        let sh3 = yastreb.cli.execute(["--session", bb_sess.clone(), "anchor", "show", "@obs_3"])
+        assert sh3.exit_code == 0u8
+        let v3 = yastreb.cli.execute(["--session", bb_sess.clone(), "verify", "@obs_3"])
+        assert v3.exit_code == 0u8
+        let v3_rep: yastreb.VerifyReport = yastreb.decode_json(v3.stdout)?
+        assert v3_rep.ok && v3_rep.handle == .Some("@obs_3") && v3_rep.raw_input == "0x7f910420c830"
+
+        // P1 #2: `calc "@obs_1 + 0x20" --save @derived_r1` preserves run="1" even though active_run="2"!
+        let c_save = yastreb.cli.execute(["--session", bb_sess.clone(), "calc", "@obs_1 + 0x20", "--save", "@derived_r1"])
+        assert c_save.exit_code == 0u8
+        let d_same = yastreb.cli.execute(["--session", bb_sess.clone(), "calc", "@derived_r1 - @obs_1"])
+        assert d_same.exit_code == 0u8
+        let ds_resp: yastreb.cli.CalcCommandResponse = yastreb.decode_json(d_same.stdout)?
+        assert ds_resp.value_i64 == 0x20i64
+        let d_cross = yastreb.cli.execute(["--session", bb_sess.clone(), "calc", "@derived_r1 - @obs_3"])
+        assert d_cross.exit_code == 3u8
+        let dc_err: yastreb.ErrorResponse = yastreb.decode_json(d_cross.stdout)?
+        assert dc_err.error.code == .EpochMismatchError
+
+        // P1 #3: `sync` in blackbox mode preserves inferred regions (doesn't wipe to 0)!
+        let bb_sync = yastreb.cli.execute(["--session", bb_sess.clone(), "sync"])
+        assert bb_sync.exit_code == 0u8
+        let bs_resp: yastreb.cli.SyncResponse = yastreb.decode_json(bb_sync.stdout)?
+        assert bs_resp.region_count >= 2u64
+
+        // P1 #6: `anchor delete @obs_2` removes it from blackbox_store & clusters and never resurrects!
+        let del2 = yastreb.cli.execute(["--session", bb_sess.clone(), "anchor", "delete", "@obs_2"])
+        assert del2.exit_code == 0u8
+        let cls_after = yastreb.cli.execute(["--session", bb_sess.clone(), "anchor", "clusters"])
+        assert cls_after.exit_code == 0u8 && !cls_after.stdout.contains("@obs_2")
+        let _ = yastreb.cli.execute(["--session", bb_sess.clone(), "anchor", "observe", "@obs_4", "0x7f910420d000", "--tag", "extra", "--run", "2"])
+        let list_after = yastreb.cli.execute(["--session", bb_sess.clone(), "anchor", "list"])
+        assert list_after.exit_code == 0u8 && !list_after.stdout.contains("@obs_2")
+
+        // P2 #3: `convert` in blackbox mode blocks raw hex > 0x1000 with UNGROUNDED_BLACKBOX_LITERAL!
+        let conv_blk = yastreb.cli.execute(["--session", bb_sess.clone(), "convert", "0x7f8a1240c830", "--from", "runtime_va", "--to", "static_va"])
+        assert conv_blk.exit_code == 4u8
+        let cb_err: yastreb.ErrorResponse = yastreb.decode_json(conv_blk.stdout)?
+        assert cb_err.error.code == .UngroundedBlackboxLiteral
+
+        // --- B. Post-`rebase` verify (P1 #3), `--page-size` override (P1 #9), `raw_input` hex (P2 #1) ---
+        let ios_sess = std.path.join(dir.path(), "ios_reg.json")
+        let _ = yastreb.cli.execute(["--session", ios_sess.clone(), "connect", "--provider", "mock", "--uri", "mock:ios", "--page-size", "0x1000"])
+        let _ = yastreb.cli.execute(["--session", ios_sess.clone(), "anchor", "define", "@fn", "0x8042000104204000", "--module", "SpringBoard"])
+
+        // P2 #1 & P1 #9: `raw_input` is hex `"0x8042000104204000"` and check is `page_4k_aligned`!
+        let v_pre = yastreb.cli.execute(["--session", ios_sess.clone(), "verify", "@fn"])
+        assert v_pre.exit_code == 0u8
+        let vp_rep: yastreb.VerifyReport = yastreb.decode_json(v_pre.stdout)?
+        assert vp_rep.ok && vp_rep.handle == .Some("@fn") && vp_rep.raw_input == "0x8042000104204000"
+        let saw_4k = false
+        for chk in vp_rep.checks {
+            if chk.name == "page_4k_aligned" && chk.passed { saw_4k = true }
+        }
+        assert saw_4k
+
+        // P1 #3: Rebase shifts `ledger.regions` so post-`rebase` `verify @fn` succeeds (`ok: true`)!
+        let rb = yastreb.cli.execute(["--session", ios_sess.clone(), "rebase", "--module", "SpringBoard", "--slide", "0x05004000"])
+        assert rb.exit_code == 0u8
+        let v_post = yastreb.cli.execute(["--session", ios_sess.clone(), "verify", "@fn"])
+        assert v_post.exit_code == 0u8
+        let vpost_rep: yastreb.VerifyReport = yastreb.decode_json(v_post.stdout)?
+        assert vpost_rep.ok && vpost_rep.canonical_value == "0x105008000" && vpost_rep.context.segment == .Some("__TEXT")
+
+        // --- C. Offline .ips register confidence is ObservedRaw (P2 #2) & QEMU register space is Gva (P1 #4) ---
+        let qemu_snap = yastreb.SnapshotRecord {
+            epoch: 0u64,
+            target: "qemu:test",
+            provider_kind: "qemu",
+            arch: yastreb.ArchMeta.aarch64_qemu(),
+            identity: yastreb.TargetIdentity { target: "qemu:test", provider_kind: "qemu", os: "qemu-guest", arch: .Arm64 },
+            registers: .Some(yastreb.RegisterSet {
+                arch: .Arm64,
+                regs: [yastreb.RegisterEntry { name: "pc", value: 0xffff_8000_0800_1000u64 }],
+            }),
+        }
+        let ql = yastreb.ledger.Ledger.new("qemu:test")
+        let _ = ql.apply_snapshot(qemu_snap)?
+        assert ql.resolve_anchor(r"$pc", true)?.space == .Gva
+
+        let ips_snap = yastreb.SnapshotRecord {
+            epoch: 0u64,
+            target: "ios-ips:/tmp/crash.ips",
+            provider_kind: "ios",
+            arch: yastreb.ArchMeta.arm64e_ios(),
+            identity: yastreb.TargetIdentity { target: "ios-ips:/tmp/crash.ips", provider_kind: "ios", os: "ios", arch: .Arm64e },
+            registers: .Some(yastreb.RegisterSet {
+                arch: .Arm64e,
+                regs: [yastreb.RegisterEntry { name: "pc", value: 0x0000_0001_8a21_44b0u64 }],
+            }),
+        }
+        let il = yastreb.ledger.Ledger.new("ios-ips:/tmp/crash.ips")
+        let _ = il.apply_snapshot(ips_snap)?
+        assert il.resolve_anchor(r"$pc", true)?.confidence == .ObservedRaw
+    }
+}

@@ -376,11 +376,10 @@ priv fn eval_unary(
             let _ = st.advance()
             let inner = eval_unary(mut st, ledger, opts)?
             match inner {
-                .Addr { space, .. } => fail yastreb.YastrebError.space_mismatch(
-                    "scalar",
-                    space.as_str(),
-                    "cannot negate an address (unary '-' applies only to scalars)",
-                ),
+                .Addr { space, .. } => fail yastreb.YastrebError.new(
+                    .SpaceMismatchError,
+                    "dimensional error: cannot negate an address in space ${space.as_str()} (unary '-' applies only to scalars)",
+                ).with_hint("negate a scalar offset instead of an address"),
                 .Scalar { signed_value, unsigned_raw, confidence, is_literal } => {
                     match unsigned_raw {
                         .Some(u) => {
@@ -439,7 +438,7 @@ priv fn eval_primary(
                 if !opts.allow_hypothesis {
                     fail yastreb.YastrebError.ungrounded_blackbox_literal(raw)
                 }
-                st.nudges.push("[WARN] Ungrounded blackbox literal $raw allowed via --allow-hypothesis; confidence downgraded to hypothesis.")
+                st.nudges.push("[WARN] Ungrounded blackbox literal $raw allowed via --hypothesis; confidence downgraded to hypothesis.")
                 .Hypothesis
             } else if is_hex && value > BLACKBOX_LITERAL_THRESHOLD {
                 .ObservedRaw
@@ -468,11 +467,10 @@ priv fn eval_primary(
 priv fn combine_add(lhs: DimVal, rhs: DimVal) -> DimVal fails { yastreb.YastrebError } {
     match (lhs, rhs) {
         (.Addr { space: s1, .. }, .Addr { space: s2, .. }) => {
-            fail yastreb.YastrebError.space_mismatch(
-                "scalar",
-                "${s1.as_str()} + ${s2.as_str()}",
-                "dimensional error: cannot add two addresses (addr + addr is undefined)",
-            )
+            fail yastreb.YastrebError.new(
+                .SpaceMismatchError,
+                "dimensional error: cannot add two addresses (${s1.as_str()} + ${s2.as_str()} is undefined)",
+            ).with_hint("add a scalar offset to an address, or subtract two addresses in the same space (`@a - @b`)")
         }
         (.Addr { value, raw_value: _, space, epoch, run, confidence, pointer_flags, module, handle },
          .Scalar { signed_value, unsigned_raw, confidence: sc, is_literal: _ }) => {
@@ -568,11 +566,10 @@ priv fn combine_sub(lhs: DimVal, rhs: DimVal) -> DimVal fails { yastreb.YastrebE
             }
         }
         (.Scalar { .. }, .Addr { space, .. }) => {
-            fail yastreb.YastrebError.space_mismatch(
-                "scalar",
-                space.as_str(),
-                "dimensional error: cannot subtract an address from a scalar",
-            )
+            fail yastreb.YastrebError.new(
+                .SpaceMismatchError,
+                "dimensional error: cannot subtract an address (${space.as_str()}) from a scalar",
+            ).with_hint("write `@handle - offset` or subtract two addresses in the same space (`@a - @b`)")
         }
         (.Scalar { signed_value: a, unsigned_raw: ua, confidence: ca, is_literal: la },
          .Scalar { signed_value: b, unsigned_raw: ub, confidence: cb, is_literal: lb }) => {
@@ -602,11 +599,10 @@ priv fn combine_mul(lhs: DimVal, rhs: DimVal) -> DimVal fails { yastreb.YastrebE
             }
         }
         (.Addr { space, .. }, _) | (_, .Addr { space, .. }) => {
-            fail yastreb.YastrebError.space_mismatch(
-                "scalar",
-                space.as_str(),
-                "dimensional error: cannot multiply an address",
-            )
+            fail yastreb.YastrebError.new(
+                .SpaceMismatchError,
+                "dimensional error: cannot multiply an address in space ${space.as_str()}",
+            ).with_hint("multiply scalar offsets only, e.g. `@base + (index * 8)`")
         }
     }
 }
