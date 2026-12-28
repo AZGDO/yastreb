@@ -1,11 +1,646 @@
-/// Pure-Blood PE32/PE32+ binary parser (sections, ImageBase, CodeView PDB GUID+Age, exports).
-/// Wave 2 owner implements full bounds-checked parsing into `yastreb.ModuleInfo`.
+/// Pure-Blood PE32 & PE32+ binary parser:
+/// - DOS header (`MZ`, `e_lfanew`), `PE\0\0` signature, COFF header, Optional Header (`ImageBase`, `SectionAlignment`, `SizeOfImage`)
+/// - Section Table (`VirtualAddress`, `VirtualSize`, `PointerToRawData`, `SizeOfRawData`, `rwx` permissions)
+/// - Export Directory (`IMAGE_EXPORT_DIRECTORY`) & CodeView RSDS Debug Directory (PDB GUID + age -> `build_uuid`)
+/// - Windows 64KB (`0x10000`) rebase alignment metadata and bidirectional `file <-> rva <-> static_va` conversion
 namespace yastreb.format.pe
+
+// ---------------------------------------------------------------------------
+// PE Constants
+// ---------------------------------------------------------------------------
+
+pub const PE32_MAGIC: u16 = 0x010bu16
+pub const PE32_PLUS_MAGIC: u16 = 0x020bu16
+
+pub const IMAGE_FILE_MACHINE_I386: u16 = 0x014cu16
+pub const IMAGE_FILE_MACHINE_ARM: u16 = 0x01c0u16
+pub const IMAGE_FILE_MACHINE_ARMNT: u16 = 0x01c4u16
+pub const IMAGE_FILE_MACHINE_RISCV64: u16 = 0x5064u16
+pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664u16
+pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64u16
+
+pub const IMAGE_FILE_DLL: u16 = 0x2000u16
+pub const IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE: u16 = 0x0040u16
+
+pub const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000u32
+pub const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000u32
+pub const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000u32
+
+pub const IMAGE_DIRECTORY_ENTRY_EXPORT: u64 = 0u64
+pub const IMAGE_DIRECTORY_ENTRY_DEBUG: u64 = 6u64
+pub const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2u32
+
+/// Standard Windows PE relocation/rebase allocation granularity (64KB).
+pub const PE_REBASE_ALIGN: u64 = 0x10000u64
+
+// ---------------------------------------------------------------------------
+// Data Structures
+// ---------------------------------------------------------------------------
+
+/// One PE Optional Header Data Directory entry.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PeDataDirectory {
+    pub virtual_address: u32,
+    pub size: u32,
+}
+
+/// CodeView RSDS PDB debug identity extracted from `IMAGE_DEBUG_TYPE_CODEVIEW`.
+@derive(Eq, Show, std.Json)
+pub struct PeDebugInfo {
+    pub pdb_guid: str,
+    pub age: u32,
+    pub build_uuid: str,
+    pub pdb_path: str,
+}
+
+/// One exported symbol entry from `IMAGE_EXPORT_DIRECTORY`.
+@derive(Eq, Show, std.Json)
+pub struct PeExport {
+    pub name: str,
+    pub ordinal: u32,
+    pub rva: u32,
+    pub static_va: u64,
+    pub is_forwarded: bool = false,
+    @std.Json(omit_empty: true) pub forwarder: Option<str> = .None,
+}
+
+/// Detailed PE32/PE32+ parsed representation including Windows rebase alignment metadata.
+@derive(Eq, Show, std.Json)
+pub struct PeInfo {
+    pub is_pe32_plus: bool,
+    pub machine: u16,
+    pub is_dll: bool,
+    pub is_dynamic_base: bool,
+    pub image_base: u64,
+    pub entry_point_rva: u32,
+    pub entry_point_va: u64,
+    pub section_alignment: u32,
+    pub file_alignment: u32,
+    pub size_of_image: u32,
+    pub size_of_headers: u32,
+    pub rebase_alignment: u64 = PE_REBASE_ALIGN,
+    @std.Json(omit_empty: true) pub debug_info: Option<PeDebugInfo> = .None,
+    pub exports: Vec<PeExport> = [],
+    pub module: yastreb.ModuleInfo,
+}
+
+// ---------------------------------------------------------------------------
+// Internal Safe Bounds & Formatting Helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_end(off: u64, len: u64, total: u64) -> Option<u64> {
+    match try std.u64.checked_add(off, len) {
+        .Ok(end) => if end <= total { .Some(end) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn rd_u16(bytes: [u8], at: u64) -> Option<u16> {
+    if checked_end(at, 2u64, bytes.len()) is .None { return .None }
+    .Some(std.bytes.load_u16_le(bytes, at))
+}
+
+priv fn rd_u32(bytes: [u8], at: u64) -> Option<u32> {
+    if checked_end(at, 4u64, bytes.len()) is .None { return .None }
+    .Some(std.bytes.load_u32_le(bytes, at))
+}
+
+priv fn rd_u64(bytes: [u8], at: u64) -> Option<u64> {
+    if checked_end(at, 8u64, bytes.len()) is .None { return .None }
+    .Some(std.bytes.load_u64_le(bytes, at))
+}
+
+priv fn read_fixed_cstr(bytes: [u8], at: u64, max_len: u64) -> str {
+    let lim = match checked_end(at, max_len, bytes.len()) {
+        .Some(e) => e,
+        .None => bytes.len(),
+    }
+    if at >= lim { return "" }
+    let cur = at
+    while cur < lim && bytes[cur] != 0u8 {
+        cur += 1u64
+    }
+    std.text.from_utf8_lossy(bytes[at..cur])
+}
+
+priv fn read_cstr(bytes: [u8], start: u64, limit: u64) -> str {
+    let lim = std.num.min<u64>(limit, bytes.len())
+    if start >= lim { return "" }
+    let cur = start
+    while cur < lim && bytes[cur] != 0u8 {
+        cur += 1u64
+    }
+    std.text.from_utf8_lossy(bytes[start..cur])
+}
+
+priv fn machine_to_arch(machine: u16) -> yastreb.ArchKind {
+    match machine {
+        0x8664u16 => .X8664,
+        0x014cu16 => .X86,
+        0xaa64u16 => .Arm64,
+        0x01c0u16 | 0x01c4u16 => .Arm32,
+        0x5064u16 => .Riscv64,
+        _ => .Unknown,
+    }
+}
+
+priv fn scn_chars_to_perms(chars: u32) -> str {
+    let r = if (chars & IMAGE_SCN_MEM_READ) != 0u32 { "r" } else { "-" }
+    let w = if (chars & IMAGE_SCN_MEM_WRITE) != 0u32 { "w" } else { "-" }
+    let x = if (chars & IMAGE_SCN_MEM_EXECUTE) != 0u32 { "x" } else { "-" }
+    "$r$w$x"
+}
+
+/// Formats a 16-byte Microsoft mixed-endian GUID (`Data1: u32 LE`, `Data2: u16 LE`,
+/// `Data3: u16 LE`, `Data4: [u8; 8]`) as canonical lowercase `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+priv fn format_ms_guid(raw: [u8]) -> str fails { yastreb.YastrebError } {
+    if raw.len() != 16u64 {
+        fail yastreb.YastrebError.parse("Microsoft GUID requires 16 bytes, got ${raw.len()}")
+    }
+    let ordered: Vec<u8> = [
+        // Data1 (u32 LE -> BE)
+        raw[3], raw[2], raw[1], raw[0],
+        // Data2 (u16 LE -> BE)
+        raw[5], raw[4],
+        // Data3 (u16 LE -> BE)
+        raw[7], raw[6],
+        // Data4 (8 bytes raw)
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]
+    yastreb.format_uuid_16(ordered)?
+}
+
+priv struct RawPeSection {
+    name: str,
+    virtual_size: u64,
+    virtual_address: u64,
+    size_of_raw_data: u64,
+    pointer_to_raw_data: u64,
+    perms: str,
+}
+
+priv fn raw_rva_to_file_off(secs: Vec<RawPeSection>, size_of_headers: u64, rva: u64) -> Option<u64> {
+    if rva < size_of_headers {
+        return .Some(rva)
+    }
+    for s in secs {
+        let span = std.num.max<u64>(s.virtual_size, s.size_of_raw_data)
+        if rva >= s.virtual_address && (rva - s.virtual_address) < span {
+            let delta = rva - s.virtual_address
+            if delta >= s.size_of_raw_data { return .None }
+            return match try std.u64.checked_add(s.pointer_to_raw_data, delta) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_debug_directory(
+    bytes: [u8],
+    secs: Vec<RawPeSection>,
+    size_of_headers: u64,
+    dir: PeDataDirectory,
+) -> Option<PeDebugInfo> {
+    if dir.virtual_address == 0u32 || dir.size < 28u32 { return .None }
+    let table_off = match raw_rva_to_file_off(secs, size_of_headers, dir.virtual_address.to_u64()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let count = (dir.size / 28u32).to_u64()
+    for i in 0u64..count {
+        let eoff = table_off + i * 28u64
+        if checked_end(eoff, 28u64, bytes.len()) is .None { break }
+        let dtype = rd_u32(bytes, eoff + 12u64) ?? 0u32
+        if dtype != IMAGE_DEBUG_TYPE_CODEVIEW { continue }
+        let size_of_data = (rd_u32(bytes, eoff + 16u64) ?? 0u32).to_u64()
+        let addr_of_raw = (rd_u32(bytes, eoff + 20u64) ?? 0u32).to_u64()
+        let ptr_to_raw = (rd_u32(bytes, eoff + 24u64) ?? 0u32).to_u64()
+
+        let data_off: u64 = if ptr_to_raw > 0u64 {
+            ptr_to_raw
+        } else if addr_of_raw > 0u64 {
+            match raw_rva_to_file_off(secs, size_of_headers, addr_of_raw) {
+                .Some(v) => v,
+                .None => continue,
+            }
+        } else {
+            continue
+        }
+
+        if size_of_data < 24u64 { continue }
+        let data_end = match checked_end(data_off, size_of_data, bytes.len()) {
+            .Some(e) => e,
+            .None => continue,
+        }
+        // Check `"RSDS"` signature
+        if bytes[data_off] == 'R' && bytes[data_off + 1u64] == 'S' && bytes[data_off + 2u64] == 'D' && bytes[data_off + 3u64] == 'S' {
+            let guid = match try format_ms_guid(bytes[data_off + 4u64..data_off + 20u64]) {
+                .Ok(g) => g,
+                .Err(_) => continue,
+            }
+            let age = rd_u32(bytes, data_off + 20u64) ?? 0u32
+            let age_hex = std.text.fmt_hex_u64(age.to_u64(), 0u64)
+            let pdb_path = read_cstr(bytes, data_off + 24u64, data_end)
+            let build_uuid = "$guid-$age_hex"
+            return .Some(PeDebugInfo { pdb_guid: guid, age, build_uuid, pdb_path })
+        }
+    }
+    .None
+}
+
+priv fn parse_export_directory(
+    bytes: [u8],
+    secs: Vec<RawPeSection>,
+    size_of_headers: u64,
+    image_base: u64,
+    dir: PeDataDirectory,
+) -> (Vec<PeExport>, Vec<yastreb.SymbolInfo>) {
+    let exports: Vec<PeExport> = []
+    let symbols: Vec<yastreb.SymbolInfo> = []
+    if dir.virtual_address == 0u32 || dir.size < 40u32 {
+        return (move exports, move symbols)
+    }
+    let dir_off = match raw_rva_to_file_off(secs, size_of_headers, dir.virtual_address.to_u64()) {
+        .Some(v) => v,
+        .None => return (move exports, move symbols),
+    }
+    if checked_end(dir_off, 40u64, bytes.len()) is .None {
+        return (move exports, move symbols)
+    }
+
+    let ord_base = rd_u32(bytes, dir_off + 16u64) ?? 1u32
+    let num_funcs = (rd_u32(bytes, dir_off + 20u64) ?? 0u32).to_u64()
+    let num_names = (rd_u32(bytes, dir_off + 24u64) ?? 0u32).to_u64()
+    let funcs_rva = (rd_u32(bytes, dir_off + 28u64) ?? 0u32).to_u64()
+    let names_rva = (rd_u32(bytes, dir_off + 32u64) ?? 0u32).to_u64()
+    let ords_rva = (rd_u32(bytes, dir_off + 36u64) ?? 0u32).to_u64()
+
+    let funcs_off = match raw_rva_to_file_off(secs, size_of_headers, funcs_rva) {
+        .Some(v) => v,
+        .None => return (move exports, move symbols),
+    }
+    let names_off = raw_rva_to_file_off(secs, size_of_headers, names_rva)
+    let ords_off = raw_rva_to_file_off(secs, size_of_headers, ords_rva)
+
+    let exp_start_rva = dir.virtual_address.to_u64()
+    let exp_end_rva = exp_start_rva.saturating_add(dir.size.to_u64())
+
+    // Parse named exports
+    if names_off is .Some(noff) {
+        if ords_off is .Some(ooff) {
+            for i in 0u64..num_names {
+                let name_rva_pos = noff + i * 4u64
+                let ord_pos = ooff + i * 2u64
+                let name_rva = match rd_u32(bytes, name_rva_pos) {
+                    .Some(v) => v.to_u64(),
+                    .None => break,
+                }
+                let ord_idx = match rd_u16(bytes, ord_pos) {
+                    .Some(v) => v.to_u64(),
+                    .None => break,
+                }
+                if ord_idx >= num_funcs { continue }
+                let fn_rva = match rd_u32(bytes, funcs_off + ord_idx * 4u64) {
+                    .Some(v) => v,
+                    .None => continue,
+                }
+                let sym_name = match raw_rva_to_file_off(secs, size_of_headers, name_rva) {
+                    .Some(s_off) => read_cstr(bytes, s_off, bytes.len()),
+                    .None => "",
+                }
+                if sym_name.is_empty() { continue }
+
+                let fn_rva64 = fn_rva.to_u64()
+                let is_fwd = fn_rva64 >= exp_start_rva && fn_rva64 < exp_end_rva
+                let fwd_opt: Option<str> = if is_fwd {
+                    match raw_rva_to_file_off(secs, size_of_headers, fn_rva64) {
+                        .Some(fo) => .Some(read_cstr(bytes, fo, bytes.len())),
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+                let sva = image_base.wrapping_add(fn_rva64)
+                let ordinal = ord_base.wrapping_add(ord_idx.to_u32())
+
+                exports.push(PeExport {
+                    name: sym_name.clone(),
+                    ordinal,
+                    rva: fn_rva,
+                    static_va: sva,
+                    is_forwarded: is_fwd,
+                    forwarder: fwd_opt,
+                })
+
+                if !is_fwd {
+                    let sec_opt: Option<str> = .None
+                    let is_func = true
+                    for s in secs {
+                        let span = std.num.max<u64>(s.virtual_size, s.size_of_raw_data)
+                        if fn_rva64 >= s.virtual_address && (fn_rva64 - s.virtual_address) < span {
+                            sec_opt = .Some(s.name.clone())
+                            is_func = yastreb.Perms.parse(s.perms).exec
+                            break
+                        }
+                    }
+                    symbols.push(yastreb.SymbolInfo {
+                        name: sym_name,
+                        static_va: sva,
+                        size: 0u64,
+                        is_function: is_func,
+                        section: sec_opt,
+                    })
+                }
+            }
+        }
+    }
+
+    (move exports, move symbols)
+}
+
+// ---------------------------------------------------------------------------
+// Public PE Parsers & Rebase / Coordinate Helpers
+// ---------------------------------------------------------------------------
+
+/// Returns true when `addr` is aligned to Windows 64KB (`0x10000`) rebase granularity.
+pub fn is_rebase_aligned(addr: u64) -> bool {
+    (addr & (PE_REBASE_ALIGN - 1u64)) == 0u64
+}
+
+/// Parses a PE32 or PE32+ binary buffer into a full [[PeInfo]] with exports, CodeView PDB debug info,
+/// Windows rebase alignment metadata, and [[yastreb.ModuleInfo]].
+pub fn parse_pe_detailed(bytes: [u8], name: str, path: str) -> PeInfo fails { yastreb.YastrebError } {
+    if bytes.len() < 0x40u64 || bytes[0] != 'M' || bytes[1] != 'Z' {
+        fail yastreb.YastrebError.parse("not a valid PE binary (missing MZ DOS header): $path")
+    }
+    let e_lfanew = (rd_u32(bytes, 0x3cu64) ?? 0u32).to_u64()
+    if checked_end(e_lfanew, 24u64, bytes.len()) is .None {
+        fail yastreb.YastrebError.parse("PE e_lfanew ($e_lfanew) exceeds file size in $path")
+    }
+    if bytes[e_lfanew] != 'P' || bytes[e_lfanew + 1u64] != 'E' || bytes[e_lfanew + 2u64] != 0u8 || bytes[e_lfanew + 3u64] != 0u8 {
+        fail yastreb.YastrebError.parse("missing PE\\0\\0 signature at offset $e_lfanew in $path")
+    }
+
+    // COFF File Header (20 bytes at e_lfanew + 4)
+    let coff = e_lfanew + 4u64
+    let machine = rd_u16(bytes, coff) ?? 0u16
+    let num_sections = (rd_u16(bytes, coff + 2u64) ?? 0u16).to_u64()
+    let size_of_opt = (rd_u16(bytes, coff + 16u64) ?? 0u16).to_u64()
+    let coff_chars = rd_u16(bytes, coff + 18u64) ?? 0u16
+    let is_dll = (coff_chars & IMAGE_FILE_DLL) != 0u16
+
+    // Optional Header (at e_lfanew + 24)
+    let opt = e_lfanew + 24u64
+    let opt_end = match checked_end(opt, size_of_opt, bytes.len()) {
+        .Some(e) => e,
+        .None => fail yastreb.YastrebError.parse("PE Optional Header exceeds buffer length in $path"),
+    }
+    if size_of_opt < 96u64 {
+        fail yastreb.YastrebError.parse("PE Optional Header too small ($size_of_opt bytes) in $path")
+    }
+    let opt_magic = rd_u16(bytes, opt) ?? 0u16
+    let is_pe32_plus = if opt_magic == PE32_PLUS_MAGIC {
+        true
+    } else if opt_magic == PE32_MAGIC {
+        false
+    } else {
+        fail yastreb.YastrebError.parse("unsupported PE Optional Header magic ${yastreb.format_hex_u64(opt_magic.to_u64())} in $path")
+    }
+    if is_pe32_plus && size_of_opt < 112u64 {
+        fail yastreb.YastrebError.parse("PE32+ Optional Header too small ($size_of_opt bytes) in $path")
+    }
+
+    let entry_point_rva = rd_u32(bytes, opt + 16u64) ?? 0u32
+    let image_base: u64 = if is_pe32_plus {
+        rd_u64(bytes, opt + 24u64) ?? 0u64
+    } else {
+        (rd_u32(bytes, opt + 28u64) ?? 0u32).to_u64()
+    }
+    let section_alignment = rd_u32(bytes, opt + 32u64) ?? 0x1000u32
+    let file_alignment = rd_u32(bytes, opt + 36u64) ?? 0x200u32
+    let size_of_image = rd_u32(bytes, opt + 56u64) ?? 0u32
+    let size_of_headers = rd_u32(bytes, opt + 60u64) ?? 0u32
+    let dll_chars = rd_u16(bytes, opt + 70u64) ?? 0u16
+    let is_dynamic_base = (dll_chars & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0u16
+
+    let dd_count_off: u64 = if is_pe32_plus { opt + 108u64 } else { opt + 92u64 }
+    let dd_table_off: u64 = if is_pe32_plus { opt + 112u64 } else { opt + 96u64 }
+    let num_rva_sizes = (rd_u32(bytes, dd_count_off) ?? 0u32).to_u64()
+
+    let data_dirs: Vec<PeDataDirectory> = []
+    for i in 0u64..num_rva_sizes {
+        let doff = dd_table_off + i * 8u64
+        if doff + 8u64 > opt_end { break }
+        let va = rd_u32(bytes, doff) ?? 0u32
+        let sz = rd_u32(bytes, doff + 4u64) ?? 0u32
+        data_dirs.push(PeDataDirectory { virtual_address: va, size: sz })
+    }
+
+    // Section Table (immediately after Optional Header, 40 bytes per section)
+    let sec_table_off = opt_end
+    let sec_table_len = try { std.u64.checked_mul(num_sections, 40u64)? } catch {
+        _ => fail yastreb.YastrebError.overflow("PE section table size overflow"),
+    }
+    if checked_end(sec_table_off, sec_table_len, bytes.len()) is .None {
+        fail yastreb.YastrebError.parse("PE section table ($num_sections sections) exceeds buffer size in $path")
+    }
+
+    let raw_secs: Vec<RawPeSection> = []
+    let segments: Vec<yastreb.SegmentInfo> = []
+    let sections: Vec<yastreb.SectionInfo> = []
+
+    for i in 0u64..num_sections {
+        let soff = sec_table_off + i * 40u64
+        let sname = read_fixed_cstr(bytes, soff, 8u64)
+        let vsize = (rd_u32(bytes, soff + 8u64) ?? 0u32).to_u64()
+        let vaddr = (rd_u32(bytes, soff + 12u64) ?? 0u32).to_u64()
+        let raw_sz = (rd_u32(bytes, soff + 16u64) ?? 0u32).to_u64()
+        let raw_ptr = (rd_u32(bytes, soff + 20u64) ?? 0u32).to_u64()
+        let chars = rd_u32(bytes, soff + 36u64) ?? 0u32
+        let perms = scn_chars_to_perms(chars)
+        let static_va = try { std.u64.checked_add(image_base, vaddr)? } catch {
+            _ => fail yastreb.YastrebError.overflow("PE section static_va overflow in $path"),
+        }
+        let mem_size = if vsize > 0u64 { vsize } else { raw_sz }
+
+        raw_secs.push(RawPeSection {
+            name: sname.clone(),
+            virtual_size: vsize,
+            virtual_address: vaddr,
+            size_of_raw_data: raw_sz,
+            pointer_to_raw_data: raw_ptr,
+            perms: perms.clone(),
+        })
+        segments.push(yastreb.SegmentInfo {
+            name: sname.clone(),
+            static_va,
+            mem_size,
+            file_offset: raw_ptr,
+            file_size: raw_sz,
+            perms: perms.clone(),
+        })
+        sections.push(yastreb.SectionInfo {
+            name: sname.clone(),
+            segment: sname,
+            static_va,
+            size: mem_size,
+            file_offset: raw_ptr,
+            perms,
+        })
+    }
+
+    // Export Directory (index 0)
+    let (exports, symbols): (Vec<PeExport>, Vec<yastreb.SymbolInfo>) = if data_dirs.len() > IMAGE_DIRECTORY_ENTRY_EXPORT {
+        parse_export_directory(bytes, raw_secs, size_of_headers.to_u64(), image_base, data_dirs[IMAGE_DIRECTORY_ENTRY_EXPORT])
+    } else {
+        ([], [])
+    }
+
+    // Debug Directory (index 6) -> CodeView RSDS PDB GUID + age
+    let debug_info: Option<PeDebugInfo> = if data_dirs.len() > IMAGE_DIRECTORY_ENTRY_DEBUG {
+        parse_debug_directory(bytes, raw_secs, size_of_headers.to_u64(), data_dirs[IMAGE_DIRECTORY_ENTRY_DEBUG])
+    } else {
+        .None
+    }
+
+    let build_uuid = match debug_info {
+        .Some(dbg) => dbg.build_uuid.clone(),
+        .None => "",
+    }
+    let entry_point_va = image_base.wrapping_add(entry_point_rva.to_u64())
+    let arch = machine_to_arch(machine)
+
+    let mod_info = yastreb.ModuleInfo {
+        name: name.clone(),
+        path: path.clone(),
+        build_uuid,
+        format: "pe",
+        arch,
+        static_base: image_base,
+        runtime_base: .None,
+        size: size_of_image.to_u64(),
+        slide: .None,
+        segments: move segments,
+        sections: move sections,
+        symbols: move symbols,
+        confidence: .VerifiedStatic,
+    }
+
+    PeInfo {
+        is_pe32_plus,
+        machine,
+        is_dll,
+        is_dynamic_base,
+        image_base,
+        entry_point_rva,
+        entry_point_va,
+        section_alignment,
+        file_alignment,
+        size_of_image,
+        size_of_headers,
+        rebase_alignment: PE_REBASE_ALIGN,
+        debug_info,
+        exports: move exports,
+        module: move mod_info,
+    }
+}
 
 /// Parses a PE32/PE32+ binary buffer into a [[yastreb.ModuleInfo]] record.
 pub fn parse_pe(bytes: [u8], name: str, path: str) -> yastreb.ModuleInfo fails { yastreb.YastrebError } {
-    if bytes.len() < 2u64 || bytes[0] != 'M' || bytes[1] != 'Z' {
-        fail yastreb.YastrebError.parse("not a valid PE binary (missing MZ header): $path")
+    let info = parse_pe_detailed(bytes, name, path)?
+    info.module
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional Coordinate Conversion (`file <-> rva <-> static_va`)
+// ---------------------------------------------------------------------------
+
+/// Converts a PE RVA (`static_va - ImageBase`) to a static virtual address.
+pub fn rva_to_static_va(m: yastreb.ModuleInfo, rva: u64) -> u64 fails { yastreb.YastrebError } {
+    let sva = try { std.u64.checked_add(m.static_base, rva)? } catch {
+        _ => fail yastreb.YastrebError.overflow("PE static_va overflow for RVA ${yastreb.format_hex_u64(rva)}"),
     }
-    fail yastreb.YastrebError.unsupported("PE parser Wave 2 implementation pending for $name")
+    if m.size > 0u64 && rva >= m.size {
+        fail yastreb.YastrebError.unmapped_address(
+            yastreb.format_hex_u64(rva),
+            "rva",
+            "RVA exceeds SizeOfImage (${yastreb.format_hex_u64(m.size)}) of ${m.name}",
+        )
+    }
+    sva
+}
+
+/// Converts a PE static virtual address to an RVA (`static_va - ImageBase`).
+pub fn static_va_to_rva(m: yastreb.ModuleInfo, static_va: u64) -> u64 fails { yastreb.YastrebError } {
+    if static_va < m.static_base {
+        fail yastreb.YastrebError.unmapped_address(
+            yastreb.format_hex_u64(static_va),
+            "static_va",
+            "static_va precedes PE ImageBase ${yastreb.format_hex_u64(m.static_base)} of ${m.name}",
+        )
+    }
+    let rva = static_va - m.static_base
+    if m.size > 0u64 && rva >= m.size {
+        fail yastreb.YastrebError.unmapped_address(
+            yastreb.format_hex_u64(static_va),
+            "static_va",
+            "static_va exceeds image span of ${m.name}",
+        )
+    }
+    rva
+}
+
+/// Converts a PE file offset to a static virtual address using section raw ranges.
+pub fn file_offset_to_static_va(m: yastreb.ModuleInfo, file_off: u64) -> u64 fails { yastreb.YastrebError } {
+    for seg in m.segments {
+        if seg.contains_file_offset(file_off) {
+            let delta = file_off - seg.file_offset
+            return try { std.u64.checked_add(seg.static_va, delta)? } catch {
+                _ => fail yastreb.YastrebError.overflow("PE static_va overflow converting file offset"),
+            }
+        }
+    }
+    fail yastreb.YastrebError.unmapped_address(
+        yastreb.format_hex_u64(file_off),
+        "file",
+        "no PE section in ${m.name} maps file offset",
+    )
+}
+
+/// Converts a PE static virtual address to a file offset using section virtual ranges.
+pub fn static_va_to_file_offset(m: yastreb.ModuleInfo, static_va: u64) -> u64 fails { yastreb.YastrebError } {
+    for seg in m.segments {
+        if seg.contains_static_va(static_va) {
+            let delta = static_va - seg.static_va
+            if delta >= seg.file_size {
+                fail yastreb.YastrebError.unmapped_address(
+                    yastreb.format_hex_u64(static_va),
+                    "static_va",
+                    "static_va falls in unbacked virtual tail of PE section ${seg.name}",
+                )
+            }
+            return try { std.u64.checked_add(seg.file_offset, delta)? } catch {
+                _ => fail yastreb.YastrebError.overflow("PE file offset overflow converting static_va"),
+            }
+        }
+    }
+    fail yastreb.YastrebError.unmapped_address(
+        yastreb.format_hex_u64(static_va),
+        "static_va",
+        "no PE section in ${m.name} covers static_va",
+    )
+}
+
+/// Converts a PE file offset directly to an RVA.
+pub fn file_offset_to_rva(m: yastreb.ModuleInfo, file_off: u64) -> u64 fails { yastreb.YastrebError } {
+    let sva = file_offset_to_static_va(m, file_off)?
+    static_va_to_rva(m, sva)?
+}
+
+/// Converts a PE RVA directly to a file offset.
+pub fn rva_to_file_offset(m: yastreb.ModuleInfo, rva: u64) -> u64 fails { yastreb.YastrebError } {
+    let sva = rva_to_static_va(m, rva)?
+    static_va_to_file_offset(m, sva)?
 }

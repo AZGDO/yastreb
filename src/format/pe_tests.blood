@@ -1,0 +1,244 @@
+/// Comprehensive unit tests for pure-Blood PE32 & PE32+ parser:
+/// DOS/COFF/Optional headers, sections, Export Directory, CodeView RSDS GUID+age,
+/// Windows 64KB rebase alignment, and bidirectional file/RVA/static_va conversions.
+namespace yastreb.format.pe_tests
+
+priv fn put_str_nul(mut b: std.bytes.Bytes, at: u64, s: str) {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        b.set(at + i, raw[i])
+    }
+    b.set(at + raw.len(), 0u8)
+}
+
+/// Builds a real synthetic PE32+ (AMD64 DLL) image in memory with:
+/// - `.text`  (RVA 0x1000, VSize 0x400, RawOff 0x400, RawSize 0x400, r-x)
+/// - `.rdata` (RVA 0x2000, VSize 0x600, RawOff 0x800, RawSize 0x600, r--) -> Export Dir + Debug Dir + RSDS
+/// - `.data`  (RVA 0x3000, VSize 0x2000, RawOff 0xe00, RawSize 0x200, rw-) -> virtual tail beyond raw
+priv fn build_synthetic_pe64() -> Vec<u8> {
+    let img = std.bytes.Bytes.zeroed(0x1000u64)
+
+    // DOS header ("MZ") and e_lfanew = 0x80
+    img.set(0u64, 'M')
+    img.set(1u64, 'Z')
+    img.put_u32_le(0x3cu64, 0x80u32)
+
+    // PE\0\0 signature at 0x80
+    img.set(0x80u64, 'P')
+    img.set(0x81u64, 'E')
+    img.set(0x82u64, 0u8)
+    img.set(0x83u64, 0u8)
+
+    // COFF File Header at 0x84 (20 bytes)
+    let coff: u64 = 0x84u64
+    img.put_u16_le(coff, yastreb.format.pe.IMAGE_FILE_MACHINE_AMD64) // Machine
+    img.put_u16_le(coff + 2u64, 3u16)                                // NumberOfSections
+    img.put_u16_le(coff + 16u64, 240u16)                             // SizeOfOptionalHeader (PE32+ with 16 dirs)
+    img.put_u16_le(coff + 18u64, 0x2022u16)                          // EXECUTABLE | LARGE_ADDRESS_AWARE | DLL
+
+    // Optional Header (PE32+) at 0x98 (240 bytes -> ends at 0x188)
+    let opt: u64 = 0x98u64
+    img.put_u16_le(opt, yastreb.format.pe.PE32_PLUS_MAGIC)           // Magic = 0x20b
+    img.put_u32_le(opt + 16u64, 0x1000u32)                           // AddressOfEntryPoint
+    img.put_u64_le(opt + 24u64, 0x0000_0001_8000_0000u64)            // ImageBase (64KB aligned!)
+    img.put_u32_le(opt + 32u64, 0x1000u32)                           // SectionAlignment
+    img.put_u32_le(opt + 36u64, 0x200u32)                            // FileAlignment
+    img.put_u32_le(opt + 56u64, 0x5000u32)                           // SizeOfImage
+    img.put_u32_le(opt + 60u64, 0x400u32)                            // SizeOfHeaders
+    img.put_u16_le(opt + 70u64, 0x0060u16)                           // DYNAMIC_BASE | HIGH_ENTROPY_VA
+    img.put_u32_le(opt + 108u64, 16u32)                              // NumberOfRvaAndSizes
+
+    // Data Directory[0]: Export Directory at RVA 0x2000, size 0x100
+    img.put_u32_le(opt + 112u64, 0x2000u32)
+    img.put_u32_le(opt + 116u64, 0x100u32)
+    // Data Directory[6]: Debug Directory at RVA 0x2200, size 28 (1 entry)
+    img.put_u32_le(opt + 112u64 + 6u64 * 8u64, 0x2200u32)
+    img.put_u32_le(opt + 116u64 + 6u64 * 8u64, 28u32)
+
+    // Section Table at 0x188 (3 * 40 bytes)
+    let st: u64 = 0x188u64
+    // Section 0: `.text`
+    put_str_nul(mut img, st, ".text")
+    img.put_u32_le(st + 8u64, 0x400u32)
+    img.put_u32_le(st + 12u64, 0x1000u32)
+    img.put_u32_le(st + 16u64, 0x400u32)
+    img.put_u32_le(st + 20u64, 0x400u32)
+    img.put_u32_le(st + 36u64, yastreb.format.pe.IMAGE_SCN_MEM_READ | yastreb.format.pe.IMAGE_SCN_MEM_EXECUTE)
+
+    // Section 1: `.rdata`
+    let s1 = st + 40u64
+    put_str_nul(mut img, s1, ".rdata")
+    img.put_u32_le(s1 + 8u64, 0x600u32)
+    img.put_u32_le(s1 + 12u64, 0x2000u32)
+    img.put_u32_le(s1 + 16u64, 0x600u32)
+    img.put_u32_le(s1 + 20u64, 0x800u32)
+    img.put_u32_le(s1 + 36u64, yastreb.format.pe.IMAGE_SCN_MEM_READ)
+
+    // Section 2: `.data` (VirtualSize 0x2000 > SizeOfRawData 0x200)
+    let s2 = st + 80u64
+    put_str_nul(mut img, s2, ".data")
+    img.put_u32_le(s2 + 8u64, 0x2000u32)
+    img.put_u32_le(s2 + 12u64, 0x3000u32)
+    img.put_u32_le(s2 + 16u64, 0x200u32)
+    img.put_u32_le(s2 + 20u64, 0xe00u32)
+    img.put_u32_le(s2 + 36u64, yastreb.format.pe.IMAGE_SCN_MEM_READ | yastreb.format.pe.IMAGE_SCN_MEM_WRITE)
+
+    // Export Directory at file offset 0x800 (RVA 0x2000)
+    let exp: u64 = 0x800u64
+    img.put_u32_le(exp + 12u64, 0x2080u32) // Name RVA ("demo.dll")
+    img.put_u32_le(exp + 16u64, 10u32)     // Ordinal Base = 10
+    img.put_u32_le(exp + 20u64, 3u32)      // NumberOfFunctions = 3
+    img.put_u32_le(exp + 24u64, 3u32)      // NumberOfNames = 3
+    img.put_u32_le(exp + 28u64, 0x2040u32) // AddressOfFunctions RVA
+    img.put_u32_le(exp + 32u64, 0x2050u32) // AddressOfNames RVA
+    img.put_u32_le(exp + 36u64, 0x2060u32) // AddressOfNameOrdinals RVA
+
+    // Functions table at RVA 0x2040 (file 0x840)
+    img.put_u32_le(0x840u64, 0x1020u32) // fn 0 -> .text+0x20
+    img.put_u32_le(0x844u64, 0x3010u32) // fn 1 -> .data+0x10
+    img.put_u32_le(0x848u64, 0x20c0u32) // fn 2 -> forwarded string inside export dir [0x2000..0x2100)
+
+    // Names RVA table at RVA 0x2050 (file 0x850)
+    img.put_u32_le(0x850u64, 0x2090u32) // "MyExportedFn"
+    img.put_u32_le(0x854u64, 0x20a0u32) // "GlobalConfig"
+    img.put_u32_le(0x858u64, 0x20b0u32) // "ForwardedApi"
+
+    // Ordinals table at RVA 0x2060 (file 0x860)
+    img.put_u16_le(0x860u64, 0u16)
+    img.put_u16_le(0x862u64, 1u16)
+    img.put_u16_le(0x864u64, 2u16)
+
+    put_str_nul(mut img, 0x880u64, "demo.dll")
+    put_str_nul(mut img, 0x890u64, "MyExportedFn")
+    put_str_nul(mut img, 0x8a0u64, "GlobalConfig")
+    put_str_nul(mut img, 0x8b0u64, "ForwardedApi")
+    put_str_nul(mut img, 0x8c0u64, "NTDLL.RtlAllocateHeap")
+
+    // Debug Directory at RVA 0x2200 (file 0xa00)
+    let dbg: u64 = 0xa00u64
+    img.put_u32_le(dbg + 12u64, yastreb.format.pe.IMAGE_DEBUG_TYPE_CODEVIEW) // Type = CodeView (2)
+    img.put_u32_le(dbg + 16u64, 48u32)    // SizeOfData
+    img.put_u32_le(dbg + 20u64, 0x2240u32) // AddressOfRawData
+    img.put_u32_le(dbg + 24u64, 0xa40u32) // PointerToRawData
+
+    // CodeView RSDS record at file 0xa40
+    let cv: u64 = 0xa40u64
+    img.set(cv, 'R')
+    img.set(cv + 1u64, 'S')
+    img.set(cv + 2u64, 'D')
+    img.set(cv + 3u64, 'S')
+    // GUID {11223344-5566-7788-99aa-bbccddeeff00} in Microsoft mixed-endian layout:
+    img.put_u32_le(cv + 4u64, 0x11223344u32)
+    img.put_u16_le(cv + 8u64, 0x5566u16)
+    img.put_u16_le(cv + 10u64, 0x7788u16)
+    img.set(cv + 12u64, 0x99u8)
+    img.set(cv + 13u64, 0xaau8)
+    img.set(cv + 14u64, 0xbbu8)
+    img.set(cv + 15u64, 0xccu8)
+    img.set(cv + 16u64, 0xddu8)
+    img.set(cv + 17u64, 0xeeu8)
+    img.set(cv + 18u64, 0xffu8)
+    img.set(cv + 19u64, 0x00u8)
+    img.put_u32_le(cv + 20u64, 3u32) // Age = 3
+    put_str_nul(mut img, cv + 24u64, "C:\\build\\demo.pdb")
+
+    std.bytes.Bytes.into_vec(move img)
+}
+
+test "parse_pe_detailed parses PE32+ headers, sections, exports, RSDS GUID+age, and conversions" {
+    let raw = build_synthetic_pe64()
+    let info = yastreb.format.pe.parse_pe_detailed(raw, "demo.dll", "C:\\Windows\\demo.dll")?
+
+    assert info.is_pe32_plus
+    assert info.is_dll
+    assert info.is_dynamic_base
+    assert info.image_base == 0x0000_0001_8000_0000u64
+    assert info.entry_point_rva == 0x1000u32
+    assert info.entry_point_va == 0x0000_0001_8000_1000u64
+    assert info.section_alignment == 0x1000u32
+    assert info.size_of_image == 0x5000u32
+    assert info.rebase_alignment == 0x10000u64
+    assert yastreb.format.pe.is_rebase_aligned(info.image_base)
+    assert !yastreb.format.pe.is_rebase_aligned(0x0000_0001_8000_1000u64)
+
+    // Debug CodeView RSDS GUID + age
+    assert info.debug_info is .Some(dbg)
+        && dbg.pdb_guid == "11223344-5566-7788-99aa-bbccddeeff00"
+        && dbg.age == 3u32
+        && dbg.build_uuid == "11223344-5566-7788-99aa-bbccddeeff00-3"
+        && dbg.pdb_path == "C:\\build\\demo.pdb"
+
+    // ModuleInfo checks
+    let m = info.module
+    assert m.format == "pe"
+    assert m.arch == .X8664
+    assert m.static_base == 0x0000_0001_8000_0000u64
+    assert m.build_uuid == "11223344-5566-7788-99aa-bbccddeeff00-3"
+    assert m.segments.len() == 3u64
+    assert m.sections.len() == 3u64
+    assert m.sections[0].name == ".text" && m.sections[0].perms == "r-x"
+    assert m.sections[1].name == ".rdata" && m.sections[1].perms == "r--"
+    assert m.sections[2].name == ".data" && m.sections[2].perms == "rw-"
+
+    // Exports & Symbols
+    assert info.exports.len() == 3u64
+    assert info.exports[0].name == "MyExportedFn" && info.exports[0].ordinal == 10u32 && info.exports[0].static_va == 0x1_8000_1020u64 && !info.exports[0].is_forwarded
+    assert info.exports[1].name == "GlobalConfig" && info.exports[1].ordinal == 11u32 && info.exports[1].static_va == 0x1_8000_3010u64
+    assert info.exports[2].name == "ForwardedApi" && info.exports[2].is_forwarded && info.exports[2].forwarder == .Some("NTDLL.RtlAllocateHeap")
+
+    // Forwarded export excluded from resolved symbols
+    assert m.symbols.len() == 2u64
+    assert m.symbols[0].name == "MyExportedFn" && m.symbols[0].is_function && m.symbols[0].section == .Some(".text")
+    assert m.symbols[1].name == "GlobalConfig" && !m.symbols[1].is_function && m.symbols[1].section == .Some(".data")
+
+    // Bidirectional file <-> rva <-> static_va conversions
+    assert yastreb.format.pe.file_offset_to_rva(m, 0x420u64)? == 0x1020u64
+    assert yastreb.format.pe.rva_to_file_offset(m, 0x1020u64)? == 0x420u64
+    assert yastreb.format.pe.rva_to_static_va(m, 0x1020u64)? == 0x1_8000_1020u64
+    assert yastreb.format.pe.static_va_to_rva(m, 0x1_8000_1020u64)? == 0x1020u64
+    assert yastreb.format.pe.file_offset_to_static_va(m, 0x840u64)? == 0x1_8000_2040u64
+    assert yastreb.format.pe.static_va_to_file_offset(m, 0x1_8000_2040u64)? == 0x840u64
+
+    // Virtual tail in `.data` beyond SizeOfRawData fails with UnmappedAddressError
+    let unbacked = try { let _ = yastreb.format.pe.static_va_to_file_offset(m, 0x1_8000_3500u64)?; false } catch {
+        yastreb.YastrebError { code, .. } => code == .UnmappedAddressError,
+    }
+    assert unbacked
+}
+
+test "parse_pe handles PE32 (32-bit x86) binary and rejects malformed inputs" {
+    let img = std.bytes.Bytes.zeroed(0x400u64)
+    img.set(0u64, 'M')
+    img.set(1u64, 'Z')
+    img.put_u32_le(0x3cu64, 0x40u32)
+    img.set(0x40u64, 'P')
+    img.set(0x41u64, 'E')
+    // COFF
+    img.put_u16_le(0x44u64, yastreb.format.pe.IMAGE_FILE_MACHINE_I386)
+    img.put_u16_le(0x46u64, 1u16)    // 1 section
+    img.put_u16_le(0x54u64, 0x60u16) // 96-byte minimal PE32 optional header
+    // Optional Header PE32 at 0x58..0xb8
+    img.put_u16_le(0x58u64, yastreb.format.pe.PE32_MAGIC)
+    img.put_u32_le(0x58u64 + 16u64, 0x1000u32)      // EntryPoint
+    img.put_u32_le(0x58u64 + 28u64, 0x0040_0000u32) // ImageBase
+    img.put_u32_le(0x58u64 + 56u64, 0x2000u32)      // SizeOfImage
+    img.put_u32_le(0x58u64 + 92u64, 0u32)           // NumberOfRvaAndSizes = 0
+    // Section 0 at 0xb8
+    put_str_nul(mut img, 0xb8u64, ".text")
+    img.put_u32_le(0xb8u64 + 8u64, 0x200u32)
+    img.put_u32_le(0xb8u64 + 12u64, 0x1000u32)
+    img.put_u32_le(0xb8u64 + 16u64, 0x200u32)
+    img.put_u32_le(0xb8u64 + 20u64, 0x200u32)
+    img.put_u32_le(0xb8u64 + 36u64, yastreb.format.pe.IMAGE_SCN_MEM_READ | yastreb.format.pe.IMAGE_SCN_MEM_EXECUTE)
+
+    let m = yastreb.format.pe.parse_pe(std.bytes.Bytes.into_vec(move img), "legacy.exe", "legacy.exe")?
+    assert m.arch == .X86
+    assert m.static_base == 0x0040_0000u64
+    assert m.sections.len() == 1u64 && m.sections[0].static_va == 0x0040_1000u64
+
+    // Malformed buffers must fail cleanly with ParseError
+    let bad_mz = try { let _ = yastreb.format.pe.parse_pe([0x7fu8, 'E', 'L', 'F'], "x", "x")?; false } catch {
+        yastreb.YastrebError { code, .. } => code == .ParseError,
+    }
+    assert bad_mz
+}

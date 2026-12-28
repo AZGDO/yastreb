@@ -1,11 +1,682 @@
-/// Pure-Blood Mach-O 64-bit / Universal Fat binary parser (LC_UUID, LC_SEGMENT_64, LC_SYMTAB).
-/// Wave 2 owner implements full bounds-checked parsing into `yastreb.ModuleInfo`.
+/// Pure-Blood Mach-O 64-bit & Universal/Fat binary parser:
+/// - 64-bit Mach-O (`MH_MAGIC_64` LE & BE) and Universal/Fat (`FAT_MAGIC`, `FAT_CIGAM`, `FAT_MAGIC_64`)
+/// - Load commands: `LC_SEGMENT_64` (including `__PAGEZERO`, `__TEXT`, nested `section_64`), `LC_UUID`, `LC_SYMTAB`, `LC_MAIN`
+/// - Live-memory UUID extraction (`extract_macho_uuid_from_memory`)
+/// - ASLR slide helpers (`runtime_va = static_va + slide`, 16KB `0x4000` slide alignment) and file/RVA/VA conversions
 namespace yastreb.format.macho
 
-/// Parses a Mach-O (or Fat/Universal) binary buffer into a [[yastreb.ModuleInfo]] record.
-pub fn parse_macho(bytes: [u8], name: str, path: str) -> yastreb.ModuleInfo fails { yastreb.YastrebError } {
+// ---------------------------------------------------------------------------
+// Mach-O Constants
+// ---------------------------------------------------------------------------
+
+pub const MH_MAGIC_64: u32 = 0xfeedfacfu32
+pub const MH_CIGAM_64: u32 = 0xcffaedfeu32
+pub const FAT_MAGIC: u32 = 0xcafebabeu32
+pub const FAT_CIGAM: u32 = 0xbebafecau32
+pub const FAT_MAGIC_64: u32 = 0xcafebabfu32
+pub const FAT_CIGAM_64: u32 = 0xbfbafecau32
+
+pub const CPU_TYPE_X86: u32 = 7u32
+pub const CPU_TYPE_ARM: u32 = 12u32
+pub const CPU_TYPE_X86_64: u32 = 0x01000007u32
+pub const CPU_TYPE_ARM64: u32 = 0x0100000cu32
+pub const CPU_SUBTYPE_ARM64E: u32 = 2u32
+
+pub const LC_SYMTAB: u32 = 0x02u32
+pub const LC_SEGMENT_64: u32 = 0x19u32
+pub const LC_UUID: u32 = 0x1bu32
+pub const LC_MAIN: u32 = 0x80000028u32
+
+pub const VM_PROT_READ: u32 = 1u32
+pub const VM_PROT_WRITE: u32 = 2u32
+pub const VM_PROT_EXECUTE: u32 = 4u32
+
+pub const MACHO_DEFAULT_STATIC_BASE: u64 = 0x0000_0001_0000_0000u64
+pub const MACHO_SLIDE_ALIGN: u64 = 0x4000u64
+
+// ---------------------------------------------------------------------------
+// Data Structures
+// ---------------------------------------------------------------------------
+
+/// One architecture slice descriptor in a Universal/Fat Mach-O binary.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FatSliceInfo {
+    pub cputype: u32,
+    pub cpusubtype: u32,
+    pub arch: yastreb.ArchKind,
+    pub offset: u64,
+    pub size: u64,
+    pub align: u32,
+}
+
+/// Parsed Mach-O 64-bit file header.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MachoHeader {
+    pub endian: yastreb.Endianness,
+    pub cputype: u32,
+    pub cpusubtype: u32,
+    pub filetype: u32,
+    pub ncmds: u32,
+    pub sizeofcmds: u32,
+    pub flags: u32,
+}
+
+/// Full detailed result of parsing a Mach-O 64-bit (or selected Fat slice) binary.
+@derive(Eq, Show, std.Json)
+pub struct MachoInfo {
+    pub header: MachoHeader,
+    pub uuid: str,
+    @std.Json(omit_empty: true) pub entry_offset: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub entry_static_va: Option<u64> = .None,
+    pub slide_alignment: u64 = MACHO_SLIDE_ALIGN,
+    pub module: yastreb.ModuleInfo,
+}
+
+// ---------------------------------------------------------------------------
+// Internal Safe Endian & Bounds Helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_end(off: u64, len: u64, total: u64) -> Option<u64> {
+    match try std.u64.checked_add(off, len) {
+        .Ok(end) => if end <= total { .Some(end) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn rd_u16(bytes: [u8], at: u64, endian: yastreb.Endianness) -> Option<u16> {
+    if checked_end(at, 2u64, bytes.len()) is .None { return .None }
+    match endian {
+        .Little => .Some(std.bytes.load_u16_le(bytes, at)),
+        .Big => .Some(std.bytes.load_u16_be(bytes, at)),
+    }
+}
+
+priv fn rd_u32(bytes: [u8], at: u64, endian: yastreb.Endianness) -> Option<u32> {
+    if checked_end(at, 4u64, bytes.len()) is .None { return .None }
+    match endian {
+        .Little => .Some(std.bytes.load_u32_le(bytes, at)),
+        .Big => .Some(std.bytes.load_u32_be(bytes, at)),
+    }
+}
+
+priv fn rd_u64(bytes: [u8], at: u64, endian: yastreb.Endianness) -> Option<u64> {
+    if checked_end(at, 8u64, bytes.len()) is .None { return .None }
+    match endian {
+        .Little => .Some(std.bytes.load_u64_le(bytes, at)),
+        .Big => .Some(std.bytes.load_u64_be(bytes, at)),
+    }
+}
+
+priv fn read_fixed_cstr(bytes: [u8], at: u64, max_len: u64) -> str {
+    let lim = match checked_end(at, max_len, bytes.len()) {
+        .Some(e) => e,
+        .None => bytes.len(),
+    }
+    if at >= lim { return "" }
+    let cur = at
+    while cur < lim && bytes[cur] != 0u8 {
+        cur += 1u64
+    }
+    std.text.from_utf8_lossy(bytes[at..cur])
+}
+
+priv fn read_cstr(bytes: [u8], start: u64, limit: u64) -> str {
+    let lim = std.num.min<u64>(limit, bytes.len())
+    if start >= lim { return "" }
+    let cur = start
+    while cur < lim && bytes[cur] != 0u8 {
+        cur += 1u64
+    }
+    std.text.from_utf8_lossy(bytes[start..cur])
+}
+
+priv fn cpu_to_arch(cputype: u32, cpusubtype: u32) -> yastreb.ArchKind {
+    if cputype == CPU_TYPE_ARM64 {
+        let sub = cpusubtype & 0x00ff_ffffu32
+        if sub == CPU_SUBTYPE_ARM64E { .Arm64e } else { .Arm64 }
+    } else if cputype == CPU_TYPE_X86_64 {
+        .X8664
+    } else if cputype == CPU_TYPE_X86 {
+        .X86
+    } else if cputype == CPU_TYPE_ARM {
+        .Arm32
+    } else {
+        .Unknown
+    }
+}
+
+priv fn vmprot_to_perms(prot: u32) -> str {
+    let r = if (prot & VM_PROT_READ) != 0u32 { "r" } else { "-" }
+    let w = if (prot & VM_PROT_WRITE) != 0u32 { "w" } else { "-" }
+    let x = if (prot & VM_PROT_EXECUTE) != 0u32 { "x" } else { "-" }
+    "$r$w$x"
+}
+
+// ---------------------------------------------------------------------------
+// Universal / Fat Mach-O Slice Listing & Selection
+// ---------------------------------------------------------------------------
+
+priv fn is_fat_magic(magic_be: u32) -> bool {
+    magic_be == FAT_MAGIC || magic_be == FAT_CIGAM || magic_be == FAT_MAGIC_64 || magic_be == FAT_CIGAM_64
+}
+
+/// Lists all architecture slices in a Universal/Fat Mach-O binary (`FAT_MAGIC`, `FAT_CIGAM`, `FAT_MAGIC_64`, `FAT_CIGAM_64`).
+pub fn list_fat_slices(bytes: [u8]) -> Vec<FatSliceInfo> fails { yastreb.YastrebError } {
+    if bytes.len() < 8u64 {
+        fail yastreb.YastrebError.parse("buffer too short for Fat Mach-O header")
+    }
+    let magic_be = std.bytes.load_u32_be(bytes, 0u64)
+    let (is_fat64, endian): (bool, yastreb.Endianness) = if magic_be == FAT_MAGIC {
+        (false, .Big)
+    } else if magic_be == FAT_CIGAM {
+        (false, .Little)
+    } else if magic_be == FAT_MAGIC_64 {
+        (true, .Big)
+    } else if magic_be == FAT_CIGAM_64 {
+        (true, .Little)
+    } else {
+        fail yastreb.YastrebError.parse("not a Universal/Fat Mach-O binary (magic ${yastreb.format_hex_u64(magic_be.to_u64())})")
+    }
+
+    let nfat = (rd_u32(bytes, 4u64, endian) ?? 0u32).to_u64()
+    let ent_sz: u64 = if is_fat64 { 32u64 } else { 20u64 }
+    let table_len = try { std.u64.checked_mul(nfat, ent_sz)? } catch {
+        _ => fail yastreb.YastrebError.overflow("Fat Mach-O slice count overflow"),
+    }
+    if checked_end(8u64, table_len, bytes.len()) is .None {
+        fail yastreb.YastrebError.parse("truncated Fat Mach-O slice table ($nfat slices)")
+    }
+
+    let slices: Vec<FatSliceInfo> = []
+    for i in 0u64..nfat {
+        let off = 8u64 + i * ent_sz
+        let cputype = rd_u32(bytes, off, endian) ?? 0u32
+        let cpusubtype = rd_u32(bytes, off + 4u64, endian) ?? 0u32
+        let (sl_off, sl_sz, sl_align): (u64, u64, u32) = if is_fat64 {
+            let o = rd_u64(bytes, off + 8u64, endian) ?? 0u64
+            let s = rd_u64(bytes, off + 16u64, endian) ?? 0u64
+            let a = rd_u32(bytes, off + 24u64, endian) ?? 0u32
+            (o, s, a)
+        } else {
+            let o = (rd_u32(bytes, off + 8u64, endian) ?? 0u32).to_u64()
+            let s = (rd_u32(bytes, off + 12u64, endian) ?? 0u32).to_u64()
+            let a = rd_u32(bytes, off + 16u64, endian) ?? 0u32
+            (o, s, a)
+        }
+        slices.push(FatSliceInfo {
+            cputype,
+            cpusubtype,
+            arch: cpu_to_arch(cputype, cpusubtype),
+            offset: sl_off,
+            size: sl_sz,
+            align: sl_align,
+        })
+    }
+    move slices
+}
+
+priv fn select_fat_slice(slices: Vec<FatSliceInfo>, preferred: Option<yastreb.ArchKind>) -> Option<FatSliceInfo> {
+    if slices.len() == 0u64 { return .None }
+    if preferred is .Some(want) {
+        for s in slices {
+            if s.arch == want { return .Some(s) }
+        }
+        // If Arm64 requested and only Arm64e exists (or vice versa), allow compatible ARM64 slice.
+        if want == .Arm64 {
+            for s in slices {
+                if s.arch == .Arm64e { return .Some(s) }
+            }
+        } else if want == .Arm64e {
+            for s in slices {
+                if s.arch == .Arm64 { return .Some(s) }
+            }
+        }
+    }
+    // Default priority: Arm64e > Arm64 > X8664 > first slice
+    for s in slices {
+        if s.arch == .Arm64e { return .Some(s) }
+    }
+    for s in slices {
+        if s.arch == .Arm64 { return .Some(s) }
+    }
+    for s in slices {
+        if s.arch == .X8664 { return .Some(s) }
+    }
+    .Some(slices[0])
+}
+
+// ---------------------------------------------------------------------------
+// 64-bit Mach-O Header, Load Command, & Live Memory UUID Parsing
+// ---------------------------------------------------------------------------
+
+priv fn parse_macho64_header(bytes: [u8], path: str) -> MachoHeader fails { yastreb.YastrebError } {
+    if bytes.len() < 32u64 {
+        fail yastreb.YastrebError.parse("buffer too short for 64-bit Mach-O header (${bytes.len()} bytes): $path")
+    }
+    let magic_le = std.bytes.load_u32_le(bytes, 0u64)
+    let endian: yastreb.Endianness = if magic_le == MH_MAGIC_64 {
+        .Little
+    } else if magic_le == MH_CIGAM_64 {
+        .Big
+    } else {
+        fail yastreb.YastrebError.parse("unsupported or invalid Mach-O magic ${yastreb.format_hex_u64(magic_le.to_u64())} in $path")
+    }
+    MachoHeader {
+        endian,
+        cputype: rd_u32(bytes, 4u64, endian) ?? 0u32,
+        cpusubtype: rd_u32(bytes, 8u64, endian) ?? 0u32,
+        filetype: rd_u32(bytes, 12u64, endian) ?? 0u32,
+        ncmds: rd_u32(bytes, 16u64, endian) ?? 0u32,
+        sizeofcmds: rd_u32(bytes, 20u64, endian) ?? 0u32,
+        flags: rd_u32(bytes, 24u64, endian) ?? 0u32,
+    }
+}
+
+/// Extracts canonical Mach-O `LC_UUID` (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) directly from
+/// a live-memory Mach-O 64-bit header buffer (tolerating truncated buffers safely).
+pub fn extract_macho_uuid_from_memory(header_bytes: [u8]) -> Option<str> {
+    if header_bytes.len() < 32u64 { return .None }
+    let hdr = match try parse_macho64_header(header_bytes, "<memory>") {
+        .Ok(h) => h,
+        .Err(_) => return .None,
+    }
+    let cmds_end = match checked_end(32u64, hdr.sizeofcmds.to_u64(), header_bytes.len()) {
+        .Some(e) => e,
+        .None => header_bytes.len(),
+    }
+    let pos: u64 = 32u64
+    for _ in 0u64..hdr.ncmds.to_u64() {
+        if pos + 8u64 > cmds_end { break }
+        let cmd = rd_u32(header_bytes, pos, hdr.endian) ?? 0u32
+        let cmdsize = (rd_u32(header_bytes, pos + 4u64, hdr.endian) ?? 0u32).to_u64()
+        if cmdsize < 8u64 { break }
+        let next_pos = match checked_end(pos, cmdsize, cmds_end) {
+            .Some(v) => v,
+            .None => break,
+        }
+        if cmd == LC_UUID && cmdsize >= 24u64 && pos + 24u64 <= header_bytes.len() {
+            if (try yastreb.format_uuid_16(header_bytes[pos + 8u64..pos + 24u64])) is .Ok(u) {
+                return .Some(u)
+            }
+        }
+        pos = next_pos
+    }
+    .None
+}
+
+priv fn parse_macho64_slice(bytes: [u8], name: str, path: str) -> MachoInfo fails { yastreb.YastrebError } {
+    let hdr = parse_macho64_header(bytes, path)?
+    let cmds_end = match checked_end(32u64, hdr.sizeofcmds.to_u64(), bytes.len()) {
+        .Some(e) => e,
+        .None => fail yastreb.YastrebError.parse("Mach-O load commands exceed buffer size in $path"),
+    }
+
+    let segments: Vec<yastreb.SegmentInfo> = []
+    let sections: Vec<yastreb.SectionInfo> = []
+    let uuid = ""
+    let entry_offset: Option<u64> = .None
+    let symtab_info: Option<(u64, u64, u64, u64)> = .None
+
+    let pos: u64 = 32u64
+    for i in 0u64..hdr.ncmds.to_u64() {
+        if pos + 8u64 > cmds_end {
+            fail yastreb.YastrebError.parse("truncated Mach-O load command $i in $path")
+        }
+        let cmd = rd_u32(bytes, pos, hdr.endian) ?? 0u32
+        let cmdsize = (rd_u32(bytes, pos + 4u64, hdr.endian) ?? 0u32).to_u64()
+        if cmdsize < 8u64 {
+            fail yastreb.YastrebError.parse("invalid Mach-O load command size $cmdsize at command $i in $path")
+        }
+        let next_pos = match checked_end(pos, cmdsize, cmds_end) {
+            .Some(v) => v,
+            .None => fail yastreb.YastrebError.parse("Mach-O load command $i extends past sizeofcmds in $path"),
+        }
+
+        if cmd == LC_SEGMENT_64 {
+            if cmdsize < 72u64 {
+                fail yastreb.YastrebError.parse("truncated LC_SEGMENT_64 command $i in $path")
+            }
+            let segname = read_fixed_cstr(bytes, pos + 8u64, 16u64)
+            let vmaddr = rd_u64(bytes, pos + 24u64, hdr.endian) ?? 0u64
+            let vmsize = rd_u64(bytes, pos + 32u64, hdr.endian) ?? 0u64
+            let fileoff = rd_u64(bytes, pos + 40u64, hdr.endian) ?? 0u64
+            let filesize = rd_u64(bytes, pos + 48u64, hdr.endian) ?? 0u64
+            let initprot = rd_u32(bytes, pos + 60u64, hdr.endian) ?? 0u32
+            let nsects = (rd_u32(bytes, pos + 64u64, hdr.endian) ?? 0u32).to_u64()
+            let perms = vmprot_to_perms(initprot)
+
+            segments.push(yastreb.SegmentInfo {
+                name: segname.clone(),
+                static_va: vmaddr,
+                mem_size: vmsize,
+                file_offset: fileoff,
+                file_size: filesize,
+                perms: perms.clone(),
+            })
+
+            let sec_pos = pos + 72u64
+            for sidx in 0u64..nsects {
+                let soff = sec_pos + sidx * 80u64
+                if soff + 80u64 > next_pos {
+                    fail yastreb.YastrebError.parse("truncated section_64 $sidx in segment $segname of $path")
+                }
+                let sectname = read_fixed_cstr(bytes, soff, 16u64)
+                let sec_segname = read_fixed_cstr(bytes, soff + 16u64, 16u64)
+                let s_addr = rd_u64(bytes, soff + 32u64, hdr.endian) ?? 0u64
+                let s_size = rd_u64(bytes, soff + 40u64, hdr.endian) ?? 0u64
+                let s_offset = (rd_u32(bytes, soff + 48u64, hdr.endian) ?? 0u32).to_u64()
+                sections.push(yastreb.SectionInfo {
+                    name: sectname,
+                    segment: if sec_segname.is_empty() { segname.clone() } else { sec_segname },
+                    static_va: s_addr,
+                    size: s_size,
+                    file_offset: s_offset,
+                    perms: perms.clone(),
+                })
+            }
+        } else if cmd == LC_UUID {
+            if cmdsize >= 24u64 {
+                uuid = yastreb.format_uuid_16(bytes[pos + 8u64..pos + 24u64])?
+            }
+        } else if cmd == LC_SYMTAB {
+            if cmdsize >= 24u64 {
+                let symoff = (rd_u32(bytes, pos + 8u64, hdr.endian) ?? 0u32).to_u64()
+                let nsyms = (rd_u32(bytes, pos + 12u64, hdr.endian) ?? 0u32).to_u64()
+                let stroff = (rd_u32(bytes, pos + 16u64, hdr.endian) ?? 0u32).to_u64()
+                let strsize = (rd_u32(bytes, pos + 20u64, hdr.endian) ?? 0u32).to_u64()
+                symtab_info = .Some((symoff, nsyms, stroff, strsize))
+            }
+        } else if cmd == LC_MAIN {
+            if cmdsize >= 24u64 {
+                let eoff = rd_u64(bytes, pos + 8u64, hdr.endian) ?? 0u64
+                entry_offset = .Some(eoff)
+            }
+        }
+
+        pos = next_pos
+    }
+
+    // Parse LC_SYMTAB (`nlist_64` = 16 bytes each)
+    let symbols: Vec<yastreb.SymbolInfo> = []
+    if symtab_info is .Some((symoff, nsyms, stroff, strsize)) {
+        let str_end = match checked_end(stroff, strsize, bytes.len()) {
+            .Some(e) => e,
+            .None => bytes.len(),
+        }
+        let sym_bytes_len = match try std.u64.checked_mul(nsyms, 16u64) {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if checked_end(symoff, sym_bytes_len, bytes.len()) is .Some(sym_end) {
+            let cur = symoff
+            while cur + 16u64 <= sym_end {
+                let n_strx = (rd_u32(bytes, cur, hdr.endian) ?? 0u32).to_u64()
+                let n_type = bytes[cur + 4u64]
+                let n_sect = bytes[cur + 5u64]
+                let _n_desc = rd_u16(bytes, cur + 6u64, hdr.endian) ?? 0u16
+                let n_value = rd_u64(bytes, cur + 8u64, hdr.endian) ?? 0u64
+
+                let is_stab = (n_type & 0xe0u8) != 0u8
+                let sym_kind = n_type & 0x0eu8
+                // Keep defined symbols (skip STAB debug entries and N_UNDF=0 with 0 value).
+                if !is_stab && !(sym_kind == 0u8 && n_value == 0u64) && n_strx < strsize {
+                    let sname = read_cstr(bytes, stroff + n_strx, str_end)
+                    if !sname.is_empty() {
+                        let sec_opt: Option<str> = .None
+                        let is_func = false
+                        if n_sect > 0u8 && (n_sect.to_u64() - 1u64) < sections.len() {
+                            let sec = sections[n_sect.to_u64() - 1u64]
+                            sec_opt = .Some(sec.name.clone())
+                            is_func = sec.name == "__text" || yastreb.Perms.parse(sec.perms).exec
+                        }
+                        symbols.push(yastreb.SymbolInfo {
+                            name: sname,
+                            static_va: n_value,
+                            size: 0u64,
+                            is_function: is_func,
+                            section: sec_opt,
+                        })
+                    }
+                }
+                cur += 16u64
+            }
+        }
+    }
+
+    // Compute static_base (`__TEXT` vmaddr preferred, typically `0x100000000`, ignoring `__PAGEZERO`).
+    let text_base: Option<u64> = .None
+    let min_non_pz: Option<u64> = .None
+    let max_end: u64 = 0u64
+
+    for seg in segments {
+        if seg.name == "__PAGEZERO" { continue }
+        if seg.name == "__TEXT" && text_base is .None {
+            text_base = .Some(seg.static_va)
+        }
+        match min_non_pz {
+            .None => { min_non_pz = .Some(seg.static_va) },
+            .Some(cur) => { if seg.static_va < cur { min_non_pz = .Some(seg.static_va) } },
+        }
+        let seg_end = seg.static_va.saturating_add(seg.mem_size)
+        if seg_end > max_end { max_end = seg_end }
+    }
+
+    let static_base = match text_base {
+        .Some(v) => v,
+        .None => min_non_pz ?? 0u64,
+    }
+    let image_size = if max_end > static_base { max_end - static_base } else { 0u64 }
+
+    let entry_static_va: Option<u64> = match entry_offset {
+        .Some(off) => match try std.u64.checked_add(static_base, off) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+
+    let arch = cpu_to_arch(hdr.cputype, hdr.cpusubtype)
+    let mod_info = yastreb.ModuleInfo {
+        name: name.clone(),
+        path: path.clone(),
+        build_uuid: uuid.clone(),
+        format: "macho",
+        arch,
+        static_base,
+        runtime_base: .None,
+        size: image_size,
+        slide: .None,
+        segments: move segments,
+        sections: move sections,
+        symbols: move symbols,
+        confidence: .VerifiedStatic,
+    }
+
+    MachoInfo {
+        header: hdr,
+        uuid,
+        entry_offset,
+        entry_static_va,
+        slide_alignment: MACHO_SLIDE_ALIGN,
+        module: move mod_info,
+    }
+}
+
+/// Parses a Mach-O 64-bit or Universal/Fat binary buffer into a detailed [[MachoInfo]],
+/// optionally selecting a preferred architecture slice from a Fat container.
+pub fn parse_macho_detailed(
+    bytes: [u8],
+    name: str,
+    path: str,
+    preferred_arch: Option<yastreb.ArchKind>,
+) -> MachoInfo fails { yastreb.YastrebError } {
     if bytes.len() < 4u64 {
         fail yastreb.YastrebError.parse("buffer too short for Mach-O header: $path")
     }
-    fail yastreb.YastrebError.unsupported("Mach-O parser Wave 2 implementation pending for $name")
+    let magic_be = std.bytes.load_u32_be(bytes, 0u64)
+    if is_fat_magic(magic_be) {
+        let slices = list_fat_slices(bytes)?
+        let chosen = match select_fat_slice(slices, preferred_arch) {
+            .Some(s) => s,
+            .None => fail yastreb.YastrebError.parse("Universal/Fat Mach-O has no slices: $path"),
+        }
+        let slice_end = match checked_end(chosen.offset, chosen.size, bytes.len()) {
+            .Some(e) => e,
+            .None => fail yastreb.YastrebError.parse("Fat Mach-O slice at offset ${chosen.offset} exceeds buffer size in $path"),
+        }
+        return parse_macho64_slice(bytes[chosen.offset..slice_end], name, path)?
+    }
+    parse_macho64_slice(bytes, name, path)?
+}
+
+/// Parses a Mach-O (or Fat/Universal) binary buffer selecting `preferred_arch` when Fat.
+pub fn parse_macho_for_arch(
+    bytes: [u8],
+    name: str,
+    path: str,
+    preferred_arch: Option<yastreb.ArchKind>,
+) -> yastreb.ModuleInfo fails { yastreb.YastrebError } {
+    let info = parse_macho_detailed(bytes, name, path, preferred_arch)?
+    info.module
+}
+
+/// Parses a Mach-O (or Fat/Universal) binary buffer into a [[yastreb.ModuleInfo]] record.
+pub fn parse_macho(bytes: [u8], name: str, path: str) -> yastreb.ModuleInfo fails { yastreb.YastrebError } {
+    let info = parse_macho_detailed(bytes, name, path, .None)?
+    info.module
+}
+
+// ---------------------------------------------------------------------------
+// Slide, 16KB Alignment, & Coordinate Helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn abs_i64_u64(v: i64) -> u64 {
+    if v >= 0i64 { v.to_u64() } else { 0u64 - v.to_u64() }
+}
+
+/// Returns true when `slide` is aligned to Apple 16KB (`0x4000`) page granularity.
+pub fn is_slide_aligned(slide: i64) -> bool {
+    (abs_i64_u64(slide) & (MACHO_SLIDE_ALIGN - 1u64)) == 0u64
+}
+
+/// Rounds `addr` down to the nearest 16KB (`0x4000`) boundary.
+pub fn align_down_16k(addr: u64) -> u64 {
+    addr & ~(MACHO_SLIDE_ALIGN - 1u64)
+}
+
+/// Rounds `addr` up to the nearest 16KB (`0x4000`) boundary.
+pub fn align_up_16k(addr: u64) -> u64 fails { yastreb.YastrebError } {
+    let rem = addr & (MACHO_SLIDE_ALIGN - 1u64)
+    if rem == 0u64 { return addr }
+    try { std.u64.checked_add(addr, MACHO_SLIDE_ALIGN - rem)? } catch {
+        _ => fail yastreb.YastrebError.overflow("16KB alignment overflow for ${yastreb.format_hex_u64(addr)}"),
+    }
+}
+
+/// Computes `runtime_va = static_va + slide` with checked signed arithmetic.
+pub fn static_va_to_runtime_va(static_va: u64, slide: i64) -> u64 fails { yastreb.YastrebError } {
+    if slide >= 0i64 {
+        try { std.u64.checked_add(static_va, slide.to_u64())? } catch {
+            _ => fail yastreb.YastrebError.overflow("runtime_va overflow applying positive slide"),
+        }
+    } else {
+        let mag = abs_i64_u64(slide)
+        try { std.u64.checked_sub(static_va, mag)? } catch {
+            _ => fail yastreb.YastrebError.overflow("runtime_va underflow applying negative slide"),
+        }
+    }
+}
+
+/// Computes `static_va = runtime_va - slide` with checked signed arithmetic.
+pub fn runtime_va_to_static_va(runtime_va: u64, slide: i64) -> u64 fails { yastreb.YastrebError } {
+    if slide >= 0i64 {
+        try { std.u64.checked_sub(runtime_va, slide.to_u64())? } catch {
+            _ => fail yastreb.YastrebError.overflow("static_va underflow removing positive slide"),
+        }
+    } else {
+        let mag = abs_i64_u64(slide)
+        try { std.u64.checked_add(runtime_va, mag)? } catch {
+            _ => fail yastreb.YastrebError.overflow("static_va overflow removing negative slide"),
+        }
+    }
+}
+
+/// Computes signed ASLR slide `runtime_base - static_base`.
+pub fn compute_slide(runtime_base: u64, static_base: u64) -> i64 fails { yastreb.YastrebError } {
+    if runtime_base >= static_base {
+        let d = runtime_base - static_base
+        if d > 9223372036854775807u64 {
+            fail yastreb.YastrebError.overflow("ASLR slide exceeds i64.MAX")
+        }
+        d.to_i64()
+    } else {
+        let d = static_base - runtime_base
+        if d > 9223372036854775807u64 {
+            fail yastreb.YastrebError.overflow("negative ASLR slide underflows i64")
+        }
+        0i64 - d.to_i64()
+    }
+}
+
+/// Converts a Mach-O file offset to a static virtual address using `LC_SEGMENT_64` entries.
+pub fn file_offset_to_static_va(m: yastreb.ModuleInfo, file_off: u64) -> u64 fails { yastreb.YastrebError } {
+    for seg in m.segments {
+        if seg.name == "__PAGEZERO" { continue }
+        if seg.contains_file_offset(file_off) {
+            let delta = file_off - seg.file_offset
+            return try { std.u64.checked_add(seg.static_va, delta)? } catch {
+                _ => fail yastreb.YastrebError.overflow("static_va overflow converting Mach-O file offset"),
+            }
+        }
+    }
+    fail yastreb.YastrebError.unmapped_address(
+        yastreb.format_hex_u64(file_off),
+        "file",
+        "no file-backed Mach-O segment in ${m.name} covers file offset",
+    )
+}
+
+/// Converts a Mach-O static virtual address to a file offset using `LC_SEGMENT_64` entries.
+pub fn static_va_to_file_offset(m: yastreb.ModuleInfo, static_va: u64) -> u64 fails { yastreb.YastrebError } {
+    for seg in m.segments {
+        if seg.name == "__PAGEZERO" { continue }
+        if seg.contains_static_va(static_va) {
+            let delta = static_va - seg.static_va
+            if delta >= seg.file_size {
+                fail yastreb.YastrebError.unmapped_address(
+                    yastreb.format_hex_u64(static_va),
+                    "static_va",
+                    "static_va falls in zerofill tail of Mach-O segment ${seg.name}",
+                )
+            }
+            return try { std.u64.checked_add(seg.file_offset, delta)? } catch {
+                _ => fail yastreb.YastrebError.overflow("file offset overflow converting Mach-O static_va"),
+            }
+        }
+    }
+    fail yastreb.YastrebError.unmapped_address(
+        yastreb.format_hex_u64(static_va),
+        "static_va",
+        "no Mach-O segment in ${m.name} covers static_va",
+    )
+}
+
+/// Converts a Mach-O RVA (`static_va - static_base`) to a static virtual address.
+pub fn rva_to_static_va(m: yastreb.ModuleInfo, rva: u64) -> u64 fails { yastreb.YastrebError } {
+    try { std.u64.checked_add(m.static_base, rva)? } catch {
+        _ => fail yastreb.YastrebError.overflow("Mach-O static_va overflow"),
+    }
+}
+
+/// Converts a Mach-O static virtual address to an RVA (`static_va - static_base`).
+pub fn static_va_to_rva(m: yastreb.ModuleInfo, static_va: u64) -> u64 fails { yastreb.YastrebError } {
+    if static_va < m.static_base {
+        fail yastreb.YastrebError.unmapped_address(
+            yastreb.format_hex_u64(static_va),
+            "static_va",
+            "static_va precedes Mach-O static_base ${yastreb.format_hex_u64(m.static_base)}",
+        )
+    }
+    static_va - m.static_base
 }
