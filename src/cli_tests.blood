@@ -243,3 +243,91 @@ test "CLI load JSON module and verify live RAM vs static disk bytes mismatch det
         assert ld_err.error.code == .BinaryMismatchError
     }
 }
+
+test "CLI blackbox end-to-end: observe, invariants, clusters, intra/cross-run calc, and UART log ingestion" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("yastreb-cli-bb-e2e")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sess = std.path.join(dir.path(), "bb_e2e.json")
+        let log_path = std.path.join(dir.path(), "uart_crash.log")
+
+        // 1. Connect in ARM64e 16KB blackbox mode
+        let c = yastreb.cli.execute([
+            "--session", sess.clone(),
+            "connect", "--provider", "blackbox", "--arch", "arm64e", "--page-size", "0x4000", "--target", "blackbox:ios-uart",
+        ])
+        assert c.exit_code == 0u8
+
+        // 2. Observe across run 1 & run 2 (including PAC-tagged pointer and auto-handle)
+        let o1 = yastreb.cli.execute([
+            "--session", sess.clone(),
+            "anchor", "observe", "@leak_r1", "0x804200018a2144b0", "--tag", "leak_ptr", "--run", "1",
+        ])
+        assert o1.exit_code == 0u8
+        let o1_resp: yastreb.cli.AnchorActionResponse = yastreb.decode_json(o1.stdout)?
+        assert o1_resp.anchor is .Some(a1)
+            && a1.canonical_value == 0x0000_0001_8a21_44b0u64
+            && a1.pointer_flags.has(.Arm64ePacStripped)
+
+        // Second observation in run 1 at +0xc6f0 delta (same inferred cluster!)
+        let o2 = yastreb.cli.execute([
+            "--session", sess.clone(),
+            "observe", "@peer_r1", "0x000000018a220ba0", "--tag", "peer_ptr", "--run", "1",
+        ])
+        assert o2.exit_code == 0u8
+
+        // Observation in run 2 with IDENTICAL 16KB page offset (0x4b0) under same tag `leak_ptr`
+        let o3 = yastreb.cli.execute([
+            "--session", sess.clone(),
+            "anchor", "observe", "@leak_r2", "0x000000019c4044b0", "--tag", "leak_ptr", "--run", "2",
+        ])
+        assert o3.exit_code == 0u8
+
+        // Auto-allocated handle when omitting @handle
+        let o4 = yastreb.cli.execute([
+            "--session", sess.clone(),
+            "observe", "0x000000019c408010", "--tag", "heap_obj", "--run", "2",
+        ])
+        assert o4.exit_code == 0u8
+        let o4_resp: yastreb.cli.AnchorActionResponse = yastreb.decode_json(o4.stdout)?
+        assert o4_resp.anchor is .Some(a4) && a4.handle.starts_with("@obs_")
+
+        // 3. Cross-run page-offset invariants -> consistent_across_runs(n=2) at offset 0x4b0
+        let inv = yastreb.cli.execute(["--session", sess.clone(), "anchor", "invariants", "--tag", "leak_ptr"])
+        assert inv.exit_code == 0u8
+        let inv_resp: yastreb.cli.AnchorInvariantsResponse = yastreb.decode_json(inv.stdout)?
+        assert inv_resp.page_size == 0x4000u64
+        assert inv_resp.cross_run_invariants.len() == 1u64
+        let cr = inv_resp.cross_run_invariants[0]
+        assert cr.is_consistent && cr.page_offset == 0x4b0u64 && cr.run_count == 2u64
+        assert cr.invariant_tag == "consistent_across_runs(n=2)"
+
+        // 4. Pointer clusters -> BlackboxProvider inferred_regions (`anon_region_N`, InferredBound)
+        let cls = yastreb.cli.execute(["--session", sess.clone(), "anchor", "clusters", "--run", "1"])
+        assert cls.exit_code == 0u8
+        let cls_resp: yastreb.cli.AnchorClustersResponse = yastreb.decode_json(cls.stdout)?
+        assert cls_resp.inferred_regions.len() == 1u64
+        assert cls_resp.inferred_regions[0].confidence == .InferredBound
+        assert cls_resp.inferred_regions[0].handles.len() == 2u64
+
+        // 5. Intra-run calc delta succeeds (+0xc6f0); cross-run calc delta fails EPOCH_MISMATCH_ERROR!
+        let intra = yastreb.cli.execute(["--session", sess.clone(), "calc", "@peer_r1 - @leak_r1"])
+        assert intra.exit_code == 0u8
+        let intra_resp: yastreb.cli.CalcCommandResponse = yastreb.decode_json(intra.stdout)?
+        assert intra_resp.value_i64 == 0xc6f0i64 && intra_resp.confidence == .ObservedRaw
+
+        let cross = yastreb.cli.execute(["--session", sess.clone(), "calc", "@leak_r2 - @leak_r1"])
+        assert cross.exit_code == 3u8
+        let cross_err: yastreb.ErrorResponse = yastreb.decode_json(cross.stdout)?
+        assert cross_err.error.code == .EpochMismatchError
+
+        // 6. Blackbox UART log ingestion via `load --format log --run 3`
+        let uart_log = "PANIC pc=0x9c21000180042100 sp=0x000000016fceb000\nfault buffer=0x0000000180048800 len=0x40\n"
+        std.sys.write_text(log_path, uart_log)?
+        let ld = yastreb.cli.execute(["--session", sess.clone(), "load", log_path, "--format", "log", "--run", "3"])
+        assert ld.exit_code == 0u8
+        let ld_resp: yastreb.cli.LoadResponse = yastreb.decode_json(ld.stdout)?
+        assert ld_resp.ok && ld_resp.format == "log" && ld_resp.observation_count == 3u64
+        assert ld_resp.ingested_handles.len() == 3u64
+    }
+}

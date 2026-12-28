@@ -79,6 +79,7 @@ pub struct Ledger {
     pub named_snapshots: Vec<NamedSnapshot> = [],
     @std.Json(omit_empty: true) pub active_run: Option<str> = .None,
     pub blackbox_mode: bool = false,
+    @std.Json(omit_empty: true) pub blackbox_store: Option<yastreb.providers.blackbox.BlackboxEvidenceStore> = .None,
 }
 
 pub fn Ledger.new(target: str) -> Ledger {

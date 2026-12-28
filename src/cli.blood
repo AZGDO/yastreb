@@ -70,6 +70,8 @@ pub struct LoadResponse {
     pub section_count: u64 = 0u64,
     pub symbol_count: u64 = 0u64,
     pub region_count: u64 = 0u64,
+    pub observation_count: u64 = 0u64,
+    pub ingested_handles: Vec<str> = [],
     pub nudges: Vec<str> = [],
 }
 
@@ -98,7 +100,9 @@ pub struct AnchorInvariantsResponse {
     pub ok: bool = true,
     pub action: str = "invariants",
     pub epoch: u64,
+    pub page_size: u64 = 4096u64,
     pub invariants: Vec<AnchorInvariantItem> = [],
+    pub cross_run_invariants: Vec<yastreb.providers.blackbox.PageOffsetInvariant> = [],
     pub nudges: Vec<str> = [],
 }
 
@@ -119,6 +123,7 @@ pub struct AnchorClustersResponse {
     pub epoch: u64,
     pub window: str,
     pub clusters: Vec<AnchorClusterItem> = [],
+    pub inferred_regions: Vec<yastreb.providers.blackbox.InferredRegion> = [],
     pub nudges: Vec<str> = [],
 }
 
@@ -274,6 +279,84 @@ priv fn load_or_empty_session(path: str) -> yastreb.ledger.Ledger needs { std.sy
         yastreb.ledger.Ledger.load_from_file(path)?
     } else {
         yastreb.ledger.Ledger.new("offline")
+    }
+}
+
+priv fn parse_run_number(raw: str) -> u64 fails { yastreb.YastrebError } {
+    let t = raw.trim()
+    let body = if t.starts_with("run-") {
+        let v: view str = t[4u64..t.len()]
+        v.to_owned()
+    } else if t.starts_with("run_") {
+        let v: view str = t[4u64..t.len()]
+        v.to_owned()
+    } else {
+        t
+    }
+    let n = yastreb.parse_u64_auto(body)?
+    if n == 0u64 { 1u64 } else { n }
+}
+
+priv fn active_run_number(ledger: yastreb.ledger.Ledger) -> u64 {
+    match ledger.active_run {
+        .Some(r) => (try parse_run_number(r)).ok() ?? 1u64,
+        .None => 1u64,
+    }
+}
+
+/// Rehydrates a [[yastreb.providers.blackbox.BlackboxProvider]] from `ledger`'s persisted
+/// `blackbox_store`, arch metadata, page size, and PAC mask overrides.
+priv fn blackbox_from_ledger(ledger: yastreb.ledger.Ledger) -> yastreb.providers.blackbox.BlackboxProvider fails { yastreb.YastrebError } {
+    let page_ov: Option<u64> = match ledger.provider {
+        .Some(cfg) => cfg.page_size_override,
+        .None => .None,
+    }
+    let eff_page = yastreb.normalize.platform_page_size(ledger.arch, page_ov)
+    let bb = yastreb.providers.blackbox.BlackboxProvider.with_arch(
+        if ledger.target.is_empty() { "blackbox:default" } else { ledger.target },
+        ledger.arch.arch,
+        eff_page,
+    )?
+    bb.arch = ledger.arch.clone()
+    if ledger.provider is .Some(cfg) {
+        bb.config = cfg.clone()
+        if cfg.pac_mask_override is .Some(pm) {
+            bb.set_pac_mask(pm)
+        }
+    }
+    if ledger.blackbox_store is .Some(store) {
+        let raw_json = yastreb.encode_compact<yastreb.providers.blackbox.BlackboxEvidenceStore>(store)
+        bb.apply_evidence_json(raw_json)?
+    }
+    move bb
+}
+
+/// Persists `bb`'s evidence store, anchors, inferred anonymous regions, and registers into `ledger`.
+priv fn sync_blackbox_into_ledger(
+    mut ledger: yastreb.ledger.Ledger,
+    bb: yastreb.providers.blackbox.BlackboxProvider,
+) -> () fails { yastreb.YastrebError } {
+    ledger.blackbox_store = .Some(bb.to_evidence_store())
+    for anc in bb.anchors {
+        let _ = ledger.add_anchor(anc)?
+    }
+    // Replace prior blackbox-inferred regions while preserving any explicitly loaded live/static regions.
+    let kept: Vec<yastreb.MemoryRegion> = []
+    for mr in ledger.regions {
+        let is_bb_inferred = match mr.tag {
+            .Some(t) => t.starts_with("inferred_bound:"),
+            .None => false,
+        }
+        if !is_bb_inferred {
+            kept.push(mr.clone())
+        }
+    }
+    for mr in bb.regions {
+        kept.push(mr.clone())
+    }
+    ledger.regions = move kept
+    if !bb.registers.regs.is_empty() {
+        ledger.registers = .Some(bb.registers.clone())
     }
 }
 
@@ -482,8 +565,23 @@ priv fn cmd_connect(args: Vec<str>, session_path: str, compact: bool) -> str
 
     if ledger.blackbox_mode {
         ledger.epoch = 1u64
-        ledger.active_run = .Some("run-1")
-        nudges.push("[INFO] Connected in blackbox evidence mode (epoch 1, run-1); ungrounded hex literals > 0x1000 are blocked.")
+        ledger.active_run = .Some("1")
+        let bb = yastreb.providers.blackbox.BlackboxProvider.from_config(cfg.clone())?
+        let eff_page = yastreb.normalize.platform_page_size(ledger.arch, cfg.page_size_override)
+        bb.set_page_size(eff_page)?
+        if cfg.pac_mask_override is .Some(pm) {
+            bb.set_pac_mask(pm)
+        }
+        if cfg.dump_path is .Some(dp) && file_exists(dp) && !dp.ends_with(".json") && !dp.ends_with(".ips") {
+            let log_text = try { std.sys.Fs.read_text(dp)? } catch {
+                std.sys.IoError { kind, path: p } => fail yastreb.YastrebError.io("failed to read blackbox dump '$p': $kind"),
+                std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in blackbox dump '$dp' at byte $at"),
+            }
+            let obs_list = bb.ingest_log_text(log_text, 1u64)?
+            for o in obs_list { registered_anchors.push(o.handle.clone()) }
+        }
+        sync_blackbox_into_ledger(mut ledger, bb)?
+        nudges.push("[INFO] Connected in blackbox evidence mode (epoch 1, run 1); ungrounded hex literals > 0x1000 are blocked.")
     } else if !no_sync {
         let prov = yastreb.open_provider(cfg.clone())?
         let sync_res = try ledger.sync_provider(mut prov)
@@ -662,6 +760,7 @@ priv fn detect_format(path: str, bytes: [u8]) -> str {
     if path.ends_with(".maps") || path.ends_with("/maps") { return "maps" }
     if path.ends_with(".vmmap") { return "vmmap" }
     if path.ends_with("kallsyms") || path.ends_with(".sym") || path.ends_with(".syms") { return "kallsyms" }
+    if path.ends_with(".log") || path.ends_with(".uart") || path.ends_with(".txt") { return "log" }
     if path.ends_with(".json") { return "json" }
     "unknown"
 }
@@ -727,8 +826,46 @@ priv fn cmd_load(args: Vec<str>, session_path: str, compact: bool) -> str
     }
 
     let ledger = load_or_empty_session(session_path)?
-    if run_opt is .Some(r) { ledger.active_run = .Some(r) }
+    if run_opt is .Some(r) { ledger.active_run = .Some(r.clone()) }
     let nudges: Vec<str> = []
+
+    if resolved_fmt == "log" || resolved_fmt == "uart" || resolved_fmt == "blackbox" {
+        let text = try { std.text.from_utf8_slice(bytes)? } catch {
+            std.Malformed { at } => fail yastreb.YastrebError.parse("invalid UTF-8 in log file '$path' at byte $at"),
+        }
+        let run_num = match run_opt {
+            .Some(r) => parse_run_number(r)?,
+            .None => active_run_number(ledger),
+        }
+        ledger.blackbox_mode = true
+        if ledger.epoch == 0u64 { ledger.epoch = 1u64 }
+        ledger.active_run = .Some("$run_num")
+        let bb = blackbox_from_ledger(ledger)?
+        let ingested = bb.ingest_log_text(text, run_num)?
+        let handles: Vec<str> = []
+        for o in ingested {
+            handles.push(o.handle.clone())
+        }
+        sync_blackbox_into_ledger(mut ledger, bb)?
+        save_session(ledger, session_path)?
+        if !handles.is_empty() {
+            nudges.push("[INFO] Ingested ${handles.len()} blackbox observation(s) from '$path' into run $run_num.")
+        }
+        let resp = LoadResponse {
+            ok: true,
+            epoch: ledger.epoch,
+            path,
+            format: "log",
+            module: mod_name,
+            build_uuid: "",
+            static_base: "0x0",
+            region_count: ledger.regions.len(),
+            observation_count: handles.len(),
+            ingested_handles: handles,
+            nudges,
+        }
+        return encode_out(resp, compact)
+    }
 
     if resolved_fmt == "maps" {
         let text = try { std.text.from_utf8_slice(bytes)? } catch {
@@ -848,13 +985,15 @@ priv fn cmd_anchor(args: Vec<str>, session_path: str, compact: bool) -> str
         let handle_opt: Option<str> = .None
         let addr_opt: Option<u64> = .None
         let space: yastreb.AddressSpace = .RuntimeVa
+        let space_explicit: Option<yastreb.AddressSpace> = .None
         let module_hint: str = ""
         let confidence: yastreb.Confidence = if is_observe { .ObservedRaw } else { .VerifiedLive }
         let perms_override: Option<str> = .None
-        let provenance: str = if is_observe { "cli:observe" } else { "cli:anchor" }
+        let provenance: str = if is_observe { "blackbox_observe" } else { "cli:anchor" }
         let tag_opt: Option<str> = .None
         let sym_opt: Option<str> = .None
         let run_opt: Option<str> = .None
+        let note_str: str = ""
 
         let i: u64 = 0u64
         let n = sub_args.len()
@@ -862,6 +1001,7 @@ priv fn cmd_anchor(args: Vec<str>, session_path: str, compact: bool) -> str
             let a = sub_args[i]
             if a == "--space" && i + 1u64 < n {
                 space = yastreb.AddressSpace.parse(sub_args[i + 1u64])?
+                space_explicit = .Some(space)
                 i += 2u64
             } else if a == "--module" && i + 1u64 < n {
                 module_hint = sub_args[i + 1u64].clone()
@@ -884,27 +1024,78 @@ priv fn cmd_anchor(args: Vec<str>, session_path: str, compact: bool) -> str
             } else if a == "--run" && i + 1u64 < n {
                 run_opt = .Some(sub_args[i + 1u64].clone())
                 i += 2u64
-            } else if !a.starts_with("-") && handle_opt is .None {
-                handle_opt = .Some(a.clone())
-                i += 1u64
-            } else if !a.starts_with("-") && addr_opt is .None {
-                addr_opt = .Some(yastreb.parse_u64_auto(a)?)
+            } else if a == "--note" && i + 1u64 < n {
+                note_str = sub_args[i + 1u64].clone()
+                i += 2u64
+            } else if !a.starts_with("-") {
+                if (a.starts_with("@") || a.starts_with("$")) && handle_opt is .None {
+                    handle_opt = .Some(a.clone())
+                } else if addr_opt is .None {
+                    addr_opt = .Some(yastreb.parse_u64_auto(a)?)
+                } else {
+                    fail yastreb.YastrebError.invalid_argument("unexpected positional argument '$a' in `anchor $sub`")
+                }
                 i += 1u64
             } else {
                 fail yastreb.YastrebError.invalid_argument("unknown or incomplete `anchor $sub` flag '$a'")
             }
-        }
-        let handle = match handle_opt {
-            .Some(h) => h,
-            .None => fail yastreb.YastrebError.invalid_argument("`anchor $sub` requires <@handle> <hex>"),
         }
         let raw_val = match addr_opt {
             .Some(v) => v,
             .None => fail yastreb.YastrebError.invalid_argument("`anchor $sub` requires a hex/numeric address"),
         }
 
+        if is_observe {
+            let run_num = match run_opt {
+                .Some(r) => parse_run_number(r)?,
+                .None => active_run_number(ledger),
+            }
+            let tag_str = match tag_opt {
+                .Some(t) => t,
+                .None => "observed",
+            }
+            ledger.active_run = .Some("$run_num")
+            let bb = blackbox_from_ledger(ledger)?
+            let obs = bb.observe_with_options(
+                handle_opt,
+                raw_val,
+                tag_str,
+                run_num,
+                provenance,
+                note_str,
+                space_explicit,
+            )?
+            let obs_anc = obs.to_anchor(ledger.target)
+            let final_anchor = if perms_override is .Some(pm) {
+                yastreb.Anchor { perms: pm, ..obs_anc }
+            } else {
+                obs_anc
+            }
+            sync_blackbox_into_ledger(mut ledger, bb)?
+            let _ = ledger.add_anchor(final_anchor.clone())?
+
+            let nudges: Vec<str> = []
+            if obs.raw_value != obs.canonical_value {
+                let norm = yastreb.normalize.normalize_pointer_with(obs.raw_value, ledger.arch, ledger.normalize_options(.Code))
+                for ndg in norm.nudges { nudges.push(ndg.clone()) }
+            }
+            save_session(ledger, session_path)?
+            let resp = AnchorActionResponse {
+                ok: true,
+                action: "observe",
+                epoch: ledger.epoch,
+                anchor: .Some(final_anchor),
+                nudges,
+            }
+            return encode_out(resp, compact)
+        }
+
+        let handle = match handle_opt {
+            .Some(h) => h,
+            .None => fail yastreb.YastrebError.invalid_argument("`anchor define` requires <@handle> <hex>"),
+        }
         let prev_run = ledger.active_run.clone()
-        if run_opt is .Some(r) { ledger.active_run = .Some(r) }
+        if run_opt is .Some(r) { ledger.active_run = .Some(r.clone()) }
         let created = ledger.create_anchor(handle, space, raw_val, confidence, provenance, module_hint, tag_opt, sym_opt)?
         let final_anchor = if perms_override is .Some(pm) {
             let patched = yastreb.Anchor { perms: pm, ..created }
@@ -912,9 +1103,7 @@ priv fn cmd_anchor(args: Vec<str>, session_path: str, compact: bool) -> str
         } else {
             created
         }
-        if !is_observe {
-            ledger.active_run = prev_run
-        }
+        ledger.active_run = prev_run
 
         let nudges: Vec<str> = []
         if final_anchor.raw_value != final_anchor.canonical_value {
@@ -1020,7 +1209,25 @@ priv fn cmd_anchor(args: Vec<str>, session_path: str, compact: bool) -> str
     }
 
     if sub == "invariants" {
-        let page_sz = yastreb.normalize.platform_page_size(ledger.arch, .None)
+        let tag_filter: Option<str> = .None
+        let i: u64 = 0u64
+        while i < sub_args.len() {
+            if sub_args[i] == "--tag" && i + 1u64 < sub_args.len() {
+                tag_filter = .Some(sub_args[i + 1u64].clone())
+                i += 2u64
+            } else {
+                fail yastreb.YastrebError.invalid_argument("unknown `anchor invariants` arg '${sub_args[i]}'")
+            }
+        }
+        let bb = blackbox_from_ledger(ledger)?
+        let cross_run: Vec<yastreb.providers.blackbox.PageOffsetInvariant> = match tag_filter {
+            .Some(t) => match bb.detect_invariants_for_tag(t)? {
+                .Some(inv) => [inv],
+                .None => [],
+            },
+            .None => bb.detect_invariants()?,
+        }
+        let page_sz = bb.page_size
         let page_mask = if page_sz > 0u64 { page_sz - 1u64 } else { 0xfffu64 }
         let items: Vec<AnchorInvariantItem> = []
         for anc in ledger.anchors {
@@ -1036,62 +1243,93 @@ priv fn cmd_anchor(args: Vec<str>, session_path: str, compact: bool) -> str
         let resp = AnchorInvariantsResponse {
             ok: true,
             epoch: ledger.epoch,
+            page_size: page_sz,
             invariants: items,
+            cross_run_invariants: cross_run,
         }
         return encode_out(resp, compact)
     }
 
     if sub == "clusters" {
-        let window: u64 = 0x10_0000u64
+        let window_opt: Option<u64> = .None
+        let run_filter: Option<u64> = .None
         let i: u64 = 0u64
         while i < sub_args.len() {
             if sub_args[i] == "--window" && i + 1u64 < sub_args.len() {
-                window = yastreb.parse_u64_auto(sub_args[i + 1u64])?
+                window_opt = .Some(yastreb.parse_u64_auto(sub_args[i + 1u64])?)
+                i += 2u64
+            } else if sub_args[i] == "--run" && i + 1u64 < sub_args.len() {
+                run_filter = .Some(parse_run_number(sub_args[i + 1u64])?)
                 i += 2u64
             } else {
                 fail yastreb.YastrebError.invalid_argument("unknown `anchor clusters` arg '${sub_args[i]}'")
             }
         }
-        let sorted = ledger.anchors.clone()
-        sorted.sort_by { (a: yastreb.Anchor, b: yastreb.Anchor) -> Ordering =>
-            a.canonical_value.cmp(b.canonical_value)
+        let bb = blackbox_from_ledger(ledger)?
+        if window_opt is .Some(w) {
+            bb.set_cluster_window(w)?
+        }
+        let window = bb.cluster_window
+        let inferred: Vec<yastreb.providers.blackbox.InferredRegion> = match run_filter {
+            .Some(r) => bb.infer_regions_for_run(r)?,
+            .None => bb.infer_regions()?,
         }
         let clusters: Vec<AnchorClusterItem> = []
-        let cid: u64 = 0u64
-        let idx: u64 = 0u64
-        while idx < sorted.len() {
-            let start_a = sorted[idx]
-            let min_v = start_a.canonical_value
-            let max_v = start_a.canonical_value
-            let sp = start_a.space
-            let handles: Vec<str> = [start_a.handle.clone()]
-            let j = idx + 1u64
-            while j < sorted.len() {
-                let next_a = sorted[j]
-                if next_a.space == sp && (next_a.canonical_value - max_v) <= window {
-                    max_v = next_a.canonical_value
-                    handles.push(next_a.handle.clone())
-                    j += 1u64
-                } else {
-                    break
-                }
+        if !inferred.is_empty() {
+            let cid: u64 = 0u64
+            for ir in inferred {
+                cid += 1u64
+                clusters.push(AnchorClusterItem {
+                    cluster_id: cid,
+                    space: ir.space,
+                    min_addr: ir.start_hex.clone(),
+                    max_addr: ir.end_hex.clone(),
+                    span: yastreb.format_hex_u64(if ir.end > ir.start { ir.end - ir.start } else { 0u64 }),
+                    handles: ir.handles.clone(),
+                })
             }
-            cid += 1u64
-            clusters.push(AnchorClusterItem {
-                cluster_id: cid,
-                space: sp,
-                min_addr: yastreb.format_hex_u64(min_v),
-                max_addr: yastreb.format_hex_u64(max_v),
-                span: yastreb.format_hex_u64(max_v - min_v),
-                handles,
-            })
-            idx = j
+        } else {
+            let sorted = ledger.anchors.clone()
+            sorted.sort_by { (a: yastreb.Anchor, b: yastreb.Anchor) -> Ordering =>
+                a.canonical_value.cmp(b.canonical_value)
+            }
+            let cid: u64 = 0u64
+            let idx: u64 = 0u64
+            while idx < sorted.len() {
+                let start_a = sorted[idx]
+                let min_v = start_a.canonical_value
+                let max_v = start_a.canonical_value
+                let sp = start_a.space
+                let handles: Vec<str> = [start_a.handle.clone()]
+                let j = idx + 1u64
+                while j < sorted.len() {
+                    let next_a = sorted[j]
+                    if next_a.space == sp && (next_a.canonical_value - max_v) <= window {
+                        max_v = next_a.canonical_value
+                        handles.push(next_a.handle.clone())
+                        j += 1u64
+                    } else {
+                        break
+                    }
+                }
+                cid += 1u64
+                clusters.push(AnchorClusterItem {
+                    cluster_id: cid,
+                    space: sp,
+                    min_addr: yastreb.format_hex_u64(min_v),
+                    max_addr: yastreb.format_hex_u64(max_v),
+                    span: yastreb.format_hex_u64(max_v - min_v),
+                    handles,
+                })
+                idx = j
+            }
         }
         let resp = AnchorClustersResponse {
             ok: true,
             epoch: ledger.epoch,
             window: yastreb.format_hex_u64(window),
             clusters,
+            inferred_regions: inferred,
         }
         return encode_out(resp, compact)
     }
@@ -1562,11 +1800,14 @@ priv fn cmd_calc(args: Vec<str>, session_path: str, compact: bool) -> str
     let expr = std.text.join(expr_parts, " ")
     let ledger = load_or_empty_session(session_path)?
 
+    let in_blackbox = force_blackbox || ledger.blackbox_mode
     let opts = yastreb.calc.CalcOptions {
         mode,
-        blackbox_mode: force_blackbox || ledger.blackbox_mode,
+        blackbox_mode: in_blackbox,
         allow_hypothesis,
-        require_current_epoch: require_current,
+        // In blackbox mode, multi-run observations coexist in the evidence store; allow resolving
+        // observations from any recorded run while `combine_sub` enforces EPOCH_MISMATCH_ERROR across runs!
+        require_current_epoch: if in_blackbox { false } else { require_current },
         pac_mask_override: pac_mask_opt,
     }
     let res = yastreb.calc.eval_expr(expr, ledger, opts)?
